@@ -1,0 +1,3356 @@
+//! A VM: its directory, and the settings in its `vm.toml`.
+//!
+//! A VM's directory holds its `vm.toml`, its disks (unless a disk was used in place), its
+//! firmware copies, `qemu.pid` while QEMU runs, the QMP socket where the path is short enough,
+//! and `logs/`. The registry (`vms.toml` in the config directory) lists each VM by its name and
+//! directory, so a VM may live anywhere.
+//!
+//! A save writes `vm.toml` over the file as it is ([`Vm::save`]), so settings a newer reims-ctl
+//! added stay, in their place and form, when an older one saves the VM.
+
+use crate::host::Profile;
+use crate::paths;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+
+pub const CONFIG_FILE: &str = "vm.toml";
+
+/// The settings an older reims-ctl wrote that this one reads past, and leaves out of a VM's next
+/// save ([`Vm::save`]): apple-gfx's video acceleration, HiDPI and refresh rate, and an x86-64
+/// VM's installer kind and SMC key, which settings held before 2026-10-12; and a VM's own QEMU,
+/// an x86-64 VM's own accelerator, CPU and option ROM, and the keeping of its OpenCore image as
+/// it was, which settings held from 2026-12-11 ([`RETIRED_PER_VM`]).
+pub(crate) const RETIRED: [&str; 10] = [
+    "video_acceleration",
+    "display.hidpi",
+    "display.refresh",
+    "q35.installer_kind",
+    "q35.osk",
+    RETIRED_PER_VM[0],
+    RETIRED_PER_VM[1],
+    RETIRED_PER_VM[2],
+    RETIRED_PER_VM[3],
+    RETIRED_PER_VM[4],
+];
+
+/// The settings of a VM's own QEMU, accelerator, CPU, option ROM and OpenCore image that a
+/// reims-ctl of 2026-12-11 wrote: no VM chooses these. Each VM runs the QEMU, accelerator, CPU
+/// and ROM reims-ctl gives it, and a start keeps a raw OpenCore image of the user's own that
+/// loads the guest's kexts, replacing only their files, and keeps an image it makes new: one in
+/// the VM's directory there as [`crate::opencore::OLD_IMAGE`] or [`crate::opencore::OLD_QCOW2`],
+/// by its format, and one elsewhere where it is ([`crate::opencore::renew_keeping`]). A
+/// VM whose settings name any of them is told once, at the first run of a reims-ctl without
+/// them ([`crate::migrate`], migration 7).
+pub(crate) const RETIRED_PER_VM: [&str; 5] = [
+    "qemu",
+    "q35.accel",
+    "q35.cpu",
+    "q35.graphics_rom",
+    "q35.keep_opencore",
+];
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VmConfig {
+    pub name: String,
+    pub profile: Profile,
+    pub cpus: u32,
+    pub memory_mib: u64,
+    /// The system disk, relative to the VM's directory unless absolute.
+    pub disk: PathBuf,
+    #[serde(default)]
+    pub disk_format: ImageFormat,
+    /// How long `stop` waits for the guest to shut down before it powers the VM off; 0 for no
+    /// limit ([`VmConfig::stop_timeout`]).
+    #[serde(default = "default_stop_timeout")]
+    pub stop_timeout_secs: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_args: Vec<String>,
+    /// The guest's graphics device ([`VmConfig::graphics`]): None, as settings an older
+    /// reims-ctl saved may have it, is reims-vgpu's own device, the default. A create saves it
+    /// by name.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub graphics: Option<Graphics>,
+    #[serde(default)]
+    pub display: Display,
+    #[serde(default)]
+    pub gpu: Gpu,
+    #[serde(default)]
+    pub audio: Audio,
+    #[serde(default)]
+    pub network: Network,
+    #[serde(default)]
+    pub logs: Logs,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub q35: Option<Q35>,
+    /// An arm64 VM's own settings ([`crate::host::Profile::VmappleArm64`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vmapple: Option<Vmapple>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_env: BTreeMap<String, String>,
+    /// The host's USB devices the guest is given while the VM runs (usb.rs), on Linux hosts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub usb: Vec<UsbDevice>,
+    /// The host's whole disks the guest is given while the VM runs (disks.rs), x86-64 VMs' on
+    /// Linux hosts: `[[host_disk]]` tables.
+    #[serde(default, rename = "host_disk", skip_serializing_if = "Vec::is_empty")]
+    pub host_disks: Vec<HostDiskChoice>,
+}
+
+fn default_stop_timeout() -> u64 {
+    DEFAULT_STOP_TIMEOUT.as_secs()
+}
+
+/// How long `stop` waits for the guest by default.
+pub const DEFAULT_STOP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ImageFormat {
+    #[default]
+    Qcow2,
+    Raw,
+}
+
+impl ImageFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ImageFormat::Qcow2 => "qcow2",
+            ImageFormat::Raw => "raw",
+        }
+    }
+
+    /// The format of the image at `path`, from its first bytes: qcow2's magic, else raw.
+    pub fn detect(path: &Path) -> Result<ImageFormat> {
+        use std::io::Read;
+        let mut magic = [0u8; 4];
+        let mut f =
+            std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+        let n = f.read(&mut magic)?;
+        Ok(if n == 4 && magic == *b"QFI\xfb" {
+            ImageFormat::Qcow2
+        } else {
+            ImageFormat::Raw
+        })
+    }
+
+    /// The bytes the guest's disk of the image at `path`, in this format, holds: a qcow2 image's
+    /// virtual size, from its header, or a raw image's length.
+    pub fn guest_bytes(self, path: &Path) -> Result<u64> {
+        match self {
+            ImageFormat::Qcow2 => {
+                use std::io::Read;
+                let mut h = [0u8; 32];
+                std::fs::File::open(path)
+                    .and_then(|mut f| f.read_exact(&mut h))
+                    .with_context(|| format!("read {}", path.display()))?;
+                if h[..4] != *b"QFI\xfb" {
+                    bail!("{} is not a qcow2 image", path.display());
+                }
+                Ok(u64::from_be_bytes(h[24..32].try_into()?))
+            }
+            ImageFormat::Raw => Ok(std::fs::metadata(path)
+                .with_context(|| format!("read {}", path.display()))?
+                .len()),
+        }
+    }
+}
+
+/// The guest's graphics device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Graphics {
+    /// reims-vgpu's own GPU device, QEMU's `reims-graphics-pci`: the guest drives it with
+    /// reims-vgpu's kexts, which reims-ctl puts in the VM's OpenCore image
+    /// ([`crate::prebuilt`]), on the VM's displays ([`Display`]), each in a window of the
+    /// library's. The default. Settings an older reims-ctl saved for apple-gfx, Apple's
+    /// paravirtualized GPU, which reims-vgpu no longer has, read as it ([`crate::migrate`] makes
+    /// their OpenCore image again for it).
+    #[default]
+    #[serde(alias = "apple-gfx")]
+    ReimsVgpu,
+    /// QEMU's VMware SVGA II: one display, the firmware's framebuffer, with no GPU acceleration
+    /// (macOS has no driver for the device), in QEMU's own window.
+    VmwareSvga,
+}
+
+impl Graphics {
+    pub const ALL: [Graphics; 2] = [Graphics::ReimsVgpu, Graphics::VmwareSvga];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            Graphics::ReimsVgpu => "reims-vgpu",
+            Graphics::VmwareSvga => "vmware-svga",
+        }
+    }
+
+    /// Its name, short, for `list`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Graphics::ReimsVgpu => "reims-vgpu",
+            Graphics::VmwareSvga => "VMware SVGA",
+        }
+    }
+
+    /// Its name for the interface's choice and `show`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Graphics::ReimsVgpu => "reims-vgpu, its own GPU device and macOS drivers",
+            Graphics::VmwareSvga => "VMware SVGA, no GPU acceleration",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Graphics> {
+        Graphics::ALL
+            .into_iter()
+            .find(|g| g.id() == s.trim())
+            .with_context(|| format!("graphics is reims-vgpu or vmware-svga, not {s:?}"))
+    }
+
+    /// Whether the library runs the device, and draws its displays in their windows.
+    pub fn library(self) -> bool {
+        self != Graphics::VmwareSvga
+    }
+}
+
+/// The controller an x86-64 VM's system disk is on, which its settings choose.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiskController {
+    /// A SATA disk on ICH9's AHCI controller, at [`Q35::disk_port`]: the disk of a VM whose
+    /// settings choose it, and of one whose settings name no controller, as those of every VM
+    /// made before NVMe was the default do, until a start moves it to NVMe
+    /// ([`Q35::moves_to_nvme`]).
+    #[default]
+    Ahci,
+    /// An NVMe controller of its own, at slot 10: the disk of every VM reims-ctl makes, whose
+    /// settings name it. macOS's Recovery and installer find a new disk on it as on SATA, and an
+    /// installed macOS finds its APFS container on either controller.
+    Nvme,
+    /// A virtio-blk device of its own, at slot 6, which macOS's AppleVirtIO drives. An installed
+    /// macOS 26 starts from its APFS container there (docs/qemu.md, "x86-64 macOS guests: the
+    /// disk on virtio"); whether macOS 11 to 15 do, and whether macOS's Recovery and installer
+    /// find a new disk on it, was not checked.
+    Virtio,
+}
+
+impl DiskController {
+    pub const ALL: [DiskController; 3] = [
+        DiskController::Ahci,
+        DiskController::Nvme,
+        DiskController::Virtio,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            DiskController::Ahci => "ahci",
+            DiskController::Nvme => "nvme",
+            DiskController::Virtio => "virtio",
+        }
+    }
+
+    pub fn describe(self) -> &'static str {
+        match self {
+            DiskController::Ahci => "SATA",
+            DiskController::Nvme => "NVMe",
+            DiskController::Virtio => "virtio",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<DiskController> {
+        DiskController::ALL
+            .into_iter()
+            .find(|d| d.id() == s.trim())
+            .with_context(|| format!("the disk controller is ahci, nvme or virtio, not {s:?}"))
+    }
+}
+
+/// reims-vgpu's displays, one by default and up to [`DISPLAYS_MAX`], each in a window of its own:
+/// each window opens at its display's size of the resolution ([`Display::window_sizes`]), or keeps
+/// its display's shape of it ([`WindowSize::Shape`]), and keeps the size the person gives it,
+/// which its display follows, at the refresh rate of the host
+/// screen it is on, or at the VM's own refresh rate ([`Display::refresh_rate`]). The guest starts
+/// a HiDPI desktop by itself on a display whose window is at least 3840 pixels wide, and offers one
+/// in its Displays settings from 2880 (the kext's HiDPI modes, whose pixels halve exactly: the
+/// guest is offered the window's pixels, the width rounded down to a multiple of 16 and the height
+/// to even). The count an older reims-ctl saved for apple-gfx's displays comes back as
+/// reims-vgpu's ([`saved_display_count`]); its HiDPI and refresh rate are read past, and left out
+/// of the next save, as is the `capture` an older reims-ctl saved, a setting the windows no longer
+/// have.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Display {
+    /// The displays, 1 to [`DISPLAYS_MAX`], each in a window of its own; saved only above 1, so
+    /// a VM of one display saves as one before the setting did.
+    #[serde(
+        skip_serializing_if = "Display::is_one",
+        deserialize_with = "saved_display_count"
+    )]
+    pub count: u32,
+    /// The size each window opens at, `<width>x<height>`, or the shape it keeps,
+    /// `<width>:<height>` ([`WindowSize`]): one for every display, or one for each display,
+    /// comma-separated, in the displays' order.
+    pub resolution: String,
+    /// Borderless windows that fill their screens: every display's.
+    pub borderless: bool,
+    /// The one refresh rate, in hertz, 1 to [`REFRESH_RATE_MAX_HZ`], that every display offers
+    /// the guest each of its sizes at, titled or borderless, and no other; at most the rate of
+    /// the host screen its window is on, which a higher one is lowered to (the library's
+    /// `REIMS_VGPU_WINDOW_REFRESH_RATE`). None, the default, which is not saved: a titled
+    /// window's display offers the rate of the screen it opened on, and a borderless one's the
+    /// rates of the screen it fills. Its key is `refresh_rate`, a key of its own: the `refresh`
+    /// an older reims-ctl saved for apple-gfx is retired ([`RETIRED`]), read past and left out
+    /// of the next save, and never sets it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refresh_rate: Option<f64>,
+}
+
+/// The highest refresh rate a VM's displays take, in hertz ([`Display::refresh_rate`]), the
+/// library's own top for `REIMS_VGPU_WINDOW_REFRESH_RATE`.
+pub const REFRESH_RATE_MAX_HZ: f64 = 1000.0;
+
+/// The most displays reims-vgpu's device takes (the device's `RGFX_DISPLAYS_MAX`, QEMU's
+/// `displays` property's top).
+pub const DISPLAYS_MAX: u32 = 4;
+
+/// The display count a VM's settings saved: an older reims-ctl saved apple-gfx's, 1 to 8, which
+/// comes back as reims-vgpu's, one above [`DISPLAYS_MAX`] as its most.
+fn saved_display_count<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<u32, D::Error> {
+    let n = u32::deserialize(d)?;
+    Ok(if (DISPLAYS_MAX + 1..=8).contains(&n) {
+        DISPLAYS_MAX
+    } else {
+        n
+    })
+}
+
+impl Default for Display {
+    fn default() -> Display {
+        Display {
+            count: 1,
+            resolution: "1920x1080".into(),
+            borderless: false,
+            refresh_rate: None,
+        }
+    }
+}
+
+impl Display {
+    fn is_one(count: &u32) -> bool {
+        *count == 1
+    }
+
+    /// The `displays` reims-vgpu's device is given: none for one, the device's own, which a
+    /// QEMU built before the property takes.
+    pub fn qemu_displays(&self) -> Option<u32> {
+        (self.count != 1).then_some(self.count)
+    }
+
+    /// What each of reims-vgpu's windows opens at, display i's at i, from the resolution: one size
+    /// or shape for every display, or a comma-separated list of one for each ([`WindowSize`]). A
+    /// size is in the host's points (a guest point per host point), shrunk to fit the screen,
+    /// which its guest takes in pixels and follows: measured on a Linux desktop at 2.1x, 1280x720
+    /// opened 1280x720 points and the guest ran 2688x1512. On a headless start, each display's
+    /// mode is its size, or its shape's opening size. An error for an entry that is neither, a
+    /// shape refused ([`parse_window_size`]), or a list of another count than the displays.
+    pub fn window_sizes(&self) -> Result<Vec<WindowSize>> {
+        let sizes = (self.resolution.split(','))
+            .map(|s| parse_window_size(s.trim()))
+            .collect::<Result<Vec<_>>>()?;
+        let count = self.count.max(1) as usize;
+        match sizes.len() {
+            1 => Ok(vec![sizes[0]; count]),
+            n if n == count => Ok(sizes),
+            n => bail!(
+                "the resolution gives {n} sizes for {count} display{}: give one size or shape for \
+                 every display, or one for each display, comma-separated, as 2560x1440,16:9",
+                if count == 1 { "" } else { "s" }
+            ),
+        }
+    }
+
+    /// The device's `resolution`, from [`Display::window_sizes`]: none where every display opens
+    /// at the device's own 1920x1080, as a QEMU built before the property takes; one size or
+    /// shape where every display has it; else each display's, comma-separated, which QEMU's line
+    /// writes with each comma doubled ([`crate::qemu::opt`]). None for a resolution reims-ctl does
+    /// not take.
+    pub fn qemu_resolution(&self) -> Option<String> {
+        self.qemu_resolution_of(self.count.max(1))
+    }
+
+    /// [`Self::qemu_resolution`] for a device of `displays` displays, at least the VM's: those
+    /// past the VM's count, plugged in only while it runs ([`Self::qemu_connected`]), open at
+    /// display 0's size.
+    pub fn qemu_resolution_of(&self, displays: u32) -> Option<String> {
+        let mut sizes = self.window_sizes().ok()?;
+        if sizes.iter().all(|s| *s == sizes[0]) {
+            (sizes[0] != WindowSize::Size(1920, 1080)).then(|| sizes[0].named())
+        } else {
+            sizes.resize(sizes.len().max(displays as usize), sizes[0]);
+            Some(
+                sizes
+                    .iter()
+                    .map(|s| s.named())
+                    .collect::<Vec<_>>()
+                    .join(","),
+            )
+        }
+    }
+
+    /// The device's `connected` on an x86-64 VM, whose device has [`DISPLAYS_MAX`] displays with
+    /// a connected state: the VM's count plugged in at its start, display i where bit i is set.
+    /// `reims-ctl displays NAME --connect N` plugs another in while it runs, and `--disconnect N`
+    /// unplugs one, for that run alone.
+    pub fn qemu_connected(&self) -> u32 {
+        (1 << self.count.clamp(1, DISPLAYS_MAX)) - 1
+    }
+
+    /// [`Display::check`], and more than one display refused on VMware SVGA, which has one. A
+    /// count kept from reims-vgpu waits unused on VMware SVGA, as the resolution does, so only
+    /// a count given with it is checked so.
+    pub fn check_on(&self, graphics: Graphics) -> Result<()> {
+        self.check()?;
+        if graphics == Graphics::VmwareSvga && self.count > 1 {
+            bail!(
+                "VMware SVGA has one display; more displays take reims-vgpu's own device \
+                 (--graphics reims-vgpu)"
+            );
+        }
+        Ok(())
+    }
+
+    pub fn check(&self) -> Result<()> {
+        if !(1..=DISPLAYS_MAX).contains(&self.count) {
+            bail!("a VM has 1 to {DISPLAYS_MAX} displays, not {}", self.count);
+        }
+        if let Some(hz) = self.refresh_rate {
+            check_refresh_rate(hz)?;
+        }
+        self.window_sizes().map(|_| ())
+    }
+}
+
+/// A refresh rate as `--refresh-rate` and the interface take it: a number of hertz, 1 to
+/// [`REFRESH_RATE_MAX_HZ`], such as 60 or 59.94; or `auto`, none ([`Display::refresh_rate`]).
+pub fn parse_refresh_rate(s: &str) -> Result<Option<f64>> {
+    let s = s.trim();
+    if s.eq_ignore_ascii_case("auto") {
+        return Ok(None);
+    }
+    let hz: f64 = s.parse().ok().with_context(|| {
+        format!("a refresh rate is a number of hertz, such as 60 or 59.94, or auto, not {s:?}")
+    })?;
+    check_refresh_rate(hz)?;
+    Ok(Some(hz))
+}
+
+/// An error for a refresh rate a VM does not take: 0, a negative one, one above
+/// [`REFRESH_RATE_MAX_HZ`], or no number at all (NaN or an infinity).
+fn check_refresh_rate(hz: f64) -> Result<()> {
+    if !(1.0..=REFRESH_RATE_MAX_HZ).contains(&hz) {
+        bail!("a refresh rate is 1 to {REFRESH_RATE_MAX_HZ} Hz, not {hz}");
+    }
+    Ok(())
+}
+
+/// What a display's window opens at, an entry of the resolution ([`parse_window_size`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WindowSize {
+    /// `<width>x<height>`: the window opens at that size, and the person resizes it freely.
+    Size(u32, u32),
+    /// `<width>:<height>`, as written (16:10 stays 16:10, which is 8:5 reduced): the window keeps
+    /// that shape. Every size the person drags it to is a whole number of the shape's steps
+    /// ([`shape_step`]), so the guest is offered its pixels whole and fills it, and it opens at
+    /// [`WindowSize::opening`]. The library's window does the keeping (reims-vgpu-window's
+    /// `geometry::Shape`), as QEMU's `resolution` property gives it the shape; reims-ctl checks
+    /// the shape as the library does, and links nothing of it.
+    Shape(u32, u32),
+}
+
+/// The most pixels a shape's step may be either way ([`shape_step`]): the library's
+/// `SHAPE_STEP_MAX`, past which it refuses the shape, as QEMU's `resolution` property does.
+pub const SHAPE_STEP_MAX: u32 = 256;
+
+/// The most rows a window of a shape opens at ([`WindowSize::opening`]): the library's
+/// `SHAPE_DEFAULT_HEIGHT`.
+pub const SHAPE_DEFAULT_HEIGHT: u32 = 1080;
+
+/// The step of shape `a:b`: the least size of its ratio exactly that is a multiple of 16 pixels
+/// wide and an even number high, the guest's modes being so; every size a window of the shape
+/// takes is a whole number of them. 16:9 steps by 32x18, 16:10 by 16x10, 4:3 by 16x12, 64:27 by
+/// 128x54 and 21:9 (7:3) by 112x48.
+pub fn shape_step(a: u32, b: u32) -> (u32, u32) {
+    let g = gcd(a, b).max(1);
+    let (a, b) = (a / g, b / g);
+    let lcm = |x: u32, y: u32| x / gcd(x, y) * y;
+    let k = lcm(16 / gcd(a, 16), 2 / gcd(b, 2));
+    (k * a, k * b)
+}
+
+/// The greatest common divisor of `a` and `b`.
+fn gcd(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        (a, b) = (b, a % b);
+    }
+    a
+}
+
+impl WindowSize {
+    /// The entry as the resolution and QEMU's `resolution` property write it: `2560x1440`, or
+    /// `16:9`.
+    pub fn named(self) -> String {
+        match self {
+            WindowSize::Size(w, h) => format!("{w}x{h}"),
+            WindowSize::Shape(a, b) => format!("{a}:{b}"),
+        }
+    }
+
+    /// The size the window opens at: a size's own, or for a shape the largest of whole steps at
+    /// most [`SHAPE_DEFAULT_HEIGHT`] high, one step at least (16:9 opens at 1920x1080, 16:10 at
+    /// 1728x1080, 4:3 at 1440x1080, 21:9 at 2464x1056), which the window shrinks by whole steps to
+    /// fit its screen.
+    pub fn opening(self) -> (u32, u32) {
+        match self {
+            WindowSize::Size(w, h) => (w, h),
+            WindowSize::Shape(a, b) => {
+                let (w, h) = shape_step(a, b);
+                let steps = (SHAPE_DEFAULT_HEIGHT / h).max(1);
+                (w * steps, h * steps)
+            }
+        }
+    }
+}
+
+/// An entry of the resolution: a size, `<width>x<height>` ([`parse_resolution`]), or a shape,
+/// `<width>:<height>`, each side 1 to 65535. A shape whose step is more than [`SHAPE_STEP_MAX`]
+/// pixels either way is refused (43:18, 3440x1440's, steps by 688x288), saying its reduced
+/// ratio and the nearest shape that is not ([`nearest_shape`]).
+pub fn parse_window_size(s: &str) -> Result<WindowSize> {
+    let Some((a, b)) = s.split_once(':') else {
+        let (w, h) = parse_resolution(s)?;
+        return Ok(WindowSize::Size(w, h));
+    };
+    let side = |v: &str| {
+        v.trim()
+            .parse::<u32>()
+            .ok()
+            .filter(|v| (1..=65535).contains(v))
+    };
+    let (Some(a), Some(b)) = (side(a), side(b)) else {
+        bail!("a shape is <width>:<height>, each 1 to 65535, as 16:9, not {s:?}");
+    };
+    let (w, h) = shape_step(a, b);
+    if w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX {
+        let g = gcd(a, b);
+        let (a, b) = (a / g, b / g);
+        let (p, q) = nearest_shape(a, b);
+        let (pw, ph) = shape_step(p, q);
+        bail!(
+            "a window keeping {a}:{b} could take only sizes in whole steps of {w}x{h} pixels, and \
+             a step is at most {SHAPE_STEP_MAX} pixels either way: the nearest shape that works is \
+             {p}:{q}, in steps of {pw}x{ph}"
+        );
+    }
+    Ok(WindowSize::Shape(a, b))
+}
+
+/// The shape nearest `a:b` whose step is at most [`SHAPE_STEP_MAX`] pixels either way, of sides
+/// up to 64: the nearest ratio (by their logarithms' distance), then the smaller step. 43:18 has
+/// 12:5, and 683:384 (1366x768's) has 16:9.
+pub fn nearest_shape(a: u32, b: u32) -> (u32, u32) {
+    let target = (f64::from(a) / f64::from(b)).ln();
+    let mut best = ((1, 1), f64::INFINITY, u32::MAX);
+    for p in 1..=64 {
+        for q in 1..=64 {
+            let (w, h) = shape_step(p, q);
+            if gcd(p, q) != 1 || w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX {
+                continue;
+            }
+            let off = ((f64::from(p) / f64::from(q)).ln() - target).abs();
+            if off < best.1 || (off == best.1 && w.max(h) < best.2) {
+                best = ((p, q), off, w.max(h));
+            }
+        }
+    }
+    best.0
+}
+
+/// A size of the resolution, `<width>x<height>`, each side 1 to 65535 pixels.
+pub fn parse_resolution(s: &str) -> Result<(u32, u32)> {
+    let (w, h) = s.split_once(['x', 'X']).with_context(|| {
+        format!("resolution must be <width>x<height> or a shape, <width>:<height>, not {s:?}")
+    })?;
+    let w: u32 = w
+        .trim()
+        .parse()
+        .with_context(|| format!("bad width in {s:?}"))?;
+    let h: u32 = h
+        .trim()
+        .parse()
+        .with_context(|| format!("bad height in {s:?}"))?;
+    if !(1..=65535).contains(&w) || !(1..=65535).contains(&h) {
+        bail!("each side of a resolution is 1 to 65535 pixels, not {s:?}");
+    }
+    Ok((w, h))
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Gpu {
+    /// The Vulkan driver's manifest (ICD JSON) that reaches the GPU. Where [`Gpu::select`] is
+    /// none, the loader is limited to it: `VK_DRIVER_FILES`, and each start finds it again first
+    /// ([`crate::gpu`], "A VM's driver at its start"), as a driver update can move it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub driver_file: Option<PathBuf>,
+    /// The GPU's PCI device ID, where its driver drives several GPUs: the loader keeps that GPU
+    /// alone of the driver's where it is limited to [`Gpu::driver_file`],
+    /// `VK_LOADER_DEVICE_ID_FILTER`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<u32>,
+    /// The GPU's PCI vendor and device IDs in hex, `10de:2204`, which the loader lists first, its
+    /// other GPUs and every driver kept: `MESA_VK_DEVICE_SELECT` and `VK_LOADER_DEVICE_SELECT`
+    /// ([`crate::gpu`]).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub select: Option<String>,
+    /// The GPU's PCI address, `0000:02:00.0`, where another GPU of its vendor and device IDs is
+    /// on the host, which those IDs cannot tell from it: the GPU is then named by its address,
+    /// `DRI_PRIME=pci-0000_02_00_0`, which Mesa's device-select layer and the library read
+    /// ([`crate::gpu`], "Two GPUs of the same IDs").
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pci: Option<String>,
+    /// The GPU's name, for display.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl Gpu {
+    /// The vendor and device IDs [`Gpu::select`] names, where it names any.
+    pub fn selected(&self) -> Result<Option<(u32, u32)>> {
+        let Some(s) = self.select.as_deref() else {
+            return Ok(None);
+        };
+        let hex = |x: &str| {
+            (!x.is_empty() && x.len() <= 8 && x.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u32::from_str_radix(x, 16).ok())
+                .flatten()
+        };
+        s.split_once(':')
+            .and_then(|(v, d)| Some((hex(v)?, hex(d)?)))
+            .map(Some)
+            .with_context(|| format!("the GPU's select is vendor:device in hex, not {s:?}"))
+    }
+
+    /// `DRI_PRIME`'s value that names the GPU at [`Gpu::pci`], `pci-0000_02_00_0`, where it has
+    /// an address: its domain, bus, device and function in hex, as `0000:02:00.0` gives them.
+    pub fn dri_prime(&self) -> Result<Option<String>> {
+        let Some(a) = self.pci.as_deref() else {
+            return Ok(None);
+        };
+        let hex = |x: &str, len: usize| {
+            let ok = x.len() == len && x.bytes().all(|b| b.is_ascii_hexdigit());
+            ok.then(|| x.to_ascii_lowercase())
+        };
+        let parts = (|| {
+            let (domain, rest) = a.split_once(':')?;
+            let (bus, rest) = rest.split_once(':')?;
+            let (device, function) = rest.split_once('.')?;
+            let p = [(domain, 4), (bus, 2), (device, 2), (function, 1)];
+            p.into_iter()
+                .map(|(x, len)| hex(x, len))
+                .collect::<Option<Vec<_>>>()
+        })();
+        let Some(parts) = parts else {
+            bail!("the GPU's pci is its PCI address, 0000:02:00.0, not {a:?}");
+        };
+        Ok(Some(format!("pci-{}", parts.join("_"))))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Audio {
+    pub enabled: bool,
+    /// QEMU's audio backend (`pipewire`, `pa`, `alsa`, `none`), used as named; by default, the
+    /// first whose server or device answers at each start (`install::default_audio_backend`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+}
+
+impl Default for Audio {
+    fn default() -> Audio {
+        Audio {
+            enabled: true,
+            backend: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Network {
+    pub enabled: bool,
+    pub mac: String,
+    /// A host port on 127.0.0.1 forwarded to the guest's SSH port ([`ssh_port`]).
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "saved_ssh_port"
+    )]
+    pub ssh_port: Option<u16>,
+    /// Host ports forwarded into the guest over user networking ([`Forward`]): a guest
+    /// service made reachable from the host, and where a forward binds every interface
+    /// ([`ForwardBind::All`]) from the host's network, with no change to the guest's own
+    /// networking.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub forwards: Vec<Forward>,
+}
+
+/// The SSH forward from host port `p`: none for 0, wherever a port is given, as QEMU's
+/// `hostfwd` on port 0 forwards a port nobody is told.
+pub fn ssh_port(p: u16) -> Option<u16> {
+    (p != 0).then_some(p)
+}
+
+/// A saved SSH port: 0, which create saved for `--ssh-port 0` before it meant none there too,
+/// is none.
+fn saved_ssh_port<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<u16>, D::Error> {
+    Ok(Option::<u16>::deserialize(d)?.and_then(ssh_port))
+}
+
+impl Default for Network {
+    fn default() -> Network {
+        Network {
+            enabled: true,
+            mac: random_mac(),
+            ssh_port: None,
+            forwards: Vec::new(),
+        }
+    }
+}
+
+impl Network {
+    /// Refuses forwards QEMU could not take: a port of 0, which forwards a port nobody
+    /// is told, as with [`ssh_port`]; and one host port (under one protocol) forwarded
+    /// twice, the SSH port's included, which the second `hostfwd` could not bind. The
+    /// same port under the other protocol is another forward, and forwards held while
+    /// networking is off are refused by nothing: they are not made, and are made again
+    /// when it is on.
+    pub fn check(&self) -> Result<()> {
+        for (i, f) in self.forwards.iter().enumerate() {
+            f.check()?;
+            if self.forwards[..i]
+                .iter()
+                .any(|o| o.protocol == f.protocol && o.host_port == f.host_port)
+            {
+                bail!(
+                    "host port {}:{} is forwarded twice",
+                    f.protocol.as_str(),
+                    f.host_port
+                );
+            }
+        }
+        if let Some(p) = self.ssh_port
+            && self
+                .forwards
+                .iter()
+                .any(|f| f.protocol == ForwardProtocol::Tcp && f.host_port == p)
+        {
+            bail!("host port tcp:{p} is forwarded twice, as the SSH port and as a forward");
+        }
+        Ok(())
+    }
+}
+
+/// The protocol a forwarded host port speaks, as QEMU's `hostfwd` spells it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardProtocol {
+    /// TCP, the default.
+    #[default]
+    Tcp,
+    /// UDP.
+    Udp,
+}
+
+impl ForwardProtocol {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForwardProtocol::Tcp => "tcp",
+            ForwardProtocol::Udp => "udp",
+        }
+    }
+}
+
+/// The host address a forwarded port binds: this host alone, or every interface, so the
+/// guest's service is reachable from the host's network. It never names one interface:
+/// an address picked where the VM was made goes stale when the host's network changes,
+/// where binding every interface does not.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardBind {
+    /// 127.0.0.1: reachable from this host only. The default.
+    #[default]
+    Loopback,
+    /// 0.0.0.0: every host interface, the host's network included.
+    All,
+}
+
+impl ForwardBind {
+    pub fn addr(self) -> &'static str {
+        match self {
+            ForwardBind::Loopback => "127.0.0.1",
+            ForwardBind::All => "0.0.0.0",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s {
+            "127.0.0.1" | "loopback" => Ok(ForwardBind::Loopback),
+            "0.0.0.0" | "all" => Ok(ForwardBind::All),
+            _ => bail!(
+                "a forward binds 127.0.0.1 (this host only) or 0.0.0.0 (every \
+                 interface), not {s:?}"
+            ),
+        }
+    }
+}
+
+/// One host port forwarded into the guest over user networking: QEMU's `hostfwd`, as
+/// `--forward` spells it (`tcp:0.0.0.0:1445-:445`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Forward {
+    /// The protocol it speaks. TCP unless named.
+    #[serde(default)]
+    pub protocol: ForwardProtocol,
+    /// The host address it binds. This host alone unless it binds every interface.
+    #[serde(default)]
+    pub bind: ForwardBind,
+    /// The host port it listens on.
+    pub host_port: u16,
+    /// The guest address it forwards to, where one is named. None is user networking's
+    /// own guest address, as QEMU's empty guest address is.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guest_addr: Option<Ipv4Addr>,
+    /// The guest port it forwards to.
+    pub guest_port: u16,
+}
+
+impl Forward {
+    /// A forward as `--forward` spells one, QEMU's own `hostfwd` spelling with its
+    /// protocol optional: `[tcp|udp:]<bind>:<host port>-<guest port>`, and
+    /// `[tcp|udp:]<bind>:<host port>-<guest addr>:<guest port>` where the guest address
+    /// is named. The bind is 127.0.0.1 or 0.0.0.0 (or `loopback` and `all`).
+    pub fn parse(s: &str) -> Result<Self> {
+        let (protocol, rest) = match s.split_once(':') {
+            Some((p, rest)) if p.eq_ignore_ascii_case("tcp") => (ForwardProtocol::Tcp, rest),
+            Some((p, rest)) if p.eq_ignore_ascii_case("udp") => (ForwardProtocol::Udp, rest),
+            _ => (ForwardProtocol::Tcp, s),
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        let (bind_s, host_s, guest_s) = match parts.as_slice() {
+            [bind, host, guest] => (*bind, *host, *guest),
+            _ => bail!(
+                "a forward is [tcp|udp:]<bind>:<host port>-<guest port> (for example \
+                 tcp:0.0.0.0:1445-:445), not {s:?}"
+            ),
+        };
+        // The host port and the guest address share one part, as QEMU spells them:
+        // `2222-` (no address named) or `2222-10.0.2.15`.
+        let Some((host_s, addr_s)) = host_s.split_once('-') else {
+            bail!(
+                "a forward is [tcp|udp:]<bind>:<host port>-<guest port> (for example \
+                 tcp:0.0.0.0:1445-:445), not {s:?}"
+            );
+        };
+        let bind = ForwardBind::parse(bind_s).with_context(|| {
+            format!("a forward is [tcp|udp:]<bind>:<host port>-<guest port>, not {s:?}")
+        })?;
+        let host_port: u16 = host_s
+            .parse()
+            .with_context(|| format!("a forward's host port, in {s:?}"))?;
+        let guest_port: u16 = guest_s
+            .parse()
+            .with_context(|| format!("a forward's guest port, in {s:?}"))?;
+        let guest_addr = if addr_s.is_empty() {
+            None
+        } else {
+            Some(
+                addr_s
+                    .parse::<Ipv4Addr>()
+                    .with_context(|| format!("a forward's guest address, in {s:?}"))?,
+            )
+        };
+        let forward = Forward {
+            protocol,
+            bind,
+            host_port,
+            guest_addr,
+            guest_port,
+        };
+        forward.check()?;
+        Ok(forward)
+    }
+
+    /// The SSH port's forward from host port `p` ([`Network::ssh_port`]): tcp on 127.0.0.1 to the
+    /// guest's port 22.
+    pub fn ssh(p: u16) -> Self {
+        Forward {
+            protocol: ForwardProtocol::Tcp,
+            bind: ForwardBind::Loopback,
+            host_port: p,
+            guest_addr: None,
+            guest_port: 22,
+        }
+    }
+
+    /// Refuses a forward QEMU could not make: a port of 0, which forwards a port nobody
+    /// is told.
+    pub fn check(&self) -> Result<()> {
+        if self.host_port == 0 {
+            bail!("a forward's host port is 1 to 65535, not 0");
+        }
+        if self.guest_port == 0 {
+            bail!("a forward's guest port is 1 to 65535, not 0");
+        }
+        Ok(())
+    }
+
+    /// This forward as QEMU's `hostfwd` takes it: `tcp:0.0.0.0:1445-:445`, with the
+    /// guest address where one is named.
+    pub fn hostfwd(&self) -> String {
+        let guest = match &self.guest_addr {
+            Some(a) => format!("{a}:{}", self.guest_port),
+            None => format!(":{}", self.guest_port),
+        };
+        format!(
+            "{}:{}:{}-{}",
+            self.protocol.as_str(),
+            self.bind.addr(),
+            self.host_port,
+            guest
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Logs {
+    /// The library's log at `level`, the guest's serial console and QEMU's timestamps, into
+    /// `logs/`. Off, QEMU's log still keeps QEMU's own errors, and the library's warnings and
+    /// device resets, which reims-ctl's warnings read.
+    pub enabled: bool,
+    /// `REIMS_VGPU_LOG`'s filter: a level, and `target=level` pairs.
+    pub level: String,
+}
+
+impl Default for Logs {
+    fn default() -> Logs {
+        Logs {
+            enabled: false,
+            level: "info".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Q35 {
+    /// The OpenCore image, in the VM's directory: made for it, or a copy of one given.
+    pub opencore: PathBuf,
+    #[serde(default)]
+    pub opencore_format: ImageFormat,
+    /// The SHA-256, in lowercase hex, of the image a renewal kept in the VM's directory when it
+    /// made the VM's image new, as [`crate::opencore::OLD_IMAGE`] or
+    /// [`crate::opencore::OLD_QCOW2`] by its format: the one file the next such renewal replaces,
+    /// or removes where it keeps an image of the other format, while its bytes are these
+    /// ([`crate::opencore::renew_keeping`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub opencore_kept: Option<String>,
+    /// OVMF's code and variables (copies in the VM's directory).
+    pub firmware_code: PathBuf,
+    pub firmware_vars: PathBuf,
+    /// The installer, a raw image (reims-util's offline installer, or a recovery image's raw
+    /// copy) attached as a disk, whose writes go to a temporary overlay: used in place where
+    /// absolute; `installer.img`, the VM's raw copy of a DMG (`create::installer_media`), which a
+    /// change of installer deletes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub installer: Option<PathBuf>,
+    #[serde(default = "default_cpu_model")]
+    pub cpu_model: String,
+    #[serde(default = "default_cpu_flags")]
+    pub cpu_flags: String,
+    /// The system disk's controller, where the settings name one ([`Q35::controller`]): NVMe for
+    /// every VM reims-ctl makes. Settings that name none, as those of every VM made before NVMe
+    /// was the default do, have the disk on SATA until a start moves it to NVMe and names NVMe
+    /// here ([`Q35::moves_to_nvme`]); settings that name SATA keep it there, written as `ahci`.
+    /// The settings may move it to another, before macOS is installed or after. OpenCore's saved
+    /// boot entry names the controller and the port, so after an installed VM's move an attached
+    /// installer may boot instead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disk_controller: Option<DiskController>,
+    /// The system disk's AHCI port, on [`DiskController::Ahci`]: 3, after OpenCore's 2.
+    #[serde(default = "default_disk_port")]
+    pub disk_port: u32,
+}
+
+impl Q35 {
+    /// The controller the system disk is on with the settings as they are: the one they name,
+    /// or SATA where they name none.
+    pub fn controller(&self) -> DiskController {
+        self.disk_controller.unwrap_or(DiskController::Ahci)
+    }
+
+    /// Whether a start moves the system disk from SATA to NVMe, the controller of every VM
+    /// reims-ctl makes, and names NVMe in the settings ([`crate::runtime::prepare`]): where the
+    /// settings name no controller, as those of a VM made before NVMe was the default do, and no
+    /// installer is attached. An attached installer keeps the disk on SATA until it is ejected:
+    /// an install in progress finds its next stage on the disk by its SATA path, and OpenCore,
+    /// whose saved boot entry names that path, may boot the installer instead of a disk moved.
+    pub fn moves_to_nvme(&self) -> bool {
+        self.disk_controller.is_none() && self.installer.is_none()
+    }
+
+    /// Names NVMe as the system disk's controller where a start moves the disk there
+    /// ([`Q35::moves_to_nvme`]); whether it did.
+    pub fn move_to_nvme(&mut self) -> bool {
+        let moves = self.moves_to_nvme();
+        if moves {
+            self.disk_controller = Some(DiskController::Nvme);
+        }
+        moves
+    }
+
+    /// The controller the next start puts the system disk on: NVMe where it moves the disk
+    /// there ([`Q35::moves_to_nvme`]), else [`Q35::controller`].
+    pub fn controller_at_start(&self) -> DiskController {
+        if self.moves_to_nvme() {
+            DiskController::Nvme
+        } else {
+            self.controller()
+        }
+    }
+
+    /// The AHCI port the installer is attached at: 4, past OpenCore's 2 and the system disk's
+    /// 3, or 5 past an AHCI system disk on 4.
+    pub fn installer_port(&self) -> u32 {
+        if self.controller() == DiskController::Ahci && self.disk_port == 4 {
+            5
+        } else {
+            4
+        }
+    }
+
+    /// The AHCI ports the host's disks a VM is given take, in their order (disks.rs): ICH9's
+    /// six, less OpenCore's, 2, the system disk's where it is on AHCI, and the installer's,
+    /// whether one is attached or not, so a disk keeps its port as installers come and go.
+    pub fn host_disk_ports(&self) -> Vec<u32> {
+        (0..6)
+            .filter(|&p| {
+                p != 2
+                    && p != self.installer_port()
+                    && !(self.controller() == DiskController::Ahci && p == self.disk_port)
+            })
+            .collect()
+    }
+}
+
+/// An arm64 VM's own settings: what its restore left beside its disk (restore.rs).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Vmapple {
+    /// The auxiliary storage, in the VM's directory: iBoot's NVRAM and the boot's records, with
+    /// Virtualization.framework's 16 KiB header; `aux.img.trimmed` beside it is the same without
+    /// the header, which QEMU attaches ([`Vm::aux_trimmed`]): a start makes it where it is
+    /// missing, and the guest keeps its NVRAM there from then on.
+    pub aux: PathBuf,
+    /// The VM's ECID, which every ticket of its macOS is bound to, and QEMU's `vmapple,uuid`.
+    /// Saved as text, `0x` and 16 hex digits: TOML's integers stop at 2^63, below many ECIDs.
+    #[serde(with = "ecid")]
+    pub ecid: u64,
+}
+
+/// An ECID in settings: written as `"0x…"`, and read from that, from decimal text, or from an
+/// integer, as settings of an earlier reims-ctl hold it.
+mod ecid {
+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
+
+    pub fn serialize<S: Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&format!("{v:#018x}"))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Ecid {
+            Int(i64),
+            Text(String),
+        }
+        match Ecid::deserialize(d)? {
+            Ecid::Int(i) => u64::try_from(i).map_err(D::Error::custom),
+            Ecid::Text(t) => {
+                let t = t.trim();
+                match t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
+                    Some(hex) => u64::from_str_radix(hex, 16),
+                    None => t.parse(),
+                }
+                .map_err(|e| D::Error::custom(format!("ecid {t:?}: {e}")))
+            }
+        }
+    }
+}
+
+/// Skylake-Client without TSX: macOS boots on it without an OpenCore CPUID spoof, and it has no
+/// AVX-512, whose state XNU mishandles on AMD hosts (docs/qemu.md, "x86-64 macOS guests: the CPU
+/// model").
+pub fn default_cpu_model() -> String {
+    "Skylake-Client-noTSX-IBRS".into()
+}
+
+pub fn default_cpu_flags() -> String {
+    "+ssse3,+sse4.2,+popcnt,+avx,+aes,+xsave,+xsaveopt,check".into()
+}
+
+fn default_disk_port() -> u32 {
+    3
+}
+
+/// A USB device of the host's that the guest is given while the VM runs (usb.rs): one
+/// `[[usb]]` table of the settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UsbDevice {
+    /// Its vendor and product IDs, `vvvv:pppp` in hex, as lsusb shows them: the device wherever
+    /// it is plugged in.
+    pub id: String,
+    /// Where it is plugged in, for a device chosen while the host had another with its IDs:
+    /// Linux's name for the port, such as `3-2.1` (bus 3, the hub on port 2, its port 1). With
+    /// it the guest gets only the device in that port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+    /// Its name when it was chosen, shown while it is not plugged in.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    /// For one of Apple's iOS devices chosen on a Linux host, its serial number: the name of the
+    /// marker that keeps the host's usbmuxd off it while the VM runs (usb.rs, `UDEV_HOLD_RULE`),
+    /// which must be there before the device is plugged in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial: Option<String>,
+}
+
+impl UsbDevice {
+    /// Its vendor and product IDs.
+    pub fn ids(&self) -> Result<(u16, u16)> {
+        let bad = || {
+            anyhow::anyhow!(
+                "a USB device's ID is its vendor and product IDs in hex, as lsusb shows them, \
+                 such as 1050:0407, not {:?}",
+                self.id
+            )
+        };
+        let (v, p) = self.id.split_once(':').ok_or_else(bad)?;
+        let hex = |s: &str| {
+            (s.len() == 4 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+                .then(|| u16::from_str_radix(s, 16).ok())
+                .flatten()
+        };
+        Ok((hex(v).ok_or_else(bad)?, hex(p).ok_or_else(bad)?))
+    }
+
+    /// Its port's bus and the port numbers from there, as QEMU's `hostbus` and `hostport` take
+    /// them: `3-2.1` is bus 3 and `2.1`.
+    pub fn bus_port(&self) -> Result<Option<(u32, &str)>> {
+        let Some(p) = self.port.as_deref() else {
+            return Ok(None);
+        };
+        parse_usb_port(p)
+            .map(Some)
+            .with_context(|| format!("{}: {:?} names no USB port", self.id, p))
+    }
+
+    pub fn check(&self) -> Result<()> {
+        self.ids()?;
+        self.bus_port()?;
+        Ok(())
+    }
+}
+
+/// A whole disk of the host's that the guest is given while the VM runs (disks.rs): one
+/// `[[host_disk]]` table of the settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostDiskChoice {
+    /// Its file: its link in `/dev/disk/by-id`, which follows the disk across reboots and
+    /// ports, or a loop device's file in `/dev`.
+    pub path: PathBuf,
+    /// Its name and size when it was chosen, shown while it is not attached.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+}
+
+/// A USB port's name as Linux gives it (`3-2.1`): its bus, and the port numbers from the bus's
+/// root hub, at most 7 (USB's tiers).
+pub fn parse_usb_port(p: &str) -> Option<(u32, &str)> {
+    let (bus, ports) = p.split_once('-')?;
+    let number = |s: &str| {
+        (1..=3).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit()) && !s.starts_with('0')
+    };
+    if !number(bus) || ports.split('.').count() > 7 || !ports.split('.').all(number) {
+        return None;
+    }
+    Some((bus.parse().ok()?, ports))
+}
+
+impl VmConfig {
+    pub fn check(&self) -> Result<()> {
+        check_name(&self.name)?;
+        if self.cpus == 0 || self.cpus > 256 {
+            bail!("cpus must be 1 to 256, not {}", self.cpus);
+        }
+        if self.memory_mib < 2048 {
+            bail!("memory must be at least 2 GiB, not {} MiB", self.memory_mib);
+        }
+        self.display.check()?;
+        self.gpu.selected()?;
+        self.gpu.dri_prime()?;
+        for k in self.extra_env.keys() {
+            check_env_name(k)?;
+        }
+        check_mac(&self.network.mac)?;
+        self.network.check().with_context(|| self.name.clone())?;
+        self.check_usb()?;
+        self.check_host_disks()?;
+        match self.profile {
+            Profile::Q35X86_64 if self.q35.is_none() => {
+                bail!("{}: no [q35] settings", self.name)
+            }
+            Profile::VmappleArm64 if self.vmapple.is_none() => {
+                bail!("{}: no [vmapple] settings", self.name)
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Refuses USB devices the VM cannot be given: more than its machine takes
+    /// ([`crate::usb::devices_max`]), said with what the other machine takes; one named twice,
+    /// which QEMU would refuse by its id; and an ID or port that names no device.
+    fn check_usb(&self) -> Result<()> {
+        let max = |p| crate::usb::devices_max(p);
+        if self.usb.len() > max(self.profile) {
+            let (this, other, other_max) = match self.profile {
+                Profile::Q35X86_64 => ("an x86-64", "an arm64", max(Profile::VmappleArm64)),
+                Profile::VmappleArm64 => ("an arm64", "an x86-64", max(Profile::Q35X86_64)),
+            };
+            bail!(
+                "{}: {this} VM takes {} USB devices at most ({other} VM takes {other_max}), not {}",
+                self.name,
+                max(self.profile),
+                self.usb.len()
+            );
+        }
+        for (i, u) in self.usb.iter().enumerate() {
+            u.check().with_context(|| self.name.clone())?;
+            if self.usb[..i]
+                .iter()
+                .any(|o| crate::usb::qemu_id(o) == crate::usb::qemu_id(u))
+            {
+                bail!("{}: USB device {} is chosen twice", self.name, u.id);
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses host disks the VM cannot be given: more than the SATA ports its own disks leave
+    /// free ([`Q35::host_disk_ports`]), one chosen twice, and a file outside `/dev`.
+    fn check_host_disks(&self) -> Result<()> {
+        if let Some(q) = &self.q35 {
+            let n = q.host_disk_ports().len();
+            if self.host_disks.len() > n {
+                bail!(
+                    "{}: a VM takes {n} of the host's disks at most, on the SATA ports its own \
+                     disks leave free, not {}",
+                    self.name,
+                    self.host_disks.len()
+                );
+            }
+        }
+        for (i, d) in self.host_disks.iter().enumerate() {
+            if !d.path.starts_with("/dev") {
+                bail!(
+                    "{}: a disk of the host's is a file in /dev, not {}",
+                    self.name,
+                    d.path.display()
+                );
+            }
+            if self.host_disks[..i].iter().any(|o| o.path == d.path) {
+                bail!(
+                    "{}: the disk {} is chosen twice",
+                    self.name,
+                    d.path.display()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// How long `stop` waits for the guest to shut down before it powers the VM off: `None`
+    /// for a timeout of 0, no limit, as an SSH port of 0 is no forward. A stop then waits until
+    /// the guest shuts down, which may ask about unsaved documents for as long as they stay
+    /// open, or until QEMU pauses the VM for a full disk, which ends it with an error; only a
+    /// forced stop powers the VM off.
+    pub fn stop_timeout(&self) -> Option<std::time::Duration> {
+        stop_timeout(self.stop_timeout_secs)
+    }
+
+    /// The guest's graphics device: the settings', else reims-vgpu's own.
+    pub fn graphics(&self) -> Graphics {
+        self.graphics.unwrap_or_default()
+    }
+}
+
+impl VmConfig {
+    /// What in these settings the VM's guest does not work with, each a sentence to show the
+    /// user: audio off, without which the streaming players of Apple's browser fail
+    /// (docs/qemu.md, "x86-64 macOS guests: audio").
+    pub fn incompatibilities(&self) -> Vec<String> {
+        let mut w = Vec::new();
+        if !self.audio.enabled {
+            w.push(format!(
+                "Audio is off, and without an audio device an x86-64 macOS guest's Safari can't \
+                 play YouTube or other streaming video. Turn it on; to keep the guest silent, \
+                 also run reims-ctl set {} --audio-backend none.",
+                self.name
+            ));
+        }
+        w
+    }
+}
+
+/// A stop timeout of `secs` seconds: `None` for 0, no limit ([`VmConfig::stop_timeout`]).
+pub fn stop_timeout(secs: u64) -> Option<std::time::Duration> {
+    (secs != 0).then(|| std::time::Duration::from_secs(secs))
+}
+
+pub fn check_name(name: &str) -> Result<()> {
+    let ok = !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if !ok {
+        bail!(
+            "a VM's name is 1 to 64 letters, digits, '-', '_' or '.', not starting with '-' or '.': {name:?}"
+        );
+    }
+    Ok(())
+}
+
+/// An environment variable's name for QEMU's environment: letters, digits and '_', not
+/// starting with a digit, as the shell's `export` in a printed command takes it.
+pub fn check_env_name(k: &str) -> Result<()> {
+    let ok = k.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && k.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+    if !ok {
+        bail!(
+            "an environment variable's name is letters, digits and '_', not starting with a \
+             digit: {k:?}"
+        );
+    }
+    Ok(())
+}
+
+/// The words of `text`, one shell-quoted string as `--extra-args` and the interface's fields take
+/// it, read as `sh` reads them. A backslash is taken only between single quotes, where it is
+/// itself: outside quotes the shell's quoting drops it, and between double quotes it takes one
+/// before `\`, `"`, `$` or a backtick with the next character, so a Windows path such as
+/// `D:\vms\a.qcow2` would reach QEMU as `D:vmsa.qcow2`. Such a backslash anywhere else is refused,
+/// naming its word and `what`, the flag or field, as unbalanced quotes are. Words already saved
+/// are a list and are never split again; a field shows them with [`quote_word`].
+pub fn split_args(text: &str, what: &str) -> Result<Vec<String>> {
+    if let Some(word) = escaped_word(text) {
+        bail!(
+            "{what}: a backslash outside single quotes, in {word}: the shell's quoting drops it, \
+             or takes it with the next character, between double quotes too. Put a Windows path \
+             between single quotes, as 'D:\\vms\\a.qcow2', and quote a space or a quote rather \
+             than put a backslash before it"
+        );
+    }
+    shlex::split(text).with_context(|| format!("{what}: unbalanced quotes"))
+}
+
+/// The word of `text` that holds its first backslash outside single quotes, as written
+/// ([`split_args`]); None where it has none. A backslash outside single quotes escapes the
+/// character after it, as the shell's quoting reads it, so that character ends no word or quote.
+fn escaped_word(text: &str) -> Option<&str> {
+    let mut quote = None;
+    let (mut start, mut in_word, mut found, mut escaped) = (0, false, false, false);
+    for (i, c) in text.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') if c == '\'' => quote = None,
+            Some('\'') => {}
+            Some(_) => match c {
+                '"' => quote = None,
+                '\\' => (found, escaped) = (true, true),
+                _ => {}
+            },
+            None if matches!(c, ' ' | '\t' | '\n') => {
+                if found {
+                    return Some(&text[start..i]);
+                }
+                in_word = false;
+            }
+            None => {
+                if !in_word {
+                    (start, in_word) = (i, true);
+                }
+                match c {
+                    '\'' | '"' => quote = Some(c),
+                    '\\' => (found, escaped) = (true, true),
+                    _ => {}
+                }
+            }
+        }
+    }
+    if found { Some(&text[start..]) } else { None }
+}
+
+/// `word` written as [`split_args`] reads it back, for a field that shows saved words: shlex's
+/// quoting where that writes no backslash, else between single quotes, with each single quote of
+/// the word's own between double quotes. shlex writes a backslash of the word's, and a double
+/// quote beside a single one, between double quotes with a backslash before it, which
+/// `split_args` refuses.
+pub fn quote_word(word: &str) -> String {
+    match shlex::try_quote(word) {
+        Ok(q) if !q.contains('\\') => q.into_owned(),
+        _ => format!("'{}'", word.replace('\'', r#"'"'"'"#)),
+    }
+}
+
+/// A MAC as QEMU's `mac` property takes it: six pairs of hex digits, each pair after the first
+/// following a ':' or a '-' (hw/core/qdev-properties-system.c, set_mac).
+pub fn check_mac(mac: &str) -> Result<()> {
+    let b = mac.as_bytes();
+    let ok = b.len() == 17
+        && b.chunks(3).all(|p| {
+            p[0].is_ascii_hexdigit()
+                && p[1].is_ascii_hexdigit()
+                && p.get(2).is_none_or(|s| matches!(s, b':' | b'-'))
+        });
+    if !ok {
+        bail!(
+            "a MAC is six pairs of hex digits joined by ':' or '-', such as \
+             52:54:00:12:34:56, not {mac:?}"
+        );
+    }
+    Ok(())
+}
+
+/// A locally administered MAC in QEMU's 52:54:00 prefix, its last three bytes from the OS's
+/// random source (the getrandom crate's, on Windows `ProcessPrng`).
+pub fn random_mac() -> String {
+    let mut b = [0u8; 3];
+    getrandom::fill(&mut b).expect("the OS's random source");
+    format!("52:54:00:{:02x}:{:02x}:{:02x}", b[0], b[1], b[2])
+}
+
+/// A size such as `8G`, `8GiB`, `512M` or `1.5T`, in MiB; a bare number is GiB.
+pub fn parse_size_mib(s: &str) -> Result<u64> {
+    let t = s.trim();
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let n: f64 = num
+        .parse()
+        .with_context(|| format!("not a size: {s:?} (try 8G or 512M)"))?;
+    let mul = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "g" | "gb" | "gib" => 1024.0,
+        "m" | "mb" | "mib" => 1.0,
+        "t" | "tb" | "tib" => 1024.0 * 1024.0,
+        _ => bail!("not a size: {s:?} (try 8G or 512M)"),
+    };
+    let mib = (n * mul).round();
+    if !(1.0..=1e12).contains(&mib) {
+        bail!("not a size: {s:?}");
+    }
+    Ok(mib as u64)
+}
+
+pub fn format_mib(mib: u64) -> String {
+    if mib >= 1024 && mib.is_multiple_of(1024) {
+        format!("{}G", mib / 1024)
+    } else {
+        format!("{mib}M")
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Vm {
+    pub dir: PathBuf,
+    pub config: VmConfig,
+}
+
+impl Vm {
+    pub fn load(dir: &Path) -> Result<Vm> {
+        let file = dir.join(CONFIG_FILE);
+        let text =
+            std::fs::read_to_string(&file).with_context(|| format!("read {}", file.display()))?;
+        let config: VmConfig =
+            toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
+        Ok(Vm {
+            dir: dir.to_path_buf(),
+            config,
+        })
+    }
+
+    /// Writes the settings into `vm.toml`, over the file as it is: what another build of
+    /// reims-ctl wrote there and this one does not know stays in its place and form, and the
+    /// keys an older build wrote that this one retired ([`RETIRED`]) go
+    /// ([`crate::record::text_over`]). Refused, with the file left as it is, where this build
+    /// can't read it, or can't keep what it holds through the save ([`crate::record::Refused`]).
+    pub fn save(&self) -> Result<()> {
+        self.config.check()?;
+        let file = self.dir.join(CONFIG_FILE);
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(&self.config, &file, old.as_deref(), &RETIRED)?;
+        crate::record::replace(&file, text.as_bytes())
+            .with_context(|| format!("write {}", file.display()))
+    }
+
+    pub fn name(&self) -> &str {
+        &self.config.name
+    }
+
+    /// `p` against the VM's directory, unless absolute, in the host's own form
+    /// ([`paths::native`]): on Windows the settings of a VM made before reims-ctl wrote its paths
+    /// there with `\` alone can name a file with `/` inside its path, as an installer reims-util
+    /// downloaded into `~\.local/share\reims-ctl\installers`.
+    pub fn path(&self, p: &Path) -> PathBuf {
+        paths::native(if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            self.dir.join(p)
+        })
+    }
+
+    pub fn disk(&self) -> PathBuf {
+        self.path(&self.config.disk)
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.dir.join("logs")
+    }
+
+    pub fn qemu_log(&self) -> PathBuf {
+        self.logs_dir().join("qemu.log")
+    }
+
+    pub fn serial_log(&self) -> PathBuf {
+        self.logs_dir().join("serial.log")
+    }
+
+    pub fn pidfile(&self) -> PathBuf {
+        pidfile_in(&self.dir)
+    }
+
+    /// The files the VM runs on, wherever they are: its disk, and its OpenCore image, firmware
+    /// and installer.
+    pub fn files(&self) -> Vec<PathBuf> {
+        let mut v = vec![self.disk()];
+        if let Some(q) = &self.config.q35 {
+            v.extend([&q.opencore, &q.firmware_code, &q.firmware_vars].map(|p| self.path(p)));
+            v.extend(q.installer.as_deref().map(|p| self.path(p)));
+        }
+        if let Some(a) = &self.config.vmapple {
+            v.push(self.path(&a.aux));
+            v.push(self.aux_trimmed());
+            v.push(self.ambrosia_config());
+        }
+        v
+    }
+
+    /// An arm64 VM's own configuration for Ambrosia, `config.cpio` beside its [`Vmapple::aux`]:
+    /// reims-restore writes it for a VM it restores, the patches that swap the guest's
+    /// LocalPolicy anchors for the project's, which reims-ctl adds to the bundle the VM boots with
+    /// ([`crate::prebuilt::ambrosia_bundle`]). A VM Virtualization.framework installed has none.
+    pub fn ambrosia_config(&self) -> PathBuf {
+        self.aux_trimmed().with_file_name("config.cpio")
+    }
+
+    /// An arm64 VM's auxiliary storage as QEMU attaches it: `<aux>.trimmed`, beside its
+    /// [`Vmapple::aux`], without its header ([`crate::runtime::trim_aux`]).
+    pub fn aux_trimmed(&self) -> PathBuf {
+        let aux = self
+            .config
+            .vmapple
+            .as_ref()
+            .map_or_else(|| PathBuf::from("aux.img"), |a| a.aux.clone());
+        let mut name = self.path(&aux).into_os_string();
+        name.push(".trimmed");
+        PathBuf::from(name)
+    }
+
+    /// The QMP socket a start makes the VM's QEMU listen on. On Windows it is
+    /// [`qmp_socket_outside`] the VM's directory, in the runtime directory, for every VM: Windows
+    /// makes a Unix socket a reparse point, which exFAT and FAT32 do not hold, so QEMU could not
+    /// listen in a VM's directory on such a drive. Elsewhere it is [`qmp_socket_in`] the VM's
+    /// directory where that path fits, and the same socket outside it where it does not.
+    pub fn qmp_socket_made(&self) -> PathBuf {
+        let (runtime, short) = (paths::runtime_dir(), paths::short_runtime_dir());
+        if cfg!(windows) {
+            qmp_socket_outside(&self.dir, &runtime, &short)
+        } else {
+            qmp_socket_in(&self.dir, &runtime, &short)
+        }
+    }
+
+    /// The QMP socket of the VM's QEMU: the one a start makes ([`Vm::qmp_socket_made`]), or
+    /// `qmp.sock` in the VM's directory where only that one is there ([`found_socket`]), which
+    /// reims-ctl before 2026-12-06 made QEMU listen on on Windows: a VM it started, still running
+    /// after an update, is reached there, and a stop shuts it down rather than powering it off.
+    /// That fallback is for those VMs alone, started before the update: it goes at the first
+    /// cleanup after a weekly release has carried the new path.
+    pub fn qmp_socket(&self) -> PathBuf {
+        found_socket(self.qmp_socket_made(), self.dir.join(OWN_QMP_SOCKET), |p| {
+            std::fs::symlink_metadata(p).is_ok()
+        })
+    }
+}
+
+/// The pid file QEMU writes in a VM's directory while it runs.
+pub fn pidfile_in(dir: &Path) -> PathBuf {
+    dir.join("qemu.pid")
+}
+
+/// The longest path a Unix socket of reims-ctl's takes: std refuses one of sun_path's size or
+/// more, which on macOS is 104 bytes (Linux's is 108), though macOS and QEMU take 104 (measured
+/// 2026-10-23, M3 Max). Windows' sun_path is 108 bytes, which reims-ctl's own connection takes
+/// NUL-terminated (`os::windows::socket`), and QEMU's `-qmp unix:` takes a path of up to 108.
+const SOCKET_PATH_MAX: usize = if cfg!(windows) { 107 } else { 103 };
+
+/// Refuses `socket`, a QMP socket's path, where it is longer than a Unix socket's path can be
+/// ([`SOCKET_PATH_MAX`]), saying the path and its length, before QEMU runs: on Windows, a long
+/// `%TEMP%` (a long user name, or a profile kept elsewhere) leaves the runtime directory no room
+/// for [`qmp_socket_outside`]'s name. Elsewhere the short runtime directory always has room.
+pub fn check_socket_path(socket: &Path) -> Result<()> {
+    let len = socket.as_os_str().len();
+    if len > SOCKET_PATH_MAX {
+        bail!(
+            "the VM's QMP socket, {}, is {len} bytes long, past the {SOCKET_PATH_MAX} a Unix \
+             socket's path takes: point the user's TMP and TEMP variables, where Windows keeps \
+             the user's temporary files, at a shorter directory",
+            socket.display()
+        );
+    }
+    Ok(())
+}
+
+/// The name of a QMP socket in the VM's own directory.
+const OWN_QMP_SOCKET: &str = "qmp.sock";
+
+/// 16 hex digits of the FNV-1a hash of `bytes`, a socket's name in the runtime directory.
+fn hashed_name(bytes: &[u8]) -> String {
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3)
+    });
+    format!("{hash:016x}.qmp")
+}
+
+/// The QMP socket of the VM in `dir`: `qmp.sock` in `dir` where that path is shorter than 100
+/// bytes, where earlier reims-ctl put it too, so a VM it started is found; else the socket
+/// [`qmp_socket_outside`] `dir`, named for the directory, as on Windows. A socket named for the
+/// VM would be one socket for same-named VMs of two lists of VMs, and the second QEMU to start
+/// would take its path from the first.
+pub fn qmp_socket_in(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
+    let own = dir.join(OWN_QMP_SOCKET);
+    if own.as_os_str().len() < 100 {
+        return own;
+    }
+    qmp_socket_outside(dir, runtime, short)
+}
+
+/// The QMP socket of the VM in `dir`, outside it whatever the file system `dir` is on:
+/// `<hash>.qmp` in `runtime`, 16 hex digits of the FNV-1a hash of `dir`'s path as the OS
+/// spells it (`std::fs::canonicalize`; `dir` as given where that fails), or in `short` where
+/// `runtime` leaves no room for it. A directory holds one VM, so two VMs' sockets never meet,
+/// whatever their names, as same-named VMs of two lists of VMs (tests' among them) would. Every
+/// spelling of one directory names one socket: `create --start` starts a VM from its `--dir`
+/// as typed, with any `/`, trailing separator or `.` the registry drops as it reads
+/// ([`Registry::load`]), and `status` and `stop` find it from the registry; and on Windows a
+/// path in another case, the drive letter's among them, is the same directory.
+pub fn qmp_socket_outside(dir: &Path, runtime: &Path, short: &Path) -> PathBuf {
+    let spelled = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let name = hashed_name(spelled.as_os_str().as_encoded_bytes());
+    let hashed = runtime.join(&name);
+    if hashed.as_os_str().len() <= SOCKET_PATH_MAX {
+        return hashed;
+    }
+    short.join(name)
+}
+
+/// `made`, the socket a start makes, unless `present` finds nothing there and finds `earlier`,
+/// where an earlier reims-ctl made one: then `earlier`.
+fn found_socket(made: PathBuf, earlier: PathBuf, present: impl Fn(&Path) -> bool) -> PathBuf {
+    if made != earlier && !present(&made) && present(&earlier) {
+        earlier
+    } else {
+        made
+    }
+}
+
+// ---------------------------------------------------------------- the registry
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Registry {
+    #[serde(default, rename = "vm")]
+    pub vms: Vec<Entry>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Entry {
+    pub name: String,
+    pub dir: PathBuf,
+}
+
+impl Registry {
+    /// The registry, each VM's directory in the host's own form ([`paths::native`]): on Windows a
+    /// reims-ctl from before it wrote its paths there with `\` alone recorded a new VM's directory
+    /// with `/` inside it (`C:\Users\me\.local/share\reims-ctl\vms\mac`), which every message
+    /// naming the directory or a file in it would show. The next save writes it in that form.
+    pub fn load() -> Result<Registry> {
+        let file = paths::registry_file();
+        let mut reg: Registry = match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Registry::default(),
+            Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+        };
+        for e in &mut reg.vms {
+            e.dir = paths::native(std::mem::take(&mut e.dir));
+        }
+        Ok(reg)
+    }
+
+    /// Writes the registry over its file as it is, keeping what another build of reims-ctl wrote
+    /// there in its place and form ([`crate::record::text_over`]); refused, with the file left as
+    /// it is, where this build can't read it or keep what it holds ([`crate::record::Refused`]).
+    pub fn save(&self) -> Result<()> {
+        let file = paths::registry_file();
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
+        crate::record::replace(&file, text.as_bytes())
+            .with_context(|| format!("write {}", file.display()))
+    }
+
+    pub fn find(&self, name: &str) -> Option<&Entry> {
+        self.vms.iter().find(|e| e.name == name)
+    }
+
+    pub fn add(&mut self, name: &str, dir: &Path) -> Result<()> {
+        if self.find(name).is_some() {
+            bail!("a VM named {name} already exists");
+        }
+        self.vms.push(Entry {
+            name: name.into(),
+            dir: dir.to_path_buf(),
+        });
+        self.vms.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(())
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Entry> {
+        let i = self.vms.iter().position(|e| e.name == name)?;
+        Some(self.vms.remove(i))
+    }
+
+    /// The VM named `name`.
+    pub fn open(&self, name: &str) -> Result<Vm> {
+        let e = self
+            .find(name)
+            .with_context(|| format!("no VM named {name} (reims-ctl list shows them)"))?;
+        Vm::load(&e.dir)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// `quote_word` writes each word, a Windows path's backslashes, quotes of both kinds and an
+    /// empty one among them, so that `split_args` reads it back as it was.
+    #[test]
+    fn quote_word_reads_back_through_split_args() {
+        let words = [
+            "plain",
+            "",
+            "a b",
+            r"D:\vms\a.qcow2",
+            r"\\srv\share",
+            "it's",
+            r#"say "hi""#,
+            r#"it's "x" \ y"#,
+            "$HOME",
+            "^x",
+            "tab\there",
+        ];
+        let line = words.map(quote_word).join(" ");
+        assert_eq!(split_args(&line, "words").unwrap(), words, "{line}");
+    }
+
+    /// A resolution is the window's first size, `<width>x<height>`; reims-vgpu's window opens
+    /// at it, and the device's own 1920x1080 names none.
+    #[test]
+    fn reims_vgpu_s_window_opens_at_the_resolution_s_size() {
+        let d = |resolution: &str| Display {
+            resolution: resolution.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            d("2560x1440").window_sizes().unwrap(),
+            [WindowSize::Size(2560, 1440)]
+        );
+        assert_eq!(
+            d("2560x1440").qemu_resolution().as_deref(),
+            Some("2560x1440")
+        );
+        assert_eq!(
+            d(" 3840x2160").qemu_resolution().as_deref(),
+            Some("3840x2160")
+        );
+        assert_eq!(d("1920x1080").qemu_resolution(), None);
+        assert!(d("2560x1600").check().is_ok());
+        for bad in [
+            "host",
+            "2560",
+            "19x",
+            "0x1080",
+            "70000x10",
+            "",
+            "2560x1440,",
+        ] {
+            assert!(d(bad).check().is_err(), "{bad}");
+            assert_eq!(d(bad).qemu_resolution(), None, "{bad}");
+        }
+    }
+
+    /// A resolution gives one size for every display, or one for each display, comma-separated:
+    /// each display's window opens at its own, and the device is given them in the displays'
+    /// order. Sizes that are all the same are that one size, and all the device's own none.
+    /// Another count of sizes than the displays is refused, saying what to give.
+    #[test]
+    fn each_display_s_window_opens_at_its_own_size() {
+        let d = |count: u32, resolution: &str| Display {
+            count,
+            resolution: resolution.into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            d(3, "2560x1440").window_sizes().unwrap(),
+            [WindowSize::Size(2560, 1440); 3]
+        );
+        let two = d(2, "2560x1440, 1920x1080");
+        assert_eq!(
+            two.window_sizes().unwrap(),
+            [WindowSize::Size(2560, 1440), WindowSize::Size(1920, 1080)]
+        );
+        assert_eq!(
+            two.qemu_resolution().as_deref(),
+            Some("2560x1440,1920x1080")
+        );
+        assert_eq!(
+            d(2, "1280x720,1280x720").qemu_resolution().as_deref(),
+            Some("1280x720")
+        );
+        assert_eq!(d(2, "1920x1080,1920x1080").qemu_resolution(), None);
+        let wrong = d(3, "2560x1440,1920x1080").check().unwrap_err().to_string();
+        assert_eq!(
+            wrong,
+            "the resolution gives 2 sizes for 3 displays: give one size or shape for every \
+             display, or one for each display, comma-separated, as 2560x1440,16:9"
+        );
+        let one = d(1, "2560x1440,1920x1080").check().unwrap_err().to_string();
+        assert!(
+            one.starts_with("the resolution gives 2 sizes for 1 display: "),
+            "{one}"
+        );
+        assert!(d(2, "2560x1440,0x1080").check().is_err());
+    }
+
+    /// A shape, `<width>:<height>`, keeps a display's window at it: its step the least size of
+    /// its ratio a multiple of 16 wide and even high (32:18's is 16:9's), the window opening at
+    /// the largest size of whole steps at most 1080 high. It mixes with sizes in a list, one for
+    /// each display (16:9,2560x1440 keeps the first window at 16:9 and leaves the second free),
+    /// and reaches the device as written.
+    #[test]
+    fn a_shape_keeps_its_display_s_window_at_it() {
+        let d = |count: u32, resolution: &str| Display {
+            count,
+            resolution: resolution.into(),
+            ..Default::default()
+        };
+        for (shape, step, opening) in [
+            ((16, 9), (32, 18), (1920, 1080)),
+            ((32, 18), (32, 18), (1920, 1080)),
+            ((16, 10), (16, 10), (1728, 1080)),
+            ((8, 5), (16, 10), (1728, 1080)),
+            ((4, 3), (16, 12), (1440, 1080)),
+            ((64, 27), (128, 54), (2560, 1080)),
+            ((7, 3), (112, 48), (2464, 1056)),
+            ((32, 9), (64, 18), (3840, 1080)),
+            ((9, 16), (144, 256), (576, 1024)),
+        ] {
+            assert_eq!(shape_step(shape.0, shape.1), step, "{shape:?}");
+            assert_eq!(
+                WindowSize::Shape(shape.0, shape.1).opening(),
+                opening,
+                "{shape:?}"
+            );
+        }
+        assert_eq!(
+            d(1, "16:9").window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9)]
+        );
+        assert_eq!(d(1, " 32:18").qemu_resolution().as_deref(), Some("32:18"));
+        assert_eq!(d(1, "21:9").qemu_resolution().as_deref(), Some("21:9"));
+        assert_eq!(d(1, "16:10").qemu_resolution().as_deref(), Some("16:10"));
+        let mixed = d(2, "16:9,2560x1440");
+        assert_eq!(
+            mixed.window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9), WindowSize::Size(2560, 1440)]
+        );
+        assert_eq!(mixed.qemu_resolution().as_deref(), Some("16:9,2560x1440"));
+        assert_eq!(
+            mixed.qemu_resolution_of(4).as_deref(),
+            Some("16:9,2560x1440,16:9,16:9")
+        );
+        assert_eq!(
+            d(3, "16:9").window_sizes().unwrap(),
+            [WindowSize::Shape(16, 9); 3]
+        );
+        for bad in [
+            "16:", ":9", "0:9", "16:0", "16:9:1", "a:b", "70000:1", "16x9:1",
+        ] {
+            assert!(d(1, bad).check().is_err(), "{bad}");
+            assert_eq!(d(1, bad).qemu_resolution(), None, "{bad}");
+        }
+    }
+
+    /// A shape whose step is more than 256 pixels either way is refused, saying its step, the
+    /// bound and the nearest shape that works: 43:18 (3440x1440's) steps by 688x288, and 12:5 is
+    /// nearest; 1366x768's ratio, 683:384, has 16:9. The bound's own shapes pass: 9:16 steps by
+    /// 144x256.
+    #[test]
+    fn a_shape_past_the_step_bound_is_refused_naming_the_nearest() {
+        let refused = parse_window_size("43:18").unwrap_err().to_string();
+        assert_eq!(
+            refused,
+            "a window keeping 43:18 could take only sizes in whole steps of 688x288 pixels, and a \
+             step is at most 256 pixels either way: the nearest shape that works is 12:5, in steps \
+             of 48x20"
+        );
+        let wide = parse_window_size("3440:1440").unwrap_err().to_string();
+        assert!(
+            wide.starts_with("a window keeping 43:18 could take "),
+            "{wide}"
+        );
+        assert_eq!(nearest_shape(683, 384), (16, 9));
+        assert_eq!(nearest_shape(1, 128), (1, 16));
+        assert_eq!(parse_window_size("9:16").unwrap(), WindowSize::Shape(9, 16));
+        assert!(parse_window_size("1:128").is_err());
+        for a in 1..=64 {
+            for b in 1..=64 {
+                let g = gcd(a, b);
+                let (w, h) = shape_step(a, b);
+                assert_eq!((w, h), shape_step(a / g, b / g), "{a}:{b}");
+                assert_eq!(w * b, h * a, "{a}:{b}");
+                assert!(w % 16 == 0 && h % 2 == 0, "{a}:{b}");
+                assert_eq!(
+                    parse_window_size(&format!("{a}:{b}")).is_ok(),
+                    w <= SHAPE_STEP_MAX && h <= SHAPE_STEP_MAX,
+                    "{a}:{b}"
+                );
+                if g == 1 && (w > SHAPE_STEP_MAX || h > SHAPE_STEP_MAX) {
+                    let (p, q) = nearest_shape(a, b);
+                    let (pw, ph) = shape_step(p, q);
+                    assert!(pw <= SHAPE_STEP_MAX && ph <= SHAPE_STEP_MAX, "{a}:{b}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sizes() {
+        assert_eq!(parse_size_mib("8G").unwrap(), 8192);
+        assert_eq!(parse_size_mib("8").unwrap(), 8192);
+        assert_eq!(parse_size_mib("512M").unwrap(), 512);
+        assert_eq!(parse_size_mib("1.5GiB").unwrap(), 1536);
+        assert_eq!(parse_size_mib("1T").unwrap(), 1024 * 1024);
+        assert!(parse_size_mib("eight").is_err());
+        assert!(parse_size_mib("8Q").is_err());
+        assert_eq!(format_mib(8192), "8G");
+        assert_eq!(format_mib(1536), "1536M");
+    }
+
+    /// A MAC is what QEMU's mac property takes, and nothing more: a ',' would add options to
+    /// the network card's.
+    #[test]
+    fn macs_are_what_qemu_takes() {
+        for good in [
+            "52:54:00:12:34:56",
+            "52-54-00-12-34-56",
+            "52:54-00:12-34:56",
+            "AA:bb:CC:dd:EE:ff",
+        ] {
+            assert!(check_mac(good).is_ok(), "{good:?}");
+        }
+        for bad in [
+            "",
+            "52:54:00:12:34",
+            "52:54:00:12:34:56:78",
+            "52:54:00:12:34:5g",
+            "52.54.00.12.34.56",
+            "525400123456",
+            "5254.0012.3456",
+            " 52:54:00:12:34:56",
+            "52:54:00:12:34:56 ",
+            "2:54:00:12:34:567",
+            "52:54:00:12:34:56,romfile=/x",
+        ] {
+            assert!(check_mac(bad).is_err(), "{bad:?}");
+        }
+        assert!(check_mac(&random_mac()).is_ok());
+        let mut c = x86_64_config();
+        assert!(c.check().is_ok());
+        c.network.mac = "52:54:00:12:34:56,romfile=/x".into();
+        assert!(c.check().is_err());
+    }
+
+    #[test]
+    fn names() {
+        assert!(check_name("macos-26.1_b").is_ok());
+        for bad in ["", "-a", ".a", "a b", "a/b", &"x".repeat(65)] {
+            assert!(check_name(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// A VM directory too long for its own QMP socket has one that binds, named for the
+    /// directory ([`qmp_socket_outside`]), with a runtime directory as long as macOS's
+    /// `$TMPDIR/reims-ctl-<uid>`; a directory of the default length keeps its own socket, the path
+    /// earlier reims-ctl gave it, byte for byte.
+    #[test]
+    fn a_long_vm_directory_has_a_qmp_socket_that_binds() {
+        let dir = Path::new("/Users/someone/VMs").join("d".repeat(80));
+        let runtime = Path::new("/var/folders/rk/50k022t15gq2j9zcy6wcfkh00000gn/T/reims-ctl-501");
+        let short = Path::new("/tmp/reims-ctl-501");
+        for n in 1..=64 {
+            let d = dir.join("n".repeat(n));
+            let s = qmp_socket_in(&d, runtime, short);
+            assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+            assert_eq!(s, qmp_socket_outside(&d, runtime, short));
+            assert_eq!(s.parent(), Some(runtime));
+        }
+        // The default directories, on macOS and Linux, where alone this naming is used.
+        if cfg!(unix) {
+            for home in ["/Users/someone", "/home/someone"] {
+                let d = PathBuf::from(format!("{home}/.local/share/reims-ctl/vms/macos-26"));
+                let own = format!("{home}/.local/share/reims-ctl/vms/macos-26/qmp.sock");
+                let s = qmp_socket_in(&d, runtime, short);
+                assert_eq!(s.to_str(), Some(own.as_str()));
+            }
+        }
+        assert_eq!(
+            qmp_socket_in(Path::new("/vms/a"), runtime, short),
+            Path::new("/vms/a/qmp.sock")
+        );
+        // Bound where it falls, in the runtime directory or the short one: under a `$TMPDIR`
+        // too long for even a hashed name, as a CI job's can be, the short one.
+        let name = format!("reims-ctl-qmp-{}", std::process::id());
+        let tmp = std::env::temp_dir().join(&name);
+        #[cfg(unix)]
+        let short_tmp = Path::new("/tmp").join(&name);
+        // Windows' short directory is the runtime one (`paths::short_runtime_dir`).
+        #[cfg(windows)]
+        let short_tmp = tmp.join("short");
+        for d in [&tmp, &short_tmp] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let s = qmp_socket_in(&dir, &tmp, &short_tmp);
+        let bound =
+            crate::os::UnixListener::bind(&s).and_then(|_l| crate::os::UnixStream::connect(&s));
+        for d in [&tmp, &short_tmp] {
+            let _ = std::fs::remove_dir_all(d);
+        }
+        assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+        bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
+    }
+
+    /// Two VMs of one name, in two lists of VMs, in directories too long for their own sockets,
+    /// get two sockets, each named for its VM's directory: one named for the VM would be one
+    /// path for both, which the second QEMU to start would take from the first.
+    #[test]
+    fn two_vms_of_one_name_in_two_long_directories_get_two_sockets() {
+        let config: VmConfig = toml::from_str(
+            r#"
+            name = "mac"
+            profile = "q35-x86_64"
+            cpus = 2
+            memory_mib = 4096
+            disk = "disk.qcow2"
+            [q35]
+            opencore = "opencore.qcow2"
+            firmware_code = "OVMF_CODE.fd"
+            firmware_vars = "OVMF_VARS.fd"
+            "#,
+        )
+        .unwrap();
+        let long = "d".repeat(80);
+        let at = |list: &str| Vm {
+            dir: PathBuf::from(format!("/Users/someone/{list}/{long}/mac")),
+            config: config.clone(),
+        };
+        let (a, b) = (at("first"), at("second"));
+        assert_eq!(a.name(), b.name());
+        assert_ne!(a.qmp_socket_made(), b.qmp_socket_made());
+        for vm in [&a, &b] {
+            let s = vm.qmp_socket_made();
+            assert_ne!(s.parent(), Some(vm.dir.as_path()), "{}", s.display());
+            assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+        }
+    }
+
+    /// A `$TMPDIR` or `$XDG_RUNTIME_DIR` so long that not even a hashed name fits there puts the
+    /// socket in the short runtime directory, where every name's fits; one that fits stays
+    #[test]
+    fn a_long_runtime_dir_puts_the_qmp_socket_in_the_short_one() {
+        let dir = Path::new("/Users/someone/VMs").join("d".repeat(80));
+        // 103 bytes: no name's socket fits there, on any host (SOCKET_PATH_MAX).
+        let runtime = Path::new("/Users/someone").join("t".repeat(88));
+        let short = Path::new("/tmp/reims-ctl-4294967295");
+        for n in 1..=64 {
+            let s = qmp_socket_in(&dir.join("n".repeat(n)), &runtime, short);
+            assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+            assert_eq!(s.parent(), Some(short), "{n}");
+        }
+        let fits = Path::new("/Users/someone").join("t".repeat(60));
+        assert_eq!(
+            qmp_socket_in(&dir.join("n".repeat(64)), &fits, short).parent(),
+            Some(fits.as_path())
+        );
+        #[cfg(unix)]
+        assert!(
+            paths::short_runtime_dir()
+                .join("0123456789abcdef.qmp")
+                .as_os_str()
+                .len()
+                <= 46
+        );
+    }
+
+    /// A VM's socket outside its directory is named for the directory: every VM's in the
+    /// runtime directory, whatever its directory's file system or length, two VMs' apart however
+    /// they are named (same-named VMs of two lists among them), and the same at every ask. A
+    /// `%TEMP%` as Windows makes it for the longest profile folder of its accounts' names (20
+    /// characters, then `.` and a computer's or domain's name of 15) has room; one with no room
+    /// for it puts it in the short directory.
+    #[test]
+    fn a_socket_outside_the_vm_s_directory_is_named_for_the_directory() {
+        let runtime = Path::new(r"C:\Users\u\AppData\Local\Temp\reims-ctl");
+        let short = Path::new(r"C:\s");
+        let at = |d: &str| qmp_socket_outside(Path::new(d), runtime, short);
+        let dirs = [
+            r"E:\vms\mac",
+            r"E:\vms2\mac",
+            r"C:\Users\u\.local\share\reims-ctl\vms\mac",
+            r"E:\a",
+        ];
+        let socks: Vec<PathBuf> = dirs.into_iter().map(at).collect();
+        for (d, s) in dirs.iter().zip(&socks) {
+            assert_eq!(s.parent(), Some(runtime), "{d}");
+            assert_eq!(*s, at(d));
+            let name = s.file_name().unwrap().to_str().unwrap();
+            assert!(
+                name.len() == 20 && name.ends_with(".qmp") && !name.contains(char::is_uppercase),
+                "{name}"
+            );
+        }
+        for (i, a) in socks.iter().enumerate() {
+            for b in &socks[i + 1..] {
+                assert_ne!(a, b);
+            }
+        }
+        let long_dir = format!(r"E:\{}", "d".repeat(200));
+        assert_eq!(at(&long_dir).parent(), Some(runtime));
+        // The worst case of Windows' own layout: C:\Users\<profile>\AppData\Local\Temp.
+        let profile = format!("{}.{}", "u".repeat(20), "D".repeat(15));
+        let temp = Path::new(r"C:\Users")
+            .join(profile)
+            .join(r"AppData\Local\Temp\reims-ctl");
+        let s = qmp_socket_outside(Path::new(r"E:\vms\mac"), &temp, short);
+        assert_eq!(s.parent(), Some(temp.as_path()));
+        assert!(s.as_os_str().len() <= SOCKET_PATH_MAX, "{}", s.display());
+        check_socket_path(&s).unwrap();
+        // The room left: a runtime directory of SOCKET_PATH_MAX less 21 bytes fits, one byte
+        // more does not.
+        let mac = Path::new(r"E:\vms\mac");
+        let room = Path::new("/r").join("t".repeat(SOCKET_PATH_MAX - 21 - 3));
+        assert_eq!(room.as_os_str().len(), SOCKET_PATH_MAX - 21);
+        let s = qmp_socket_outside(mac, &room, short);
+        assert_eq!(s.parent(), Some(room.as_path()));
+        assert_eq!(s.as_os_str().len(), SOCKET_PATH_MAX);
+        let past = Path::new("/r").join("t".repeat(SOCKET_PATH_MAX - 21 - 2));
+        assert_eq!(qmp_socket_outside(mac, &past, short).parent(), Some(short));
+    }
+
+    /// Every spelling of a VM's directory names one socket outside it: the directory as typed
+    /// (with a trailing separator, `.` or `..` in it, and on Windows with `/` and in another
+    /// case, the drive letter's too) and as the registry reads it, so `status` and `stop` reach
+    /// the QEMU `create --start` started.
+    #[test]
+    fn every_spelling_of_a_vm_s_directory_names_one_socket() {
+        let id = std::process::id();
+        let root = std::env::temp_dir().join(format!("reims-ctl-spelled-{id}"));
+        let dir = root.join("Mac");
+        std::fs::create_dir_all(&dir).unwrap();
+        let (runtime, short) = (Path::new("r"), Path::new("s"));
+        let at = |d: &Path| qmp_socket_outside(d, runtime, short);
+        let text = dir.to_str().unwrap().to_string();
+        let mut spellings = vec![
+            PathBuf::from(format!("{text}{}", std::path::MAIN_SEPARATOR)),
+            root.join(".").join("Mac"),
+            dir.join("..").join("Mac"),
+        ];
+        if cfg!(windows) {
+            spellings.push(PathBuf::from(text.replace('\\', "/")));
+            spellings.push(PathBuf::from(text.to_lowercase()));
+            spellings.push(PathBuf::from(text.to_uppercase()));
+        }
+        let one = at(&dir);
+        let socks: Vec<PathBuf> = spellings.iter().map(|s| at(s)).collect();
+        std::fs::remove_dir_all(&root).unwrap();
+        for (s, sock) in spellings.iter().zip(&socks) {
+            assert_eq!(*sock, one, "{}", s.display());
+        }
+    }
+
+    /// The socket a reader asks is the one a start makes; where nothing is there and an earlier
+    /// reims-ctl's is, as a VM started before an update has it, that one; never one that is
+    /// there over the one a start made.
+    #[test]
+    fn a_reader_finds_a_socket_an_earlier_reims_ctl_made_where_alone() {
+        let (made, earlier) = (
+            PathBuf::from("/run/m.qmp"),
+            PathBuf::from("/vms/a/qmp.sock"),
+        );
+        let found = |there: &[&PathBuf]| {
+            found_socket(made.clone(), earlier.clone(), |p| {
+                there.iter().any(|t| t.as_path() == p)
+            })
+        };
+        assert_eq!(found(&[]), made);
+        assert_eq!(found(&[&made]), made);
+        assert_eq!(found(&[&made, &earlier]), made);
+        assert_eq!(found(&[&earlier]), earlier);
+        assert_eq!(found_socket(made.clone(), made.clone(), |_| false), made);
+        // A VM's own, with no socket where a start makes it: a directory too long for a socket
+        // of its own here, so that one is outside it on every host.
+        let id = std::process::id();
+        let dir = std::env::temp_dir().join(format!("reims-ctl-found-{id}-{}", "d".repeat(90)));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut config = x86_64_config();
+        config.name = format!("found-{id}");
+        let vm = Vm { dir, config };
+        let made = vm.qmp_socket_made();
+        assert_ne!(made.parent(), Some(vm.dir.as_path()));
+        assert_eq!(vm.qmp_socket(), made);
+        let earlier = vm.dir.join(OWN_QMP_SOCKET);
+        std::fs::write(&earlier, "").unwrap();
+        let alone = vm.qmp_socket();
+        std::fs::remove_dir_all(&vm.dir).unwrap();
+        assert_eq!(alone, earlier);
+    }
+
+    /// On Windows a socket binds in the runtime directory, `%TEMP%\reims-ctl`, at a path of
+    /// SOCKET_PATH_MAX bytes, and a path a byte longer is refused before Winsock sees it.
+    #[cfg(windows)]
+    #[test]
+    fn a_socket_of_the_longest_path_binds_in_the_runtime_directory() {
+        let runtime = paths::runtime_dir();
+        std::fs::create_dir_all(&runtime).unwrap();
+        let tag = format!("{}-", std::process::id());
+        let pad = SOCKET_PATH_MAX - runtime.as_os_str().len() - 1 - tag.len() - 4;
+        let s = runtime.join(format!("{tag}{}.qmp", "x".repeat(pad)));
+        assert_eq!(s.as_os_str().len(), SOCKET_PATH_MAX);
+        let bound =
+            crate::os::UnixListener::bind(&s).and_then(|_l| crate::os::UnixStream::connect(&s));
+        let _ = std::fs::remove_file(&s);
+        bound.unwrap_or_else(|e| panic!("{}: {e}", s.display()));
+        let past = runtime.join(format!("{tag}{}.qmp", "x".repeat(pad + 1)));
+        assert!(crate::os::UnixListener::bind(&past).is_err());
+        let _ = std::fs::remove_file(&past);
+    }
+
+    pub(crate) fn x86_64_config() -> VmConfig {
+        VmConfig {
+            name: "t".into(),
+            profile: Profile::Q35X86_64,
+            cpus: 4,
+            memory_mib: 8192,
+            disk: "disk.qcow2".into(),
+            disk_format: ImageFormat::Qcow2,
+            stop_timeout_secs: 90,
+            extra_args: vec!["-boot".into(), "menu=on".into()],
+            graphics: None,
+            display: Display::default(),
+            gpu: Gpu {
+                driver_file: Some("/usr/share/vulkan/icd.d/nvidia_icd.json".into()),
+                device_id: Some(0x2204),
+                select: Some("10de:2204".into()),
+                pci: None,
+                name: None,
+            },
+            audio: Audio::default(),
+            network: Network {
+                enabled: true,
+                mac: "52:54:00:01:02:03".into(),
+                ssh_port: Some(2222),
+                forwards: Vec::new(),
+            },
+            logs: Logs::default(),
+            q35: Some(Q35 {
+                opencore: "opencore.qcow2".into(),
+                opencore_format: ImageFormat::Qcow2,
+                opencore_kept: None,
+                firmware_code: "OVMF_CODE.fd".into(),
+                firmware_vars: "OVMF_VARS.fd".into(),
+                installer: Some("/isos/BaseSystem.img".into()),
+                cpu_model: default_cpu_model(),
+                cpu_flags: default_cpu_flags(),
+                disk_controller: Some(DiskController::Nvme),
+                disk_port: 3,
+            }),
+            vmapple: None,
+            extra_env: BTreeMap::from([("A".into(), "b".into())]),
+            usb: vec![],
+            host_disks: vec![],
+        }
+    }
+
+    /// The host's disks a VM is given are kept as `[[host_disk]]` tables, each once, by a file
+    /// in /dev, and no more than the SATA ports the VM's own disks leave free: OpenCore's 2, an
+    /// AHCI system disk's, and the installer's, attached or not.
+    #[test]
+    fn host_disks_are_checked_against_the_free_sata_ports() {
+        let mut c = x86_64_config();
+        let d = |p: &str| HostDiskChoice {
+            path: p.into(),
+            name: String::new(),
+        };
+        c.host_disks = vec![HostDiskChoice {
+            path: "/dev/disk/by-id/ata-WDC_WD40EFRX_1".into(),
+            name: "WDC WD40EFRX, 4 TB".into(),
+        }];
+        assert!(c.check().is_ok());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        assert!(
+            text.ends_with(
+                "\n[[host_disk]]\npath = \"/dev/disk/by-id/ata-WDC_WD40EFRX_1\"\n\
+                 name = \"WDC WD40EFRX, 4 TB\"\n"
+            ),
+            "{text}"
+        );
+        let refused = |c: &VmConfig| format!("{:#}", c.check().unwrap_err());
+        // On NVMe, with the installer on 4: ports 0, 1, 3 and 5.
+        let q = c.q35.clone().unwrap();
+        assert_eq!(q.host_disk_ports(), [0, 1, 3, 5]);
+        c.host_disks = (1..=5)
+            .map(|i| d(&format!("/dev/disk/by-id/ata-D_{i}")))
+            .collect();
+        assert!(
+            refused(&c).contains("4 of the host's disks at most"),
+            "{}",
+            refused(&c)
+        );
+        c.host_disks.pop();
+        assert!(c.check().is_ok());
+        // On SATA at 3: 0, 1 and 5; at 4, the installer goes to 5: 0, 1 and 3.
+        let sata = |port| Q35 {
+            disk_controller: Some(DiskController::Ahci),
+            disk_port: port,
+            ..q.clone()
+        };
+        assert_eq!(sata(3).host_disk_ports(), [0, 1, 5]);
+        assert_eq!(sata(4).host_disk_ports(), [0, 1, 3]);
+        c.q35 = Some(sata(3));
+        assert!(
+            refused(&c).contains("3 of the host's disks at most"),
+            "{}",
+            refused(&c)
+        );
+        c.host_disks = vec![d("/dev/sdb"), d("/dev/sdb")];
+        assert!(refused(&c).contains("chosen twice"), "{}", refused(&c));
+        c.host_disks = vec![d("/home/u/disk.img")];
+        assert!(refused(&c).contains("a file in /dev"), "{}", refused(&c));
+    }
+
+    /// The USB devices a VM is given are kept as `[[usb]]` tables, checked as QEMU takes them:
+    /// at most what the VM's machine takes, each once, by IDs and a port that name a device.
+    #[test]
+    fn usb_devices_are_checked_as_qemu_takes_them() {
+        let mut c = x86_64_config();
+        c.usb = vec![UsbDevice {
+            id: "1050:0407".into(),
+            port: Some("3-2.1".into()),
+            name: "Yubico YubiKey".into(),
+            serial: None,
+        }];
+        assert!(c.check().is_ok());
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        assert!(
+            text.ends_with(
+                "\n[[usb]]\nid = \"1050:0407\"\nport = \"3-2.1\"\nname = \"Yubico YubiKey\"\n"
+            ),
+            "{text}"
+        );
+        let u = |id: &str, port: Option<&str>| UsbDevice {
+            id: id.into(),
+            port: port.map(String::from),
+            name: String::new(),
+            serial: None,
+        };
+        // Saved without a port or a name, it reads back so.
+        c.usb = vec![u("0403:6001", None)];
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.ends_with("\n[[usb]]\nid = \"0403:6001\"\n"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        let refused = |c: &VmConfig| format!("{:#}", c.check().unwrap_err());
+        // An x86-64 VM takes 96, what 17 controllers hold less the 4 ports a start leaves free;
+        // an arm64 VM 4, on the machine's own controller. Each refusal says both.
+        let many = |n: usize| -> Vec<UsbDevice> {
+            (1..=n).map(|i| u(&format!("1050:{i:04x}"), None)).collect()
+        };
+        c.usb = many(97);
+        assert_eq!(
+            refused(&c),
+            format!(
+                "{}: an x86-64 VM takes 96 USB devices at most (an arm64 VM takes 4), not 97",
+                c.name
+            )
+        );
+        c.usb.pop();
+        assert!(c.check().is_ok());
+        let mut a = x86_64_config();
+        a.profile = Profile::VmappleArm64;
+        a.q35 = None;
+        a.vmapple = Some(Vmapple {
+            aux: "aux.img".into(),
+            ecid: 0x9e35_f01e_dc0c_5536,
+        });
+        a.usb = many(5);
+        assert_eq!(
+            refused(&a),
+            format!(
+                "{}: an arm64 VM takes 4 USB devices at most (an x86-64 VM takes 96), not 5",
+                a.name
+            )
+        );
+        a.usb.pop();
+        assert!(a.check().is_ok());
+        c.usb = vec![u("1050:0407", None), u("1050:0407", None)];
+        assert!(refused(&c).contains("chosen twice"), "{}", refused(&c));
+        // Two alike, each in its port, are two devices.
+        c.usb = vec![u("0403:6001", Some("1-4")), u("0403:6001", Some("2-1.2"))];
+        assert!(c.check().is_ok());
+        for bad in [
+            "1050:407",
+            "1050-0407",
+            "10500407",
+            "1050:04g7",
+            ":0407",
+            "1050:0407 ",
+        ] {
+            c.usb = vec![u(bad, None)];
+            assert!(refused(&c).contains("such as 1050:0407"), "{bad:?}");
+        }
+        for bad in [
+            "3",
+            "3-",
+            "0-1",
+            "3-0",
+            "3-2.1,x=y",
+            "3-2.1.1.1.1.1.1.1",
+            "3-02",
+            "a-1",
+        ] {
+            c.usb = vec![u("1050:0407", Some(bad))];
+            assert!(refused(&c).contains("names no USB port"), "{bad:?}");
+        }
+        assert_eq!(parse_usb_port("3-2.1"), Some((3, "2.1")));
+        assert_eq!(parse_usb_port("1-10"), Some((1, "10")));
+    }
+
+    #[test]
+    fn config_round_trips_through_toml() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        for g in Graphics::ALL {
+            c.graphics = Some(g);
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert!(
+                text.contains(&format!("graphics = \"{}\"\n", g.id())),
+                "{text}"
+            );
+            assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        }
+    }
+
+    /// A VM whose settings name no graphics runs reims-vgpu's own device. Settings an older
+    /// reims-ctl saved for apple-gfx read as reims-vgpu, and save naming it; the names parse
+    /// back to their devices.
+    #[test]
+    fn a_vm_naming_no_graphics_or_apple_gfx_runs_reims_vgpu() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("graphics"), "{text}");
+        let loaded = toml::from_str::<VmConfig>(&text).unwrap();
+        assert_eq!(loaded.graphics(), Graphics::ReimsVgpu);
+        assert_eq!(toml::to_string_pretty(&loaded).unwrap(), text);
+        c.graphics = Some(Graphics::ReimsVgpu);
+        let ours = toml::to_string_pretty(&c).unwrap();
+        let apple = ours.replace("graphics = \"reims-vgpu\"", "graphics = \"apple-gfx\"");
+        assert_ne!(apple, ours);
+        let loaded = toml::from_str::<VmConfig>(&apple).unwrap();
+        assert_eq!(loaded.graphics, Some(Graphics::ReimsVgpu));
+        assert_eq!(toml::to_string_pretty(&loaded).unwrap(), ours);
+        for g in Graphics::ALL {
+            assert_eq!(Graphics::parse(g.id()).unwrap(), g);
+        }
+        for gone in ["apple-gfx", "vga"] {
+            assert!(Graphics::parse(gone).is_err(), "{gone}");
+        }
+    }
+
+    /// A VM whose settings name no controller has its disk on SATA until a start moves it to
+    /// NVMe, which it does only with no installer attached; one whose settings name SATA saves
+    /// it as `ahci`, and keeps it there.
+    #[test]
+    fn a_vm_naming_no_disk_controller_moves_to_nvme_and_one_naming_sata_stays() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("disk_controller = \"nvme\"\n"), "{text}");
+        let none = text.replace("disk_controller = \"nvme\"\n", "");
+        let mut q = toml::from_str::<VmConfig>(&none).unwrap().q35.unwrap();
+        assert_eq!(q.disk_controller, None);
+        assert_eq!(q.controller(), DiskController::Ahci);
+        c.q35.as_mut().unwrap().disk_controller = None;
+        assert_eq!(toml::to_string_pretty(&c).unwrap(), none);
+        // With its installer attached, it stays on SATA.
+        assert!(q.installer.is_some());
+        assert!(!q.moves_to_nvme());
+        assert_eq!(q.controller_at_start(), DiskController::Ahci);
+        assert!(!q.move_to_nvme());
+        assert_eq!(q.disk_controller, None);
+        // Ejected, it moves, once.
+        q.installer = None;
+        assert!(q.moves_to_nvme());
+        assert_eq!(q.controller_at_start(), DiskController::Nvme);
+        assert!(q.move_to_nvme());
+        assert_eq!(q.disk_controller, Some(DiskController::Nvme));
+        assert!(!q.move_to_nvme());
+        // SATA chosen is written, and read back as chosen: it never moves.
+        let sata = text.replace("\"nvme\"", "\"ahci\"");
+        c.q35.as_mut().unwrap().disk_controller = Some(DiskController::Ahci);
+        assert_eq!(toml::to_string_pretty(&c).unwrap(), sata);
+        let mut q = toml::from_str::<VmConfig>(&sata).unwrap().q35.unwrap();
+        q.installer = None;
+        assert_eq!(q.disk_controller, Some(DiskController::Ahci));
+        assert!(!q.moves_to_nvme());
+        assert!(!q.move_to_nvme());
+        assert_eq!(q.controller_at_start(), DiskController::Ahci);
+        // The settings name each controller by the id `set --disk-controller` takes.
+        for d in DiskController::ALL {
+            assert_eq!(DiskController::parse(d.id()).unwrap(), d);
+            let named = text.replace("\"nvme\"", &format!("\"{}\"", d.id()));
+            let q = toml::from_str::<VmConfig>(&named).unwrap().q35.unwrap();
+            assert_eq!(q.disk_controller, Some(d));
+            assert_eq!(q.controller(), d);
+        }
+        let e = DiskController::parse("sata").unwrap_err().to_string();
+        assert!(e.contains("ahci, nvme or virtio"), "{e}");
+    }
+
+    /// Settings that name SATA keep `disk_controller = "ahci"` through a save over their file,
+    /// and settings that name none keep naming none ([`Vm::save`]).
+    #[test]
+    fn a_save_keeps_sata_chosen_apart_from_none_named() {
+        let env = crate::testenv::Env::new("vm-sata-kept");
+        let dir = env.root.join("vm");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = x86_64_config();
+        c.q35.as_mut().unwrap().disk_controller = None;
+        let none = toml::to_string_pretty(&c).unwrap();
+        assert!(!none.contains("disk_controller"), "{none}");
+        std::fs::write(dir.join(CONFIG_FILE), &none).unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.cpus += 1;
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(!saved.contains("disk_controller"), "{saved}");
+        vm.config.q35.as_mut().unwrap().disk_controller = Some(DiskController::Ahci);
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(dir.join(CONFIG_FILE)).unwrap();
+        assert!(saved.contains("disk_controller = \"ahci\"\n"), "{saved}");
+        let vm = Vm::load(&dir).unwrap();
+        let q = vm.config.q35.as_ref().unwrap();
+        assert_eq!(q.disk_controller, Some(DiskController::Ahci));
+    }
+
+    /// What an older reims-ctl saved for apple-gfx alone (video acceleration, HiDPI and the
+    /// refresh rate) is read past, and left out of the next save. The displays' count it saved
+    /// (1 to 8) comes back as reims-vgpu's, one above 4 as 4, and is saved only above 1.
+    #[test]
+    fn apple_gfx_s_settings_are_read_past() {
+        let c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("count"), "{text}");
+        for (saved, count) in [(1, 1), (2, 2), (3, 3), (4, 4), (5, 4), (8, 4)] {
+            let old = text.replace(
+                "[display]\n",
+                &format!(
+                    "video_acceleration = false\n\n[display]\ncount = {saved}\nhidpi = true\n\
+                     refresh = 120\n"
+                ),
+            );
+            assert_ne!(old, text);
+            let loaded = toml::from_str::<VmConfig>(&old).unwrap();
+            let mut want = c.clone();
+            want.display.count = count;
+            assert_eq!(loaded, want, "{saved}");
+            assert_eq!(loaded.display.refresh_rate, None, "refresh sets no rate");
+            assert!(loaded.check().is_ok(), "{saved}");
+            let saved_again = toml::to_string_pretty(&loaded).unwrap();
+            if count == 1 {
+                assert_eq!(saved_again, text);
+            } else {
+                assert_eq!(
+                    saved_again,
+                    text.replace("[display]\n", &format!("[display]\ncount = {count}\n"))
+                );
+            }
+        }
+    }
+
+    /// A VM's refresh rate is a number of hertz, 1 to 1000, or auto, none; 0, a negative rate, one
+    /// above 1000 and what is no number are refused with a plain message, at set and at save.
+    /// It is saved as `refresh_rate`, and comes back as it was, a whole number written by hand
+    /// too; none is not saved. apple-gfx's retired `refresh` never sets it
+    /// ([`apple_gfx_s_settings_are_read_past`]).
+    #[test]
+    fn a_refresh_rate_is_a_number_of_hertz() {
+        assert_eq!(parse_refresh_rate("60").unwrap(), Some(60.0));
+        assert_eq!(parse_refresh_rate(" 59.94 ").unwrap(), Some(59.94));
+        assert_eq!(parse_refresh_rate("1").unwrap(), Some(1.0));
+        assert_eq!(parse_refresh_rate("1000").unwrap(), Some(1000.0));
+        assert_eq!(parse_refresh_rate("auto").unwrap(), None);
+        assert_eq!(parse_refresh_rate("Auto").unwrap(), None);
+        for (bad, says) in [
+            ("0", "a refresh rate is 1 to 1000 Hz, not 0"),
+            ("-60", "not -60"),
+            ("0.5", "not 0.5"),
+            ("1000.5", "not 1000.5"),
+            ("NaN", "not NaN"),
+            ("inf", "not inf"),
+            (
+                "60Hz",
+                "a number of hertz, such as 60 or 59.94, or auto, not \"60Hz\"",
+            ),
+            ("", "a number of hertz"),
+            ("fast", "a number of hertz"),
+        ] {
+            let e = parse_refresh_rate(bad).unwrap_err().to_string();
+            assert!(e.contains(says), "{bad:?}: {e}");
+        }
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("refresh"), "none is not saved: {text}");
+        c.display.refresh_rate = Some(120.0);
+        assert!(c.check().is_ok());
+        let saved = toml::to_string_pretty(&c).unwrap();
+        assert!(saved.contains("refresh_rate = 120.0\n"), "{saved}");
+        assert_eq!(toml::from_str::<VmConfig>(&saved).unwrap(), c);
+        let whole = saved.replace("refresh_rate = 120.0\n", "refresh_rate = 120\n");
+        assert_eq!(toml::from_str::<VmConfig>(&whole).unwrap(), c);
+        for bad in [0.0, -60.0, 1001.0, f64::NAN] {
+            c.display.refresh_rate = Some(bad);
+            let e = c.check().unwrap_err().to_string();
+            assert!(e.contains("a refresh rate is 1 to 1000 Hz"), "{bad}: {e}");
+        }
+    }
+
+    /// A save keeps what a newer reims-ctl wrote into a VM's settings, as an interface open since
+    /// before an update, or an older build a switch of channel installed, saves them. A key of the
+    /// newer build's own, one in a table this build has, and a table of its own stay as written,
+    /// byte for byte, and only the changed setting's line differs. A save that changes nothing
+    /// writes the same bytes.
+    #[test]
+    fn a_save_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-settings");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        }
+        .save()
+        .unwrap();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let newer = ours
+            .replacen(
+                "stop_timeout_secs = 90\n",
+                "stop_timeout_secs = 90\npacing = \"smooth\"\n",
+                1,
+            )
+            .replacen("[display]\n", "[display]\nhdr = \"pq\"\n", 1)
+            .replacen(
+                "[q35]\n",
+                "[snapshots]\nkeep = 3\nnames = [\"a\", \"b\"]\n\n[q35]\n",
+                1,
+            );
+        for added in ["pacing = ", "hdr = ", "[snapshots]"] {
+            assert!(newer.contains(added), "{added}: {newer}");
+        }
+        std::fs::write(&file, &newer).unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        assert_eq!(vm.config, x86_64_config());
+        vm.save().unwrap();
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        vm.config.memory_mib = 16384;
+        vm.save().unwrap();
+        let edited = newer.replacen("memory_mib = 8192\n", "memory_mib = 16384\n", 1);
+        assert_ne!(edited, newer);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
+    }
+
+    /// Every kind of change a save makes keeps what a newer build wrote: a cleared setting's key
+    /// goes, a key is added to a table, a `[[usb]]` table removed beside one kept leaves the kept
+    /// one's own keys, and a `[[host_disk]]` table is added. What an older build wrote and this
+    /// one retired goes ([`RETIRED`]).
+    #[test]
+    fn every_kind_of_change_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-settings-changes");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        let usb = |id: &str, name: &str| UsbDevice {
+            id: id.into(),
+            port: None,
+            name: name.into(),
+            serial: None,
+        };
+        let mut c = x86_64_config();
+        c.usb = vec![usb("1050:0407", "key"), usb("046d:c52b", "receiver")];
+        Vm {
+            dir: dir.clone(),
+            config: c,
+        }
+        .save()
+        .unwrap();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let newer = ours
+            .replacen(
+                "stop_timeout_secs = 90\n",
+                "stop_timeout_secs = 90\npacing = \"smooth\"\nvideo_acceleration = false\n",
+                1,
+            )
+            .replacen("[display]\n", "[display]\nhdr = \"pq\"\nhidpi = true\n", 1)
+            .replacen(
+                "id = \"046d:c52b\"\n",
+                "id = \"046d:c52b\"\nspeed = \"high\"\n",
+                1,
+            );
+        assert!(newer.contains("speed = "), "{newer}");
+        std::fs::write(&file, &newer).unwrap();
+        let mut vm = Vm::load(&dir).unwrap();
+        vm.config.q35.as_mut().unwrap().installer = None;
+        vm.config.extra_env.insert("B".into(), "c".into());
+        vm.config.usb.remove(0);
+        vm.config.host_disks.push(HostDiskChoice {
+            path: "/dev/disk/by-id/ata-disk".into(),
+            name: String::new(),
+        });
+        vm.save().unwrap();
+        let saved = std::fs::read_to_string(&file).unwrap();
+        assert_eq!(Vm::load(&dir).unwrap().config, vm.config);
+        for kept in [
+            "pacing = \"smooth\"\n",
+            "[display]\nhdr = \"pq\"\n",
+            "id = \"046d:c52b\"\nspeed = \"high\"\n",
+            "B = \"c\"\n",
+            "[[host_disk]]\n",
+        ] {
+            assert!(saved.contains(kept), "{kept}: {saved}");
+        }
+        for gone in ["video_acceleration", "hidpi", "installer = ", "1050:0407"] {
+            assert!(!saved.contains(gone), "{gone}: {saved}");
+        }
+    }
+
+    /// A save over settings this build can't read, here a graphics device a newer build added,
+    /// is refused, naming the file, and leaves the file as it was: a plain write would drop
+    /// what this build doesn't know.
+    #[test]
+    fn a_save_over_settings_this_build_cannot_read_leaves_them() {
+        let env = crate::testenv::Env::new("unreadable-settings");
+        let dir = env.root.join("t");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        let vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        vm.save().unwrap();
+        let newer = format!(
+            "graphics = \"a-newer-device\"\n{}",
+            std::fs::read_to_string(&file).unwrap()
+        );
+        std::fs::write(&file, &newer).unwrap();
+        let e = vm.save().unwrap_err();
+        let refused = e
+            .downcast_ref::<crate::record::Refused>()
+            .unwrap_or_else(|| panic!("not refused: {e:#}"));
+        assert_eq!(refused.file, file);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), newer);
+        assert_eq!(crate::record::left_beside(&file), Vec::<PathBuf>::new());
+    }
+
+    /// A save over settings whose file is there and this build can't read, as one that isn't
+    /// UTF-8 or that its mode keeps from the user, is refused, naming the file, and leaves the file
+    /// byte for byte: taken for no file, it would be written over with this build's settings.
+    #[test]
+    fn a_save_over_a_settings_file_this_build_cannot_read_leaves_it() {
+        let env = crate::testenv::Env::new("unreadable-settings-file");
+        let dir = env.root.join("t");
+        let vm = Vm {
+            dir: dir.clone(),
+            config: x86_64_config(),
+        };
+        let file = dir.join(CONFIG_FILE);
+        crate::record::assert_unreadable_refused(&file, &|| vm.save());
+        assert_eq!(crate::record::left_beside(&file), Vec::<PathBuf>::new());
+    }
+
+    /// The registry's save over a file this build can't read, as one that isn't UTF-8 or that its
+    /// mode keeps from the user, is refused, naming the file, and leaves the file byte for byte.
+    #[test]
+    fn the_registry_s_save_over_a_file_this_build_cannot_read_leaves_it() {
+        let _env = crate::testenv::Env::new("unreadable-registry");
+        let mut reg = Registry::default();
+        reg.add("a", Path::new("/vms/a")).unwrap();
+        crate::record::assert_unreadable_refused(&paths::registry_file(), &|| reg.save());
+    }
+
+    /// Two saves of the registry at once, as two reims-ctl open make them, here from two threads,
+    /// each saving a list of its own over and over: every read of the file meanwhile is one list
+    /// whole, never a mix of the two or a cut, and every save succeeds; the last rename wins.
+    #[test]
+    fn two_saves_of_the_registry_at_once_leave_one_list_whole() {
+        let _env = crate::testenv::Env::new("registry-two-saves");
+        let list = |name: &str| {
+            let mut reg = Registry::default();
+            // Many VMs, so that a write takes a while.
+            for n in 0..200 {
+                let dir = PathBuf::from(format!("/vms/{name}{n}"));
+                reg.add(&format!("{name}{n}"), &dir).unwrap();
+            }
+            reg
+        };
+        let lists = [list("a"), list("b")];
+        lists[0].save().unwrap();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let (failed, torn) = std::thread::scope(|s| {
+            let savers = lists.each_ref().map(|reg| {
+                s.spawn(move || {
+                    (0..100)
+                        .filter_map(|_| reg.save().err().map(|e| format!("{e:#}")))
+                        .collect::<Vec<String>>()
+                })
+            });
+            // How many reads were not one list whole, and the first few.
+            let reader = s.spawn(|| {
+                let mut torn = (0, Vec::new());
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    let why = match Registry::load() {
+                        Ok(read) if lists.contains(&read) => continue,
+                        Ok(read) => format!("a list of {} VMs", read.vms.len()),
+                        Err(e) => format!("{e:#}"),
+                    };
+                    torn.0 += 1;
+                    if torn.1.len() < 3 {
+                        torn.1.push(why);
+                    }
+                }
+                torn
+            });
+            let failed: Vec<String> = savers.into_iter().flat_map(|t| t.join().unwrap()).collect();
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            (failed, reader.join().unwrap())
+        });
+        assert!(
+            torn.0 == 0 && failed.is_empty(),
+            "{} reads not one list whole, as {:?}; {} saves failed, as {:?}",
+            torn.0,
+            torn.1,
+            failed.len(),
+            failed.first()
+        );
+        assert_eq!(
+            crate::record::left_beside(&paths::registry_file()),
+            Vec::<PathBuf>::new()
+        );
+    }
+
+    /// The registry's save keeps what a newer reims-ctl wrote into it: a key of its own, a key in
+    /// a VM's `[[vm]]` table and a table of its own stay as written, byte for byte, as a VM is
+    /// added, whose table is all that changes.
+    #[test]
+    fn the_registry_s_save_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-registry");
+        let (a, b) = (env.root.join("a"), env.root.join("b"));
+        let mut reg = Registry::default();
+        reg.add("a", &a).unwrap();
+        reg.save().unwrap();
+        let file = paths::registry_file();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let pinned = ours.replacen("name = \"a\"\n", "name = \"a\"\npinned = true\n", 1);
+        assert_ne!(pinned, ours);
+        let newer = format!("version = 2\n\n{pinned}\n[groups]\nwork = [\"a\"]\n");
+        std::fs::write(&file, &newer).unwrap();
+        let mut reg = Registry::load().unwrap();
+        reg.add("b", &b).unwrap();
+        reg.save().unwrap();
+        let mut both = Registry::default();
+        both.add("a", &a).unwrap();
+        both.add("b", &b).unwrap();
+        let both = toml::to_string_pretty(&both).unwrap();
+        let b_table = both.strip_prefix(ours.as_str()).unwrap();
+        let want = newer.replacen("\n[groups]", &format!("{b_table}\n[groups]"), 1);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), want);
+        assert_eq!(Registry::load().unwrap(), reg);
+    }
+
+    /// A VM has 1 to 4 displays, the device's most; any other count saved by hand is refused.
+    #[test]
+    fn a_vm_has_1_to_4_displays() {
+        let mut c = x86_64_config();
+        for n in 1..=DISPLAYS_MAX {
+            c.display.count = n;
+            assert!(c.check().is_ok(), "{n}");
+            assert_eq!(c.display.qemu_displays(), (n > 1).then_some(n));
+            assert_eq!(c.display.qemu_connected(), (1 << n) - 1);
+            let text = toml::to_string_pretty(&c).unwrap();
+            assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+        }
+        let text = toml::to_string_pretty(&c).unwrap();
+        for bad in [0, 9, 100] {
+            let hand = text.replace("count = 4", &format!("count = {bad}"));
+            let loaded = toml::from_str::<VmConfig>(&hand).unwrap();
+            let e = format!("{:#}", loaded.check().unwrap_err());
+            assert!(e.contains("1 to 4 displays"), "{bad}: {e}");
+        }
+    }
+
+    /// VMware SVGA has one display: more are refused where they are given with it, and a count
+    /// kept from reims-vgpu waits unused there, as the resolution does.
+    #[test]
+    fn vmware_svga_has_one_display() {
+        let mut d = Display::default();
+        for g in Graphics::ALL {
+            assert!(d.check_on(g).is_ok(), "{g:?}");
+        }
+        d.count = 2;
+        assert!(d.check_on(Graphics::ReimsVgpu).is_ok());
+        let e = format!("{:#}", d.check_on(Graphics::VmwareSvga).unwrap_err());
+        assert!(e.contains("VMware SVGA has one display"), "{e}");
+        d.count = 0;
+        let e = format!("{:#}", d.check_on(Graphics::ReimsVgpu).unwrap_err());
+        assert!(e.contains("1 to 4 displays"), "{e}");
+        let mut c = x86_64_config();
+        c.display.count = 2;
+        c.graphics = Some(Graphics::VmwareSvga);
+        assert!(c.check().is_ok());
+    }
+
+    /// The `capture` an older reims-ctl saved, on or off, is read past with no error, and the
+    /// next save leaves it out: the windows have no such setting.
+    #[test]
+    fn a_saved_capture_is_read_past_and_left_out() {
+        let c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(!text.contains("capture"), "{text}");
+        for saved in ["capture = false", "capture = true"] {
+            let old = text.replacen("[display]\n", &format!("[display]\n{saved}\n"), 1);
+            assert!(old.contains(saved), "{old}");
+            let read = toml::from_str::<VmConfig>(&old).unwrap();
+            assert_eq!(read, c);
+            assert!(!toml::to_string_pretty(&read).unwrap().contains("capture"));
+        }
+    }
+
+    /// A VM an earlier create saved with an SSH port of 0 has no forward, as `set --ssh-port 0`
+    /// gives.
+    #[test]
+    fn a_saved_ssh_port_of_0_is_no_forward() {
+        let mut c = x86_64_config();
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("ssh_port = 2222"), "{text}");
+        let zero = text.replace("ssh_port = 2222", "ssh_port = 0");
+        assert_eq!(
+            toml::from_str::<VmConfig>(&zero).unwrap().network.ssh_port,
+            None
+        );
+        c.network.ssh_port = None;
+        let none = toml::to_string_pretty(&c).unwrap();
+        assert_eq!(toml::from_str::<VmConfig>(&none).unwrap(), c);
+    }
+
+    /// A forward as `--forward` spells one reads as the forward it names, and goes back
+    /// to QEMU as the `hostfwd` it was given, protocol and guest address included; what
+    /// is not a forward (no `-` before the guest port, a port of 0, a bind that is
+    /// neither this host alone nor every interface) is refused.
+    #[test]
+    fn a_forward_parses_as_qemu_spells_it() {
+        let cases = [
+            (
+                "tcp:127.0.0.1:2222-:22",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 2222,
+                    guest_addr: None,
+                    guest_port: 22,
+                },
+                "tcp:127.0.0.1:2222-:22",
+            ),
+            (
+                "tcp:0.0.0.0:1445-:445",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::All,
+                    host_port: 1445,
+                    guest_addr: None,
+                    guest_port: 445,
+                },
+                "tcp:0.0.0.0:1445-:445",
+            ),
+            (
+                "udp:0.0.0.0:5353-:5353",
+                Forward {
+                    protocol: ForwardProtocol::Udp,
+                    bind: ForwardBind::All,
+                    host_port: 5353,
+                    guest_addr: None,
+                    guest_port: 5353,
+                },
+                "udp:0.0.0.0:5353-:5353",
+            ),
+            (
+                "127.0.0.1:5900-:5900",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 5900,
+                    guest_addr: None,
+                    guest_port: 5900,
+                },
+                "tcp:127.0.0.1:5900-:5900",
+            ),
+            (
+                "tcp:loopback:2222-10.0.2.15:22",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::Loopback,
+                    host_port: 2222,
+                    guest_addr: Some(Ipv4Addr::new(10, 0, 2, 15)),
+                    guest_port: 22,
+                },
+                "tcp:127.0.0.1:2222-10.0.2.15:22",
+            ),
+            (
+                "TCP:all:8080-:80",
+                Forward {
+                    protocol: ForwardProtocol::Tcp,
+                    bind: ForwardBind::All,
+                    host_port: 8080,
+                    guest_addr: None,
+                    guest_port: 80,
+                },
+                "tcp:0.0.0.0:8080-:80",
+            ),
+        ];
+        for (given, want, hostfwd) in cases {
+            let forward = Forward::parse(given).unwrap();
+            assert_eq!(forward, want, "{given}");
+            assert_eq!(forward.hostfwd(), hostfwd, "{given}");
+        }
+        for given in [
+            "",
+            "none",
+            "tcp:127.0.0.1:2222:22",
+            "tcp:127.0.0.1:2222-:0",
+            "tcp:127.0.0.1:0-:22",
+            "tcp:127.0.0.1:99999-:22",
+            "sctp:127.0.0.1:2222-:22",
+            "tcp:10.0.2.2:2222-:22",
+            "tcp:127.0.0.1:2222-not-an-ip:22",
+            "tcp:127.0.0.1-:22",
+        ] {
+            assert!(Forward::parse(given).is_err(), "{given}");
+        }
+    }
+
+    /// Forwards a VM was given are saved and read back; settings that hold none, as
+    /// every VM made before them does, read with none and save without any.
+    #[test]
+    fn forwards_round_trip_and_settings_without_any_have_none() {
+        let mut c = x86_64_config();
+        c.network.forwards = vec![
+            Forward::parse("tcp:0.0.0.0:1445-:445").unwrap(),
+            Forward::parse("udp:127.0.0.1:5353-10.0.2.15:5353").unwrap(),
+        ];
+        let text = toml::to_string_pretty(&c).unwrap();
+        assert!(text.contains("forwards"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), c);
+
+        let plain = x86_64_config();
+        let text = toml::to_string_pretty(&plain).unwrap();
+        assert!(!text.contains("forwards"), "{text}");
+        assert_eq!(toml::from_str::<VmConfig>(&text).unwrap(), plain);
+    }
+
+    /// A saved forward that leaves its protocol and bind out is TCP on this host alone,
+    /// as `--forward` without them is.
+    #[test]
+    fn a_saved_forward_may_leave_its_protocol_and_bind_to_the_defaults() {
+        let n: Network =
+            toml::from_str("forwards = [{ host_port = 1445, guest_port = 445 }]\n").unwrap();
+        assert_eq!(
+            n.forwards,
+            vec![Forward {
+                protocol: ForwardProtocol::Tcp,
+                bind: ForwardBind::Loopback,
+                host_port: 1445,
+                guest_addr: None,
+                guest_port: 445,
+            }]
+        );
+    }
+
+    /// One host port under one protocol forwarded twice (the SSH port's included) and a
+    /// port of 0 are refused, where the same port under the other protocol is another
+    /// forward, and forwards under a networking that is off are held, not refused.
+    #[test]
+    fn a_forward_given_twice_or_over_the_ssh_port_is_refused() {
+        let mut c = x86_64_config();
+        let smb = Forward::parse("tcp:0.0.0.0:1445-:445").unwrap();
+        c.network.forwards = vec![smb, smb];
+        assert!(c.check().is_err());
+
+        let same_port_this_host = Forward::parse("tcp:127.0.0.1:1445-:445").unwrap();
+        c.network.forwards = vec![smb, same_port_this_host];
+        assert!(c.check().is_err());
+
+        let udp = Forward::parse("udp:0.0.0.0:1445-:1445").unwrap();
+        c.network.forwards = vec![smb, udp];
+        c.check().unwrap();
+
+        // The fixture's SSH forward is tcp on 2222.
+        let ssh_again = Forward::parse("tcp:0.0.0.0:2222-:22").unwrap();
+        c.network.forwards = vec![ssh_again];
+        assert!(c.check().is_err());
+
+        c.network.forwards = vec![Forward {
+            protocol: ForwardProtocol::Tcp,
+            bind: ForwardBind::Loopback,
+            host_port: 0,
+            guest_addr: None,
+            guest_port: 22,
+        }];
+        assert!(c.check().is_err());
+
+        let mut off = x86_64_config();
+        off.network.enabled = false;
+        off.network.forwards = vec![Forward::parse("tcp:0.0.0.0:1445-:445").unwrap()];
+        off.check().unwrap();
+    }
+
+    /// A VM a reims-ctl from before its paths on Windows had `\` alone made there: the registry
+    /// names its directory, and its settings its installer, with `/` inside the path, as that
+    /// reims-ctl joined `.local/share` in one part (`C:\Users\me\.local/share\reims-ctl\vms\old`).
+    /// On Windows both are read in Windows' own form, so the messages and QEMU's command that
+    /// name them, or a file in the directory, show `\` alone, and the registry's next save
+    /// writes the directory so; a QEMU started from the recorded directory still runs the VM.
+    /// Elsewhere a path is kept as recorded.
+    #[test]
+    fn a_vm_recorded_with_slashes_inside_is_named_in_the_host_s_form() {
+        use std::path::MAIN_SEPARATOR_STR as SEP;
+        let env = crate::testenv::Env::new("mixed-dir");
+        let data = format!("{}{SEP}.local/share{SEP}reims-ctl", env.root.display());
+        let dir = PathBuf::from(format!("{data}{SEP}vms{SEP}old"));
+        let installer = PathBuf::from(format!("{data}{SEP}installers{SEP}BaseSystem.img"));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut c = x86_64_config();
+        c.name = "old".into();
+        c.q35.as_mut().unwrap().installer = Some(installer.clone());
+        let old = Vm {
+            dir: dir.clone(),
+            config: c,
+        };
+        old.save().unwrap();
+        std::fs::create_dir_all(paths::config_dir()).unwrap();
+        std::fs::write(
+            paths::registry_file(),
+            format!(
+                "[[vm]]\nname = \"old\"\ndir = \"{}\"\n",
+                crate::testenv::toml_path(&dir)
+            ),
+        )
+        .unwrap();
+
+        // A QEMU that reims-ctl started from the recorded directory, which names its pid file so.
+        let mut qemu = crate::runtime::test_qemu(&pidfile_in(&dir), 30);
+        let reg = Registry::load().unwrap();
+        let vm = reg.open("old").unwrap();
+        let running = crate::runtime::running(&vm);
+        let _ = qemu.kill();
+        let _ = qemu.wait();
+        assert!(running, "{}", vm.pidfile().display());
+        let shown = |p: &Path| p.display().to_string();
+        if cfg!(windows) {
+            assert_eq!(shown(&vm.dir), shown(&dir).replace('/', "\\"));
+            let named = [reg.find("old").unwrap().dir.clone(), vm.qemu_log()];
+            for p in named.iter().chain(&vm.files()) {
+                assert!(!shown(p).contains('/'), "{}", shown(p));
+            }
+            let want = shown(&installer).replace('/', "\\");
+            assert!(vm.files().iter().any(|p| shown(p) == want), "{want}");
+            reg.save().unwrap();
+            let text = std::fs::read_to_string(paths::registry_file()).unwrap();
+            assert!(!text.contains('/'), "{text}");
+        } else {
+            assert_eq!(vm.dir, dir);
+            assert!(vm.files().contains(&installer));
+        }
+    }
+
+    /// A VM is an x86-64 one, with its [q35] settings; VMware SVGA is one of its devices.
+    #[test]
+    fn a_vm_has_its_q35_settings() {
+        let mut c = x86_64_config();
+        c.graphics = Some(Graphics::parse("vmware-svga").unwrap());
+        assert!(c.check().is_ok());
+        c.q35 = None;
+        let e = format!("{:#}", c.check().unwrap_err());
+        assert!(e.contains("no [q35] settings"), "{e}");
+    }
+
+    /// A GPU's PCI address is `domain:bus:device.function` in hex, which names it to
+    /// `DRI_PRIME` as `pci-domain_bus_device_function`; the check refuses anything else.
+    #[test]
+    fn a_gpu_s_pci_address_names_it_to_dri_prime() {
+        let mut c = x86_64_config();
+        assert_eq!(c.gpu.dri_prime().unwrap(), None);
+        c.gpu.pci = Some("0000:02:00.0".into());
+        let prime = c.gpu.dri_prime().unwrap();
+        assert_eq!(prime.as_deref(), Some("pci-0000_02_00_0"));
+        c.gpu.pci = Some("0000:C7:1F.7".into());
+        let prime = c.gpu.dri_prime().unwrap();
+        assert_eq!(prime.as_deref(), Some("pci-0000_c7_1f_7"));
+        assert!(c.check().is_ok());
+        for bad in [
+            "",
+            "02:00.0",
+            "0000:02:00",
+            "0000:2:00.0",
+            "0000:02:00.10",
+            "0000_02_00_0",
+        ] {
+            c.gpu.pci = Some(bad.into());
+            assert!(c.check().is_err(), "{bad:?}");
+        }
+    }
+
+    /// A GPU's select names its vendor and device IDs in hex, as `MESA_VK_DEVICE_SELECT` takes
+    /// them; the check refuses anything else.
+    #[test]
+    fn a_gpu_s_select_is_its_vendor_and_device_in_hex() {
+        let mut c = x86_64_config();
+        assert_eq!(c.gpu.selected().unwrap(), Some((0x10de, 0x2204)));
+        c.gpu.select = Some("10005:0".into());
+        assert_eq!(c.gpu.selected().unwrap(), Some((0x10005, 0)));
+        for bad in [
+            "",
+            "10de",
+            "10de:",
+            ":2204",
+            "0x10de:0x2204",
+            "10de:2204!",
+            "10de:22g4",
+            "123456789:0",
+        ] {
+            c.gpu.select = Some(bad.into());
+            assert!(c.check().is_err(), "{bad:?}");
+        }
+        c.gpu.select = None;
+        assert_eq!(c.gpu.selected().unwrap(), None);
+        assert!(c.check().is_ok());
+    }
+
+    #[test]
+    fn incompatibilities_are_an_x86_64_vms_silence() {
+        let mut c = x86_64_config();
+        assert!(c.incompatibilities().is_empty());
+        // A wide window is none.
+        c.display.resolution = "2560x1600".into();
+        assert!(c.incompatibilities().is_empty());
+        c.audio.enabled = false;
+        let w = c.incompatibilities();
+        assert_eq!(w.len(), 1);
+        assert!(
+            w[0].contains("reims-ctl set t --audio-backend none"),
+            "{w:?}"
+        );
+    }
+
+    /// An arm64 VM's ECID is saved as hex text, which TOML holds whole where its integers stop at
+    /// 2^63, and read from that, decimal text, or the integer earlier settings hold.
+    #[test]
+    fn an_ecid_past_tomls_integers_is_saved_as_text() {
+        let a = Vmapple {
+            aux: "aux.img".into(),
+            ecid: 13_981_697_631_839_962_497,
+        };
+        let text = toml::to_string(&a).unwrap();
+        assert_eq!(text, "aux = \"aux.img\"\necid = \"0xc208f7eafebdc581\"\n");
+        assert_eq!(toml::from_str::<Vmapple>(&text).unwrap(), a);
+        for ecid in ["\"13981697631839962497\"", "\"0xC208F7EAFEBDC581\""] {
+            let read: Vmapple =
+                toml::from_str(&format!("aux = \"aux.img\"\necid = {ecid}")).unwrap();
+            assert_eq!(read, a, "{ecid}");
+        }
+        let small: Vmapple =
+            toml::from_str("aux = \"aux.img\"\necid = 7075345111536996972").unwrap();
+        assert_eq!(small.ecid, 7_075_345_111_536_996_972);
+        assert!(toml::from_str::<Vmapple>("aux = \"a\"\necid = \"0xzz\"").is_err());
+    }
+}

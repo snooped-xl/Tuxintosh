@@ -1,0 +1,4367 @@
+//! Render pipeline states: the translator's render pipeline of a descriptor's content, its shader
+//! modules, and its `VkPipeline`s, one for each topology class drawn.
+//!
+//! What a state compiles is its content, never the state: the translator's key of its descriptor
+//! (`Device::queried_render_descriptor_key`: every field of the descriptor, each function by its AIR,
+//! entry, constant values, linked functions and dynamic libraries, with the device's profile and
+//! the translator's semantics version), which reads no function, as a compute state's key reads
+//! none. Every state of one content shares one [`RenderCompiled`]: the translation, its shader
+//! modules and their `VkPipeline`s. The device's one map of contents (`kernel_map`), which compute
+//! states use too, holds each content's, so a state of a content the map holds costs the key and a
+//! lookup. A content the map does not hold is decoded, keyed for its compile
+//! (`Device::render_variant_key`) and lowered, and its record, the keys of its two lowerings, is
+//! kept in the cache directory under the descriptor's key (`crate::cache`): a device after it on
+//! the directory reads the record and the two lowerings in place of decoding, keying and lowering
+//! the content. The cost of keying on the descriptor: two descriptors that differ only in a field
+//! their compile does not read are two contents, each compiled.
+//!
+//! What a `VkPipeline` bakes is what Vulkan 1.3 cannot leave dynamic: the content, the topology
+//! class (point, line or triangle) of the draws it serves, the encoder's depth clip mode and
+//! triangle fill mode, and whether its pass sets sample positions ([`Raster`]). Everything Metal
+//! sets on the encoder that Vulkan 1.3 makes dynamic without a feature is dynamic state: the
+//! viewports and scissors with their count, cull mode, front face, the primitive topology within
+//! its class and primitive restart, the depth test, write and compare, the stencil test,
+//! operations, masks and reference, depth bias and blend constants; a pass's sample positions are
+//! the dynamic state of the pipelines made for them. Vertex buffer strides are the descriptor's,
+//! so the content's, and baked, but where a layout's stride is set per bind
+//! (`MTLBufferLayoutStrideDynamic`): a content with such a fixed-function binding takes every
+//! binding's stride as dynamic state (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`, Vulkan 1.3),
+//! which each draw binds from its slot, and a pulled layout reads the stride a draw pushes. A draw under
+//! the depth clip mode `Clamp` or the triangle fill mode `Lines` takes a `VkPipeline` of its class
+//! made for that raster state, by the first such draw of the content, which waits for it, as a
+//! draw of a class not made yet does: Metal sets both per encoder and compiles nothing for them.
+//! The fill mode is a triangle's alone, in Metal and in Vulkan, so the line and point classes take
+//! the clip mode alone. A draw in a pass that sets sample positions of its own takes a `VkPipeline`
+//! of its class made for custom locations the same way, one that serves every set of positions.
+//!
+//! What a draw supplies is the content's [`Draws`]: each function's slots with their accesses,
+//! its push fields (addresses, resource IDs and indices of the slots, in the floor's one push
+//! range, the fragment function's after the vertex function's), and the vertex buffers its
+//! fixed-function vertex input reads. A state numbers its functions' samplers as a compute state
+//! numbers its kernel's, the vertex function's first.
+//!
+//! A descriptor names no topology class unless it sets `inputPrimitiveTopology`, and the replay
+//! streams' never do, while nearly every content draws only triangles (527 of the 537 contents
+//! gb and b2 draw). So the triangle class's `VkPipeline` is the content's main one, which Metal
+//! compiles with the state, and so is the line or the point class's where the descriptor names
+//! that class; otherwise each comes with the draws, made by the first draw of lines or of points,
+//! as only a draw gives the class (one `VkPipeline` for several classes would need a dynamic
+//! topology across classes, which Vulkan 1.3 does not give). The cost: a content drawn only as
+//! lines or points makes a triangle `VkPipeline` it never uses (8 contents of the 537). The state's
+//! make does everything up to the driver's create of the main ones and answers; the consumer's
+//! [`RenderPipelineState::finish_pipeline`] call makes them after, on a thread of its own, or else
+//! the first draw that needs each, which waits for it ([`Main`]).
+//!
+//! How a `VkPipeline` is made is one Vulkan query's choice (`floor::Capabilities::pipeline_libraries`:
+//! `VK_EXT_graphics_pipeline_library` with `graphicsPipelineLibrary`, fast linking and
+//! independent interpolation decorations). With it, each of a content's `VkPipeline`s, the
+//! triangle class's included, is a link of two graphics pipeline libraries, never a link-time
+//! optimized one: a front, the vertex input interface with the pre-rasterization shaders, for its
+//! class and raster state, and a back, the fragment shader with the fragment output interface
+//! ([`Part`]), each made by the first make that takes it and kept with the content ([`Parts`]). So
+//! a first draw of another class compiles the vertex stage alone, and the fragment stage once a
+//! content. Without it, each `VkPipeline` is made whole, and that draw compiles the content again
+//! wherever the driver keeps the class in a pipeline (`dynamicPrimitiveTopologyUnrestricted`
+//! false).
+//!
+//! A point's size is the `PointSize` the vertex module writes: the function's `[[point_size]]`,
+//! at most Metal's 511 pixels, or 1.0 for a function without one, which the device draws with
+//! `largePoints` (Floor), clamped to its `pointSizeRange` (`PrecisionNote::DevicePointSize` where
+//! the range ends below 511). Metal draws a point of a function without a size only under the point
+//! class; under any other class it rasterizes nothing and runs the vertex function all the same,
+//! so the encoder draws such points behind an empty scissor.
+//!
+//! A line is drawn by Bresenham's rule, which is Metal's (`bresenhamLines`, Floor): the line
+//! class's `VkPipeline` chains `VK_LINE_RASTERIZATION_MODE_BRESENHAM_EXT`, except under alpha to
+//! coverage or alpha to one, which the mode does not take, where the device's default rule draws
+//! it. Either way its pixels are the device's, within Vulkan's allowance of the diamond-exit rule,
+//! which a draw of lines records (`RenderCommandEncoder::LINE_NOTE`).
+//!
+//! A content whose vertex function is post-tessellation draws patches alone, so its one
+//! `VkPipeline` is the patch class's, its main one: the translator's synthesized vertex and
+//! control stages, the function as the evaluation stage, and a `PATCH_LIST` of one control point
+//! per patch. Its control stage reads each patch's factors through their address, which a draw
+//! pushes ([`FieldValue::TessellationFactors`]), and through the addresses a draw pushes for them
+//! its patch indices ([`FieldValue::PatchIndices`]) and, under a control-point index type, its
+//! control points' indices ([`FieldValue::ControlPointIndices`]); the evaluation stage reaches
+//! its control points' and patches' buffers through their pushed addresses, at the strides of the
+//! descriptor's layouts ([`FieldValue::Word`]). A per-instance factor step function and an enabled
+//! factor scale, which the replay streams' states never use, are refused
+//! ([`RenderPipelineKind::Tessellation`]).
+//!
+//! A mesh render pipeline state (`Device::new_mesh_render_pipeline_state`) is a content of its
+//! own, compiled at each creation (`Device::compile_mesh_pipeline`), as the translator gives no
+//! key of a mesh descriptor before its compile: the device's map of contents and the cache
+//! directory's records hold none. Its stages are the object function's (or the translator's
+//! launcher, where it has none), the mesh function's and the fragment function's, whose tables
+//! are [`OBJECT`], [`MESH`] and [`FRAGMENT`]. Each of its object and mesh stages runs every draw
+//! in one workgroup of the state's maximum ([`MeshThreads`]), specialized at the creation, so its
+//! one `VkPipeline` is its main one, made as a triangle class's: a mesh pipeline takes no vertex
+//! input, input assembly or dynamic topology. The encoder's mesh draws draw it
+//! (`crate::mesh_draw`), and only they ([`Refusal::MeshDraw`] for a draw of primitives or patches).
+
+use crate::cache::{self, Lowerings};
+use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, TranslatorCall};
+use crate::depth_stencil::EVERY_FRAGMENT;
+use crate::device::{lock, Core};
+use crate::encoder::BUFFER_SLOTS;
+use crate::error::{
+    DrawInputCause, Error, Gap, Refusal, RenderPipelineKind, StageGap, WorkGroupLimit,
+};
+use crate::hazard::Access;
+use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
+use crate::pass::Pass;
+use crate::pipeline::{
+    access, created_through_cache, loaded, lower, made_through_cache, number_samplers,
+    of_the_device, reads_input_attachments, reads_second_planes, slot_usage, texture_access,
+    translating, FieldValue, Numbered,
+};
+use crate::reaper::{Free, Job};
+use crate::ring::CHUNK;
+use crate::sampler::constexpr_notes;
+use crate::times::host_time;
+use ash::vk;
+use metal2vulkan::cache::{Hash256, VariantKey};
+use metal2vulkan::device::EnabledCaps;
+use metal2vulkan::metal::{
+    BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+};
+use metal2vulkan::pipeline::{
+    specialize, Axis, BufferKind, CombinedSampler, DescriptorSetLayout, GraphicsState,
+    MeshPipelineDescriptor,
+    NumberedSampler, PrecisionNote, PushField, PushLoc, RenderPipeline, RenderPipelineDescriptor,
+    RenderPipelineKeys, RuntimeFact, SamplerRef, SlotClass, SlotInterface, SlotRef, SpecKey, Stage,
+    StageEntries, StageSource, VertexStride,
+};
+use metal2vulkan::Budget;
+use std::ffi::CString;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
+
+/// `MTLRenderPipelineState`.
+///
+/// A cheap handle: clones share one state. A command buffer that draws with it keeps it until it
+/// retires. States of one content (the functions, their constant values and linked functions, and
+/// the descriptor's fields that change the compile) share its translation and `VkPipeline`s, so a
+/// guest that makes one state many times compiles it once; each numbers its own samplers. It
+/// answers no `gpuResourceID`, which Metal's state has (`MTLRenderPipelineState.gpuResourceID`).
+#[derive(Clone)]
+pub struct RenderPipelineState {
+    pub(crate) inner: Arc<RenderInner>,
+}
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+impl RenderPipelineState {
+    /// For the tests: the vertex function and the fragment function the state keeps, none for a
+    /// stage the consumer compiled or none.
+    pub(crate) fn kept_functions(&self) -> [Option<&metal2vulkan::library::Function>; 2] {
+        fn function(stage: Option<&StageSource>) -> Option<&metal2vulkan::library::Function> {
+            match stage {
+                Some(StageSource::Function(f)) => Some(&f.function),
+                _ => None,
+            }
+        }
+        match &self.inner.descriptor {
+            Some(descriptor) => [
+                function(Some(&descriptor.vertex)),
+                function(descriptor.fragment.as_ref()),
+            ],
+            None => [None, None],
+        }
+    }
+
+    /// For the tests: the bytes the state keeps of its vertex function's library and of its
+    /// fragment function's: the whole library where it lives, the function's own module where it
+    /// does not, 0 for a stage the consumer compiled or none.
+    pub(crate) fn kept_library_bytes(&self) -> [usize; 2] {
+        self.kept_functions().map(|f| {
+            f.map_or(0, |f| {
+                (f.library()).map_or(f.bitcode().len(), |library| library.bytes().len())
+            })
+        })
+    }
+
+    /// For the tests: whether the colour blend state for `color` of the own-inputs form
+    /// (`inputs` true) or the no-inputs form (`inputs` false) enables Vulkan blending.
+    pub(crate) fn blend_enabled(&self, inputs: bool, color: usize) -> Option<bool> {
+        self.inner
+            .compiled
+            .blends_of(inputs)
+            .get(color)
+            .map(|state| state.blend_enable == vk::TRUE)
+    }
+}
+
+pub(crate) struct RenderInner {
+    /// What the state's content compiles to, shared with every state of that content.
+    pub(crate) compiled: Arc<RenderCompiled>,
+    /// Its tag ([`RenderPipelineState::set_tag`]), read as an encoder sets the state.
+    pub(crate) tag: AtomicU64,
+    /// The samplers the state numbers and the indices the consumer gave them.
+    pub(crate) numbered: Numbered,
+    /// The descriptor the state was made of (`newRenderPipelineStateWithDescriptor:error:`'s),
+    /// whose functions keep their library: the content of a pass that lacks colours past its last
+    /// colour attachment, or that fetches a 2D array attachment, is made of a render pipeline
+    /// descriptor ([`RenderPipelineState::for_pass`]). `None` for a mesh state
+    /// (`newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`'s), of which the
+    /// state keeps nothing: no pass makes its content again.
+    descriptor: Option<RenderPipelineDescriptor>,
+    /// The state of the content's depth range twin ([`RenderPipelineState::folded`]), made at the
+    /// state's first draw that needs it.
+    folded: OnceLock<RenderPipelineState>,
+    /// The states of this state's contents for a pass or for its draws
+    /// ([`RenderPipelineState::for_pass`], [`RenderPipelineState::for_draws`]), each under what it
+    /// was made for: the last [`MEMO_ENTRIES`](crate::kernel_map::MEMO_ENTRIES) taken, so a state
+    /// takes one again with no key of its descriptor and no lookup of the device's map. A content
+    /// for a pass taken here keeps the contents for its draws in its own `taken`, so a state holds
+    /// up to six contents beside its own while it lives (two for its passes, each with two for its
+    /// draws).
+    taken: Mutex<Memo<Taken, RenderPipelineState>>,
+}
+
+/// What a render state's content beside its own was taken for: a pass whose colours of the
+/// first (one bit an index) it lacks and whose colours of the second it fetches through 2D
+/// array views ([`RenderPipelineState::for_pass`]), or its draws' bindings and the textures
+/// alive on the device, as its content is made for them ([`MadeFor`],
+/// [`RenderPipelineState::for_draws`]).
+#[derive(PartialEq)]
+enum Taken {
+    Pass(u8, u8),
+    Draws(MadeFor),
+}
+
+/// The vertex function's index in a draw's tables, and the fragment function's.
+pub(crate) const VERTEX: usize = 0;
+pub(crate) const FRAGMENT: usize = 1;
+/// A mesh render pipeline state's object function's index in a draw's tables (its launcher's,
+/// where it has none), and its mesh function's.
+pub(crate) const OBJECT: usize = 2;
+pub(crate) const MESH: usize = 3;
+/// A draw's tables: [`VERTEX`], [`FRAGMENT`], [`OBJECT`] and [`MESH`].
+pub(crate) const TABLES: usize = 4;
+
+/// Where a draw's field goes: a byte offset of the push range, or of a function's parameter block
+/// (its table's), which a draw writes into the parameter ring.
+#[derive(Clone, Copy)]
+pub(crate) enum DrawPlace {
+    Push(u32),
+    Block(usize, u32),
+}
+
+/// The push fields and fixed-function bindings that depend on a buffer slot's offset.
+#[derive(Clone, Copy)]
+pub(crate) enum OffsetUse {
+    Address { at: usize, mask: u64 },
+    Bounds(usize),
+    Vertex(usize),
+}
+
+const OFFSET_SLOTS: usize = TABLES * BUFFER_SLOTS as usize;
+
+/// A flat index into the offset uses, grouped by stage and buffer slot.
+pub(crate) struct OffsetLayout {
+    starts: [usize; OFFSET_SLOTS + 1],
+    uses: Vec<OffsetUse>,
+    writable: [u32; TABLES],
+}
+
+impl OffsetLayout {
+    pub(crate) fn new(
+        fields: &[(DrawPlace, usize, FieldValue)],
+        bindings: &[DrawBinding],
+        buffers: &[(usize, u32, Access)],
+    ) -> Self {
+        let mut uses: Vec<_> = fields
+            .iter()
+            .filter_map(|&(place, table, value)| {
+                let DrawPlace::Push(at) = place else {
+                    return None;
+                };
+                let (slot, used) = match value {
+                    FieldValue::BufferAddress { slot, mask } => (
+                        slot,
+                        OffsetUse::Address {
+                            at: at as usize,
+                            mask,
+                        },
+                    ),
+                    FieldValue::BufferBounds(slot) => (slot, OffsetUse::Bounds(at as usize)),
+                    _ => return None,
+                };
+                (slot < BUFFER_SLOTS).then_some((Self::index(table, slot), used))
+            })
+            .chain(bindings.iter().enumerate().filter_map(
+                |(binding, &DrawBinding { index: slot, .. })| {
+                    (slot < BUFFER_SLOTS)
+                        .then_some((Self::index(VERTEX, slot), OffsetUse::Vertex(binding)))
+                },
+            ))
+            .collect();
+        uses.sort_unstable_by_key(|&(slot, _)| slot);
+        let mut starts = [0; OFFSET_SLOTS + 1];
+        for &(slot, _) in &uses {
+            starts[slot + 1] += 1;
+        }
+        for i in 1..starts.len() {
+            starts[i] += starts[i - 1];
+        }
+        Self {
+            starts,
+            uses: uses.into_iter().map(|(_, used)| used).collect(),
+            writable: Self::writable_slots(buffers),
+        }
+    }
+
+    fn writable_slots(buffers: &[(usize, u32, Access)]) -> [u32; TABLES] {
+        let mut writable = [0; TABLES];
+        for &(table, slot, access) in buffers {
+            if access.writes() && slot < BUFFER_SLOTS {
+                writable[table] |= 1 << slot;
+            }
+        }
+        writable
+    }
+
+    fn index(table: usize, slot: u32) -> usize {
+        table * BUFFER_SLOTS as usize + slot as usize
+    }
+
+    pub(crate) fn uses(&self, table: usize, slot: u32) -> &[OffsetUse] {
+        let index = Self::index(table, slot);
+        &self.uses[self.starts[index]..self.starts[index + 1]]
+    }
+
+    pub(crate) fn writes(&self, dirty: [u32; TABLES]) -> bool {
+        (dirty.iter().zip(&self.writable)).any(|(&dirty, &writable)| dirty & writable != 0)
+    }
+}
+
+/// A fixed-function vertex binding of a content.
+#[derive(Clone, Copy)]
+pub(crate) struct DrawBinding {
+    /// Its Vulkan binding.
+    pub(crate) binding: u32,
+    /// The vertex buffer index it reads.
+    pub(crate) index: u32,
+    /// Its stride.
+    pub(crate) stride: BindingStride,
+}
+
+/// Where a fixed-function vertex binding's stride comes from.
+#[derive(Clone, Copy)]
+pub(crate) enum BindingStride {
+    /// The descriptor's, which the content's pipelines bake, or, where the content's strides are
+    /// dynamic state ([`Draws::strides`]), which each draw binds.
+    Static(u32),
+    /// The bind's (`MTLBufferLayoutStrideDynamic`), which each draw binds as dynamic state, held
+    /// to what Vulkan's vertex input fetches at: a multiple of `alignment`, the largest component
+    /// size of an attribute the binding holds (of the whole format for a packed one), and 0 or at
+    /// least `end`, where its attributes end.
+    PerBind { alignment: u32, end: u32 },
+}
+
+/// What a draw of a content supplies, from the translator.
+pub(crate) struct Draws {
+    /// Each buffer slot a function uses: its function's table ([`VERTEX`], [`FRAGMENT`],
+    /// [`OBJECT`] or [`MESH`]), its index and its access.
+    pub(crate) buffers: Vec<(usize, u32, Access)>,
+    /// Each texture slot a function uses, likewise.
+    pub(crate) textures: Vec<(usize, u32, Access)>,
+    /// Each texture buffer slot a function uses, with its function: where a texture buffer held as
+    /// words is bound at one, a draw of a content with a words twin runs it
+    /// ([`RenderCompiled::binds_words`]).
+    pub(crate) texel_buffers: Vec<(usize, u32)>,
+    /// Each texture slot a function uses, with its function and the usage Metal asks of the
+    /// texture bound there (`crate::pipeline::slot_usage`).
+    pub(crate) usages: Vec<(usize, u32, TextureUsage)>,
+    /// Each texture slot a function reads through its storage image (`TextureSlot::storage`, a
+    /// `read_write` slot it reads), with its function, which takes no swizzle: a swizzled texture
+    /// bound there is `Gap::SwizzledReadWrite`.
+    pub(crate) storage_reads: Vec<(usize, u32)>,
+    /// Each texture slot whose storage image a function declares without a format, with its
+    /// function (`crate::pipeline::Interface`'s `formatless`).
+    pub(crate) formatless: Vec<(usize, u32)>,
+    /// The fragment function's texture slots it reads only at the fragment's own pixel
+    /// (`StageModule::own_pixel_textures`), sorted: what a draw copies of an attachment it reads
+    /// through one on a device without the attachment feedback loop (`crate::shadow`).
+    pub(crate) own_pixel: Vec<u32>,
+    /// The colour attachments the fragment function reads at its own pixel (`[[color(n)]]`)
+    /// through the element a draw pushes for each (`PushField::FetchedColor`), sorted: each an
+    /// attachment read of the pass through its texture's second element, ordered after every
+    /// earlier draw of the pass (`crate::render_encoder`).
+    pub(crate) fetched: Vec<u32>,
+    /// The colours of `fetched` whose alpha plane the fragment function reads too, through the
+    /// set-2 element a draw pushes for each (`PushField::FetchedPlane`), sorted: each an
+    /// `RGB10A8_2P_XR10` attachment whose plane the pass renders in the feedback layout
+    /// (`crate::render_encoder`).
+    pub(crate) planes_fetched: Vec<u32>,
+    /// Bit i for each colour i of `fetched` the fragment function can read through its input
+    /// attachment (`StageInterface::in_place_colors`). A draw reads such a colour in place
+    /// where the pass renders it as its own input (`crate::render_pass::own_input`).
+    pub(crate) in_place_colors: u8,
+    /// The slots of `own_pixel` whose texel reads read the input attachment of the colour their
+    /// resource ID's word names where it says so (`StageInterface::in_place_textures`), sorted: on
+    /// a device without the attachment feedback loop, a draw reads such a slot's texture in place
+    /// where it is the image, first level and layer, format, identity components and 2D type of a
+    /// colour the pass renders as its own input (`docs/RESOURCE-ID.md`).
+    pub(crate) in_place_textures: Vec<u32>,
+    /// The colours of `fetched` the fragment function reads through an element holding a 2D
+    /// array view, at its layer 0 (`LoweringInputs::arrayed_fetches`), bit `i` colour `i`: a
+    /// content's for a pass whose fetched attachments are 2D array textures
+    /// ([`RenderPipelineState::for_pass`]), 0 for every other content.
+    pub(crate) arrays: u8,
+    /// Each texture slot a function samples through a bicubic constexpr sampler, with its
+    /// function: the slots whose `PushField::BicubicTexels` a draw writes from the bound texture,
+    /// and whose texture a draw's checks refuse where the filter's treatment of its format is not
+    /// established (`Gap::BicubicTexels`). Empty for every other content.
+    pub(crate) bicubic: Vec<(usize, u32)>,
+    /// Each texture slot a function writes or reads at a level other than the constant 0, with its
+    /// function: the slots whose `PushField::TextureLevelBase` a draw writes, the first element
+    /// of the bound texture's run of level elements, which a draw's checks hold first. Empty for
+    /// every other content.
+    pub(crate) levels: Vec<(usize, u32)>,
+    /// Each fixed-function vertex binding: its binding, the vertex buffer index it reads, and its
+    /// stride.
+    pub(crate) bindings: Vec<DrawBinding>,
+    /// Whether a binding's stride is set per bind (`MTLBufferLayoutStrideDynamic`): the
+    /// content's pipelines take every binding's stride as dynamic state
+    /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`), and each draw binds its vertex buffers
+    /// with their strides (`vkCmdBindVertexBuffers2`).
+    pub(crate) strides: bool,
+    /// Whether a stage before the fragments may read a texture, through a slot or a handle: it
+    /// uses a descriptor of an image or a texel buffer. Where none does, no draw of the content
+    /// waits for a texture before its vertices run (`crate::unseen`).
+    pub(crate) vertex_textures: bool,
+    /// Whether a stage before the fragments may write memory or a texture: one does at a slot of
+    /// its own, or a function does through something else.
+    pub(crate) vertex_writes: bool,
+    /// Whether a function reads through an address that is not one of its slots.
+    pub(crate) reads_unbound: bool,
+    /// Whether a function may read, sample or gather a `float` colour texture through a handle
+    /// (`PipelineInterface::handle_float_images`): while a 4:2:2 texture lives on the device, a
+    /// draw runs the content lowered under `LoweringInputs::chroma_handles`, and while a texture
+    /// with a second plane lives, its content lowered under `LoweringInputs::two_plane_handles`.
+    pub(crate) handle_float_images: bool,
+    /// Whether a function reads set 2, the second-plane array
+    /// (`crate::pipeline::reads_second_planes`): the content's pipelines are made with the
+    /// device's second layout, and a draw of it binds set 2 first where its command buffer has
+    /// not.
+    pub(crate) planes: bool,
+    /// Whether the fragment function reads set 3, the input attachments
+    /// (`crate::pipeline::reads_input_attachments`): the content's pipelines are made with the
+    /// device's layout of them, and a draw of it binds its pass's set 3 first.
+    pub(crate) inputs: bool,
+    /// Whether this content only compiles with input attachments (e.g. an `RGB10A8_2P_XR10`
+    /// alpha-plane framebuffer fetch on a device without `VK_EXT_attachment_feedback_loop_layout`)
+    /// and therefore has no `bare` no-inputs variant: draws of a no-inputs pass are refused.
+    pub(crate) needs_own_inputs: bool,
+    /// Whether a function writes through an address that is not one of its slots.
+    pub(crate) writes_unbound: bool,
+    /// Whether a function may reach a texture through its storage image through something other
+    /// than its slots (`PipelineInterface::unbound_storage_textures`): an argument buffer's
+    /// `access::write` or `access::read_write` texture, a resource ID.
+    pub(crate) unbound_storage: bool,
+    /// Whether a function may reach a resource through something other than its slots, for any
+    /// use (`PipelineInterface::reaches_unbound_handles`): a command buffer that draws it holds
+    /// every release committed after it until it retires (`crate::command::Unbound`).
+    pub(crate) reaches_unbound: bool,
+    /// Whether a function writes memory (`PipelineInterface::writes_memory`).
+    pub(crate) writes_memory: bool,
+    /// The bytes of the push range the functions read, from 0.
+    pub(crate) push_len: u32,
+    /// Each field: where it goes, the tables it reads, and its value.
+    pub(crate) fields: Vec<(DrawPlace, usize, FieldValue)>,
+    /// Offset-dependent push fields and vertex bindings of a draw with no spilled block.
+    pub(crate) offsets: Option<Box<OffsetLayout>>,
+    /// Each function's parameter block, where its fields spill past its share of the push range:
+    /// its length, and the push offset of its address (`PushField::ArgumentTableAddress`).
+    pub(crate) blocks: [Option<(u32, u32)>; TABLES],
+    /// Whether a draw must be at base instance 0: a binding has a divisor other than 1 and the
+    /// device does not report `supportsNonZeroFirstInstance` (VUID-vkCmdDraw-pNext-09461).
+    pub(crate) first_instance_zero: bool,
+    /// Whether a binding steps by other than one instance (a divisor other than 1): its
+    /// attribute's index counts from the draw's base instance.
+    pub(crate) divided: bool,
+    /// Whether the vertex function is post-tessellation: the content draws patches alone, through
+    /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
+    pub(crate) patches: bool,
+    /// A post-tessellation vertex function's control-point index type
+    /// (`tessellationControlPointIndexType`), `None` for any other function: other than `None`,
+    /// the content draws indexed patches alone, whose control stage reads each control point's
+    /// index at the address a draw pushes ([`FieldValue::ControlPointIndices`]); `None`, plain
+    /// patches alone.
+    pub(crate) control_point_index_type: TessellationControlPointIndexType,
+    /// Whether the vertex function writes `[[viewport_array_index]]`
+    /// (`GraphicsState::writes_viewport_index`): its primitives reach every viewport the encoder
+    /// set, where any other function's reach viewport 0.
+    pub(crate) selects_viewport: bool,
+    /// The fragment function reads the primitive's index within the draw.
+    pub(crate) reads_primitive_id: bool,
+    /// The fragment function reads the `FrontFacing` SPIR-V builtin (`[[front_facing]]`).
+    pub(crate) reads_front_facing: bool,
+    /// A vertex function reads a draw base, which may be its `[[base_vertex]]`.
+    pub(crate) reads_draw_bases: bool,
+    /// The push offset of the bit the fragment function keeps its fragments for
+    /// (`PushField::StencilBit`), where its stencil output is drawn by bits
+    /// (`RuntimeFact::StencilBitDraws`): each draw takes the draws of
+    /// [`BitDraws`](crate::depth_stencil::BitDraws), each pushing its bit there.
+    pub(crate) stencil_bit: Option<u32>,
+}
+
+/// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+const DYNAMIC: [vk::DynamicState; 17] = [
+    vk::DynamicState::VIEWPORT_WITH_COUNT,
+    vk::DynamicState::SCISSOR_WITH_COUNT,
+    vk::DynamicState::CULL_MODE,
+    vk::DynamicState::FRONT_FACE,
+    vk::DynamicState::PRIMITIVE_TOPOLOGY,
+    vk::DynamicState::PRIMITIVE_RESTART_ENABLE,
+    vk::DynamicState::DEPTH_TEST_ENABLE,
+    vk::DynamicState::DEPTH_WRITE_ENABLE,
+    vk::DynamicState::DEPTH_COMPARE_OP,
+    vk::DynamicState::STENCIL_TEST_ENABLE,
+    vk::DynamicState::STENCIL_OP,
+    vk::DynamicState::STENCIL_COMPARE_MASK,
+    vk::DynamicState::STENCIL_WRITE_MASK,
+    vk::DynamicState::STENCIL_REFERENCE,
+    vk::DynamicState::DEPTH_BIAS,
+    vk::DynamicState::DEPTH_BIAS_ENABLE,
+    vk::DynamicState::BLEND_CONSTANTS,
+];
+
+/// What one render pipeline content compiles to, shared by every state of it and held by the
+/// device's map of contents until the map forgets it.
+pub(crate) struct RenderCompiled {
+    core: Arc<Core>,
+    /// On a device without the attachment feedback loop, the render pass object of the own inputs
+    /// form of the content's attachment formats and samples that its `VkPipeline`s of
+    /// [`cells`](Self::cells) are made against (`crate::render_pass`), held while they live; `None`
+    /// on a device with the loop, where they are made for dynamic rendering.
+    pass: Option<Arc<crate::render_pass::Object>>,
+    /// Each stage's module (its specialization constants fixed), entry point and stage.
+    stages: Vec<Module>,
+    /// The fixed-function state every `VkPipeline` of the content takes.
+    fixed: Fixed,
+    /// The content's `VkPipeline`s of [`stages`](Self::stages).
+    cells: Cells,
+    /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
+    /// and its no inputs form's included, on a device with them (`Core::pipeline_libraries`);
+    /// none elsewhere.
+    parts: Parts,
+    /// The line or the point class's list topology, where the descriptor names that class
+    /// (`inputPrimitiveTopology`): its `VkPipeline` at the default raster state is a main one too
+    /// ([`Cells::named`]).
+    named: Option<vk::PrimitiveTopology>,
+    /// The words twin, where a stage declares `SpecKey::TexelBufferWords`.
+    words: Option<Box<RenderWords>>,
+    /// On a device without the attachment feedback loop, the content's `VkPipeline`s of the no
+    /// inputs form ([`Bare`]); `None` on a device with the loop.
+    bare: Option<Box<Bare>>,
+    /// Whether a draw of points rasterizes them: the vertex function writes `[[point_size]]`, or
+    /// the descriptor names the point class, under which Metal draws a point of a function that
+    /// writes no size 1 pixel wide (the module writes `PointSize` 1.0). Under any other class
+    /// Metal rasterizes no point of such a function and runs its vertex function all the same
+    /// (`metal2vulkan::pipeline::GraphicsState::writes_point_size`).
+    rasterizes_points: bool,
+    /// Whether the fragment module interpolates an input at a sample
+    /// (`metal2vulkan::pipeline::GraphicsState::interpolates_at_sample`), which Vulkan does not
+    /// take in a pipeline that rasterizes at custom sample locations
+    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`).
+    interpolates_at_sample: bool,
+    /// Whether the fragment function may read `[[position]]`'s z or w
+    /// (`metal2vulkan::library::CompiledFunction::reads_position_depth`), where a viewport's depth
+    /// range shows; `false` without a fragment function.
+    reads_position_depth: bool,
+    /// The translator's notes of where the pipeline's answers may differ from Metal's, and its
+    /// functions' constexpr samplers' (`constexpr_notes`).
+    notes: Vec<PrecisionNote>,
+    /// The translator's content digest of the pipeline (`RenderPipeline::content_digest`).
+    digest: Hash256,
+    /// Metal's `allocatedSize` of the content: the bytes of its stages' translated SPIR-V,
+    /// summed, taken from the translation (no module is kept for it).
+    allocated_size: u64,
+    /// What a draw supplies.
+    pub(crate) draws: Draws,
+    /// The samplers a state numbers, the vertex function's then the fragment function's, each in
+    /// Metal's order, and each constexpr sampler a function samples through, by its place there,
+    /// with its use.
+    numbered: Vec<NumberedSampler>,
+    constexprs: Vec<(usize, CombinedSampler)>,
+    /// Metal's `imageblockSampleLength` of the content: its color attachments' texels as Metal
+    /// packs them (`metal::format::imageblock_sample_length`); `None` where a color format has no
+    /// measured place in Metal's record.
+    imageblock_sample: Option<u32>,
+    /// The descriptor's `rasterSampleCount`.
+    samples: u32,
+    /// The descriptor's `supportIndirectCommandBuffers`.
+    indirect: bool,
+    /// A mesh render pipeline state's threadgroups; `None` for a vertex function's content.
+    pub(crate) mesh: Option<MeshThreads>,
+    /// The content's number, which no other content of the process takes: the key of its
+    /// executions' shapes (`crate::indirect`), which outlive no content they name.
+    pub(crate) id: u64,
+    /// For the device tests: where held, the meeting of the two forms' makes of one make of both
+    /// ([`RenderCompiled::make_formed`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) meeting: Meeting,
+    /// For the device tests: the shader stages each `vkCreateGraphicsPipelines` call of the
+    /// content handed the driver, in the calls' order.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) handed: Mutex<Vec<vk::ShaderStageFlags>>,
+    /// For the device tests: each `vkCreateGraphicsPipelines` call of the content, in the calls'
+    /// order.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) passes: Mutex<Vec<PipelineCall>>,
+    /// What the content was made for beside its descriptor: the colours its fragment function
+    /// fetches through 2D array views, the buffer slots it holds to 4, and the texture slots it
+    /// declares as their bound textures' storage aliases, as
+    /// [`Device::render_pipeline_state`](crate::Device::render_pipeline_state) takes them, which
+    /// its depth range twin is made for too.
+    content: MadeFor,
+    /// The content's depth range twin ([`RenderPipelineState::folded`]), made at the first draw
+    /// that needs it and held as long as the content: no map of its own keeps it. Or the
+    /// translator's refusal of it, which every later such draw answers without lowering again.
+    twin: OnceLock<Result<Arc<RenderCompiled>, metal2vulkan::error::Error>>,
+}
+
+/// What a render content is made for beside its descriptor ([`RenderCompiled`]'s `content`): the
+/// colours its fragment function fetches through elements holding 2D array views (bit `i`
+/// colour `i`), the buffer slots it holds to what their accesses need (bit `i` the vertex
+/// function's slot `i`, bit `32 + i` the fragment function's), the texture slots it declares as
+/// their bound textures' storage aliases, and the 4:2:2 textures and those held in two planes it
+/// reads.
+pub(crate) type MadeFor = (u8, u64, Aliases, Chroma);
+
+/// Metal's `maxTotalThreadgroupsPerMeshGrid` of a mesh descriptor that states 0, as an M3 Max
+/// answers it (macOS 27.0.1, the conformance probe `mesh_pipeline_limits.m`, `plain`).
+const METAL_MESH_GRID: u32 = 1 << 20;
+
+/// Metal's SIMD-group width, which a mesh state answers for each of its object and mesh stages
+/// (`objectThreadExecutionWidth`, `meshThreadExecutionWidth`), as a compute state answers for its
+/// kernel (`ComputePipelineState::thread_execution_width`).
+const EXECUTION_WIDTH: u32 = 32;
+
+/// What a mesh render pipeline state answers of its threadgroups, and the workgroups its object
+/// and mesh stages run each draw's threadgroup in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MeshThreads {
+    /// `maxTotalThreadsPerObjectThreadgroup`: the translator's stated maximum, Metal's rule
+    /// (`GraphicsState::max_total_threads_per_object_threadgroup`), capped by the task stage's
+    /// `maxTaskWorkGroupInvocations` and `maxTaskWorkGroupSize[0]`; `None` without an object
+    /// function.
+    pub(crate) object: Option<u32>,
+    /// `maxTotalThreadsPerMeshThreadgroup`, likewise, capped by `maxMeshWorkGroupInvocations` and
+    /// `maxMeshWorkGroupSize[0]`.
+    pub(crate) mesh: u32,
+    /// The object stage's workgroup, its threads in one row: its answer rounded up to the
+    /// stages' subgroup multiple (`RuntimeFact::LocalSizeConstraint`), 0 without an object
+    /// function; then the mesh stage's.
+    pub(crate) workgroups: [u32; 2],
+    /// `maxTotalThreadgroupsPerMeshGrid`: the descriptor's, else [`METAL_MESH_GRID`].
+    pub(crate) grid: u32,
+    /// `requiredThreadsPerObjectThreadgroup` and `requiredThreadsPerMeshThreadgroup`: the
+    /// descriptor's, zeros where it states none.
+    pub(crate) required: [[u32; 3]; 2],
+    /// Metal's maximum of the object stage (0 without an object function) and of the mesh stage,
+    /// uncapped: a draw's threadgroup past it is Metal's refusal (`Refusal::ThreadgroupSize`).
+    pub(crate) metal: [u32; 2],
+    /// The Vulkan limit that holds each stage's answer on this device, with its value: the lesser
+    /// of the stage's invocations and its workgroup width (`Limit::MeshThreadgroupThreads`).
+    pub(crate) caps: [(WorkGroupLimit, u32); 2],
+    /// The device's task grid: `maxTaskWorkGroupCount` and `maxTaskWorkGroupTotalCount`, within
+    /// which an object grid runs whole and past which it runs in pieces.
+    pub(crate) task_grid: ([u32; 3], u32),
+}
+
+impl MeshThreads {
+    /// The threadgroups of `pipeline`, of descriptor `d`, on a device of `limits`.
+    ///
+    /// Err: [`Gap::RenderPipeline`] of [`RenderPipelineKind::Specialization`] for a stage whose
+    /// device limit holds no multiple of its subgroup size, or a pipeline that states no mesh
+    /// maximum.
+    fn of(
+        pipeline: &RenderPipeline,
+        d: &MeshPipelineDescriptor,
+        limits: &metal2vulkan::device::MeshLimits,
+    ) -> Result<MeshThreads, Error> {
+        let refused = || {
+            Error::Unsupported(Gap::RenderPipeline {
+                kind: RenderPipelineKind::Specialization,
+            })
+        };
+        // The stages' subgroup multiple: each a power of two, so the largest is a multiple of
+        // every other.
+        let multiple = (pipeline.dependencies.iter())
+            .filter_map(|dependency| match dependency.fact {
+                RuntimeFact::LocalSizeConstraint { multiple } => Some(multiple),
+                _ => None,
+            })
+            .fold(1, u32::max);
+        let g = &pipeline.graphics;
+        let object = match g.max_total_threads_per_object_threadgroup {
+            Some(stated) => {
+                let device = (
+                    limits.max_task_work_group_invocations,
+                    limits.max_task_work_group_size[0],
+                );
+                Some(within(stated, device, multiple).ok_or_else(refused)?)
+            }
+            None => None,
+        };
+        let device = (
+            limits.max_mesh_work_group_invocations,
+            limits.max_mesh_work_group_size[0],
+        );
+        let stated = g
+            .max_total_threads_per_mesh_threadgroup
+            .ok_or_else(refused)?;
+        let mesh = within(stated, device, multiple).ok_or_else(refused)?;
+        let required = |size: Option<[u32; 3]>| size.unwrap_or([0; 3]);
+        let cap = |(invocations, width): (u32, u32)| match invocations <= width {
+            true => (WorkGroupLimit::Invocations, invocations),
+            false => (WorkGroupLimit::Width, width),
+        };
+        Ok(MeshThreads {
+            object: object.map(|(answer, _)| answer),
+            mesh: mesh.0,
+            workgroups: [object.map_or(0, |(_, workgroup)| workgroup), mesh.1],
+            grid: (d.max_total_threadgroups_per_mesh_grid)
+                .filter(|&grid| grid > 0)
+                .unwrap_or(METAL_MESH_GRID),
+            required: [
+                required(d.required_threads_per_object_threadgroup),
+                required(d.required_threads_per_mesh_threadgroup),
+            ],
+            metal: [
+                g.max_total_threads_per_object_threadgroup.unwrap_or(0),
+                stated,
+            ],
+            caps: [
+                cap((
+                    limits.max_task_work_group_invocations,
+                    limits.max_task_work_group_size[0],
+                )),
+                cap(device),
+            ],
+            task_grid: (
+                limits.max_task_work_group_count,
+                limits.max_task_work_group_total_count,
+            ),
+        })
+    }
+}
+
+/// The answer and the workgroup of a stage whose stated maximum is `stated`, on a device whose
+/// stage takes `invocations` in a workgroup and `width` along its x: the least of the three, and
+/// its workgroup that many threads in one row rounded up to a multiple of `multiple` (a power of
+/// two), or the device's limit rounded down to one where that is less, the answer then within it.
+/// None where the device's limit holds no multiple.
+fn within(stated: u32, (invocations, width): (u32, u32), multiple: u32) -> Option<(u32, u32)> {
+    let limit = invocations.min(width);
+    let answer = stated.min(limit);
+    let up = answer.next_multiple_of(multiple);
+    let workgroup = match up <= limit {
+        true => up,
+        false => limit / multiple * multiple,
+    };
+    (workgroup > 0).then_some((answer.min(workgroup), workgroup))
+}
+
+/// What the render encoder sets that a `VkPipeline` bakes: `setDepthClipMode:` and
+/// `setTriangleFillMode:`, in `VkPipelineRasterizationStateCreateInfo`, which only
+/// `VK_EXT_extended_dynamic_state3` makes dynamic, and the floor does not require it, and whether
+/// its pass sets sample positions, which only a pipeline made with `sampleLocationsEnable` takes.
+/// The default is Metal's, `Clip` and `Fill`, at the default positions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Raster {
+    /// `MTLDepthClipModeClamp`: `depthClampEnable`.
+    pub(crate) clamp: bool,
+    /// `MTLTriangleFillModeLines`: `polygonMode` `LINE`.
+    pub(crate) lines: bool,
+    /// The pass rasterizes at positions of its own (`crate::positions`): the pipeline chains
+    /// `VkPipelineSampleLocationsStateCreateInfoEXT` with `sampleLocationsEnable`, the locations
+    /// its dynamic state (`VK_DYNAMIC_STATE_SAMPLE_LOCATIONS_EXT`), which the encoder records
+    /// before the pass's first draw.
+    pub(crate) positions: bool,
+}
+
+/// A render content's `VkPipeline`s of one set of stage modules: its plain modules' or its words
+/// twin's ([`RenderWords`]).
+#[derive(Default)]
+struct Cells {
+    /// The main `VkPipeline`: the triangle class's, or a post-tessellation vertex function's patch
+    /// class's, its only class, at the default [`Raster`].
+    primary: Main,
+    /// The named class's `VkPipeline` at the default raster state, a main one too, where the
+    /// descriptor names the line or the point class ([`RenderCompiled::named`]).
+    named: Main,
+    /// The cells of the other `VkPipeline`s, each by its class's list topology and its raster
+    /// state, each made by the first draw that takes it: the line and the point class's at the
+    /// default raster state where the descriptor names neither, and those under other raster
+    /// states. At most 15: the triangle or patch class's seven other raster states, and four of
+    /// each other class. The lock is held to find or enter a cell, never across a make
+    /// ([`Cells::later_cell`]).
+    later: Mutex<Vec<(vk::PrimitiveTopology, Raster, Arc<Main>)>>,
+}
+
+impl Cells {
+    /// Every `VkPipeline` made: a cell no call or draw made, or whose make failed, holds none.
+    fn made(&mut self) -> Vec<vk::Pipeline> {
+        let later = self.later.get_mut().unwrap_or_else(|e| e.into_inner());
+        (self.primary.get().into_iter())
+            .chain(self.named.get())
+            .chain(later.iter().filter_map(|(.., cell)| cell.get()))
+            .collect()
+    }
+
+    /// The cell of `class` under `raster` in [`later`](Self::later), entered empty where there is
+    /// none. The map's lock is held only to find or enter it: a draw that makes one cell's
+    /// `VkPipeline` holds no draw that takes another's, and a draw that takes the same meets the
+    /// make in flight and waits for it ([`Main::pipeline`]).
+    fn later_cell(&self, class: vk::PrimitiveTopology, raster: Raster) -> Arc<Main> {
+        let mut later = lock(&self.later);
+        if let Some((.., cell)) = (later.iter()).find(|&&(c, r, _)| (c, r) == (class, raster)) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(Main::default());
+        later.push((class, raster, Arc::clone(&cell)));
+        cell
+    }
+}
+
+/// One of a render content's graphics pipeline libraries (`Core::pipeline_libraries`), by what
+/// its make bakes: the key of its cell in [`Parts`]. Each `VkPipeline` of the content links one
+/// front and one back, each made by the first make that takes it. A stage compiled without its
+/// neighbour state's (the vertex input without the vertex stage, the attachments without the
+/// fragment stage) runs extra code at each draw, so each library holds a stage with the state it
+/// meets: what one gives up is what a whole `VkPipeline`'s compile learns across its vertex and
+/// fragment stages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Part {
+    /// The vertex input interface and the pre-rasterization shaders, of the plain or the words
+    /// twin's modules (`words`) of the own inputs form or of the no inputs form (`inputs`), for
+    /// the class of `topology` under `raster`'s depth clip and fill modes. A mesh content takes
+    /// no vertex input interface. A content without a fragment function takes its fragment
+    /// shader state here, as Vulkan makes no fragment shader library without a stage
+    /// (`VUID-VkGraphicsPipelineCreateInfo-flags-06644`), with the multisample state of whether
+    /// the pass sets sample positions (`raster.positions`), which that state takes as the
+    /// fragment output interface does (`VUID-VkGraphicsPipelineCreateInfo-pLibraries-06635`);
+    /// any other content's front takes no positions.
+    Front {
+        words: bool,
+        inputs: bool,
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+    },
+    /// The fragment shader and the fragment output interface, of the plain or the words twin's
+    /// fragment module (`words`) of the form (`inputs`), for whether the pass sets sample
+    /// positions; of a content without a fragment function the output interface alone, which
+    /// takes no module (`words` false).
+    Back {
+        words: bool,
+        inputs: bool,
+        positions: bool,
+    },
+}
+
+impl Part {
+    /// The part its makes count in ([`Metrics::front_libraries_made`](crate::Metrics) and the
+    /// others of each part).
+    fn counted(self) -> LibraryPart {
+        match self {
+            Part::Front { .. } => LibraryPart::Front,
+            Part::Back { .. } => LibraryPart::Back,
+        }
+    }
+}
+
+/// A render content's graphics pipeline libraries, each in its [`Main`] cell by its [`Part`],
+/// shared by every `VkPipeline` of the content that links it and freed with the content after
+/// them. At most 68: a front for each module set (the plain modules and the words twin's) and
+/// form at each class's raster states (four of the triangle or patch class, two of the line and of
+/// the point class), and, without a fragment function, for each positions (64 there, 32
+/// elsewhere), and a back for each module set, form and positions (8; 4 without a fragment
+/// function). The lock is held only to find or enter a cell, never across a make, as in
+/// [`Cells::later_cell`].
+#[derive(Default)]
+struct Parts(Mutex<Vec<(Part, Arc<Main>)>>);
+
+impl Parts {
+    /// The cell of `part`, entered empty where there is none.
+    fn cell(&self, part: Part) -> Arc<Main> {
+        let mut parts = lock(&self.0);
+        if let Some((_, cell)) = (parts.iter()).find(|&&(p, _)| p == part) {
+            return Arc::clone(cell);
+        }
+        let cell = Arc::new(Main::default());
+        parts.push((part, Arc::clone(&cell)));
+        cell
+    }
+
+    /// Every library made: a cell whose make failed holds none.
+    fn made(&mut self) -> Vec<vk::Pipeline> {
+        let parts = self.0.get_mut().unwrap_or_else(|e| e.into_inner());
+        (parts.iter()).filter_map(|(_, cell)| cell.get()).collect()
+    }
+}
+
+/// A render content's words twin: each stage's module specialized with
+/// `SpecKey::TexelBufferWords` true, whose `VkPipeline`s a draw that binds a texture buffer held
+/// as words where a function reaches it runs, each made in the same make as the plain one of its
+/// class and raster state, counted ([`Gauges::word_pipelines`](crate::Gauges::word_pipelines)).
+struct RenderWords {
+    stages: Vec<Module>,
+    cells: Cells,
+    /// A stage reaches a texture buffer through a handle (an argument buffer's texture), which no
+    /// slot names.
+    handles: bool,
+}
+
+/// A render content's `VkPipeline`s of the no inputs form, on a device without the attachment
+/// feedback loop (`crate::render_pass`), which a draw of a pass of that form takes: made against
+/// that form's render pass object of the content's formats, of the content's own stage modules
+/// where its fragment function reads no input attachment, else of its second translation's,
+/// lowered without them (`VariantKey::input_attachments` false), which reads every attachment
+/// through the copy form. Each is made in the same make as the own inputs form's `VkPipeline` of
+/// its class and raster state ([`RenderCompiled::make_formed`]), so a draw of either form makes
+/// nothing a draw of the other would not.
+struct Bare {
+    pass: Arc<crate::render_pass::Object>,
+    /// The second translation's stage modules, and its words twin's where the content has one
+    /// (empty where it has none); `None` where the content's own modules serve.
+    modules: Option<(Vec<Module>, Vec<Module>)>,
+    /// The second translation's colour blend attachment states; `None` where the content's own
+    /// fixed-function blend states serve (`Fixed::blends`).
+    blends: Option<Vec<vk::PipelineColorBlendAttachmentState>>,
+    cells: Cells,
+    /// The words twin's `VkPipeline`s of this form, where the content has a words twin.
+    word_cells: Cells,
+}
+
+impl Bare {
+    /// The stage modules of `bare`, the second translation of a content of `own` draws, and,
+    /// where the content has a words twin (`twin`), its words twin's (else empty).
+    ///
+    /// Err: [`DrawInputCause::DescriptorSet`] where `bare` reads an input attachment, or reaches
+    /// other slots, push fields or attachment reads than `own`, whose draws a draw of either form
+    /// supplies; as [`stage_module`].
+    fn modules(
+        core: &Core,
+        bare: &RenderPipeline,
+        own: &Draws,
+        (window, twin): ((bool, u32), bool),
+        content: &Content,
+    ) -> Result<(Vec<Module>, Vec<Module>), Error> {
+        let mesh = content.mesh;
+        let occupancy = !core
+            .translator
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+        let (of_bare, _) = draws(bare, window, content.made_for.0, mesh.is_some(), occupancy)?;
+        let agree = !of_bare.inputs
+            && of_bare.buffers == own.buffers
+            && of_bare.textures == own.textures
+            && of_bare.push_len == own.push_len
+            && of_bare.fields.len() == own.fields.len()
+            && of_bare.blocks == own.blocks
+            && of_bare.own_pixel == own.own_pixel
+            && of_bare.fetched == own.fetched;
+        if !agree {
+            return Err(draw_input(DrawInputCause::DescriptorSet));
+        }
+        let mut made = (Vec::new(), Vec::new());
+        let twins: &[bool] = match twin {
+            true => &[false, true],
+            false => &[false],
+        };
+        for &twin in twins {
+            for stage in &bare.stages {
+                match stage_module(core, stage, (content.samples, mesh), twin) {
+                    Ok(module) if twin => made.1.push(module),
+                    Ok(module) => made.0.push(module),
+                    Err(error) => {
+                        release(core, &made.0);
+                        release(core, &made.1);
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        Ok(made)
+    }
+}
+
+/// The cell of one of a content's `VkPipeline`s: a main one ([`Cells::primary`],
+/// [`Cells::named`]), made by a state's [`RenderPipelineState::finish_pipeline`] call or by the
+/// first draw that needs it, or another ([`Cells::later`]), made by the first draw that takes it;
+/// a draw that meets a make in flight waits for it. It is made by one thread at a time; a make
+/// that failed keeps nothing, and the next call or draw, a draw that waited for it included,
+/// makes it again.
+#[derive(Default)]
+pub(crate) struct Main {
+    /// The pipeline once made, which a draw reads with no lock.
+    made: OnceLock<vk::Pipeline>,
+    /// Whether a thread is making it.
+    making: Mutex<bool>,
+    /// Signalled when a make ends, made or failed: a draw waiting for it looks again.
+    ended: Condvar,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Told each time a call on this thread begins to wait for another thread's make of a
+    /// [`Main`] in flight, for a test that ends that make once a call waits for it.
+    pub(crate) static WAITING: std::cell::RefCell<Option<std::sync::mpsc::Sender<()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// For the device tests: one `vkCreateGraphicsPipelines` call of a content
+/// ([`RenderCompiled::passes`]).
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PipelineCall {
+    /// Of the own inputs form, else of the no inputs form.
+    pub(crate) inputs: bool,
+    /// It linked libraries.
+    pub(crate) linked: bool,
+    /// The render pass object its create info named, null for dynamic rendering.
+    pub(crate) pass: vk::RenderPass,
+    /// That render pass object's subpass orders input attachment reads within a draw
+    /// (`render_pass::Object::ordered`); false for dynamic rendering.
+    pub(crate) ordered: bool,
+    /// Its colour blend state takes
+    /// `VK_PIPELINE_COLOR_BLEND_STATE_CREATE_RASTERIZATION_ORDER_ATTACHMENT_ACCESS_BIT_EXT`; false
+    /// for a link, which sets no state.
+    pub(crate) ordered_blend: bool,
+}
+
+/// For the device tests: the meeting of the two forms' makes of one make of both
+/// ([`RenderCompiled::make_formed`]). Where [`hold`](Self::hold) held it, each form's make waits
+/// at its start, up to [`Meeting::PATIENCE`], until both forms' makes have been in flight at once,
+/// and counts a meeting where they have: two for a make whose forms ran at once, none for one
+/// whose forms ran one after the other, each giving up its wait.
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+#[derive(Default)]
+pub(crate) struct Meeting {
+    held: std::sync::atomic::AtomicBool,
+    /// The forms' makes in flight, the most in flight at once, and the meetings counted.
+    forms: Mutex<(u32, u32, u32)>,
+    arrived: Condvar,
+}
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+impl Meeting {
+    /// How long a form's make waits for the other's: a make whose forms run one after the other
+    /// never meets, so each gives up and the test fails rather than hangs.
+    const PATIENCE: std::time::Duration = std::time::Duration::from_secs(10);
+
+    /// Holds each form's make of the content's next makes at its start until it meets the other's.
+    pub(crate) fn hold(&self) {
+        self.held.store(true, Relaxed);
+    }
+
+    /// The meetings counted: one for each form's make that met the other's.
+    pub(crate) fn met(&self) -> u32 {
+        lock(&self.forms).2
+    }
+
+    /// A form's make begins: where held, it waits until both forms' makes have been in flight at
+    /// once, or for [`PATIENCE`](Self::PATIENCE), and counts a meeting where they have.
+    fn arrive(&self) {
+        if !self.held.load(Relaxed) {
+            return;
+        }
+        let mut forms = lock(&self.forms);
+        forms.0 += 1;
+        forms.1 = forms.1.max(forms.0);
+        self.arrived.notify_all();
+        let waited = self
+            .arrived
+            .wait_timeout_while(forms, Self::PATIENCE, |forms| forms.1 < 2);
+        let (mut forms, _) = waited.unwrap_or_else(PoisonError::into_inner);
+        if forms.1 >= 2 {
+            forms.2 += 1;
+        }
+    }
+
+    /// A form's make ends.
+    fn leave(&self) {
+        if self.held.load(Relaxed) {
+            lock(&self.forms).0 -= 1;
+        }
+    }
+}
+
+/// A make of a [`Main`] in flight: when it ends, made or not, panicking included, the cell is no
+/// longer being made, and the draws waiting for it wake.
+struct Making<'a>(&'a Main);
+
+impl Drop for Making<'_> {
+    fn drop(&mut self) {
+        *lock(&self.0.making) = false;
+        self.0.ended.notify_all();
+    }
+}
+
+impl Main {
+    /// The pipeline, where it is made.
+    fn get(&self) -> Option<vk::Pipeline> {
+        self.made.get().copied()
+    }
+
+    /// Makes the pipeline with `make` on the calling thread, where it is neither made nor being
+    /// made: its nanoseconds where this made it, none where it did not need to, or the make's
+    /// error, which keeps nothing.
+    pub(crate) fn make_ahead(
+        &self,
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<Option<u64>, Error> {
+        if self.made.get().is_some() {
+            return Ok(None);
+        }
+        let mut making = lock(&self.making);
+        if *making || self.made.get().is_some() {
+            return Ok(None);
+        }
+        *making = true;
+        drop(making);
+        let began = host_time();
+        self.make(make)?;
+        Ok(Some(host_time().saturating_sub(began)))
+    }
+
+    /// The pipeline: read with no lock where it is made; else waited for where another thread is
+    /// making it, and made with `make` on the calling thread where none is or that make failed. A
+    /// call that did not find it made is a first-use wait at `site`.
+    pub(crate) fn pipeline(
+        &self,
+        counters: &Counters,
+        site: FirstUse,
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<vk::Pipeline, Error> {
+        if let Some(pipeline) = self.get() {
+            return Ok(pipeline);
+        }
+        let began = host_time();
+        let pipeline = self.waited(make)?;
+        counters.first_use_wait(site, host_time().saturating_sub(began));
+        Ok(pipeline)
+    }
+
+    /// As [`pipeline`](Self::pipeline), counting no wait: a library's cell ([`Parts`]), whose
+    /// make is part of the make of a pipeline's cell, which counts it.
+    fn waited(
+        &self,
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<vk::Pipeline, Error> {
+        if let Some(pipeline) = self.get() {
+            return Ok(pipeline);
+        }
+        let mut making = lock(&self.making);
+        while *making {
+            #[cfg(test)]
+            WAITING.with_borrow(|told| {
+                if let Some(told) = told {
+                    // A test that stopped listening is told nothing.
+                    let _ = told.send(());
+                }
+            });
+            making = (self.ended.wait(making)).unwrap_or_else(PoisonError::into_inner);
+        }
+        let made = self.get();
+        if made.is_none() {
+            *making = true;
+        }
+        drop(making);
+        match made {
+            Some(pipeline) => Ok(pipeline),
+            None => self.make(make),
+        }
+    }
+
+    /// Runs `make`, the cell marked as being made by the caller, and keeps what it made.
+    fn make(
+        &self,
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<vk::Pipeline, Error> {
+        let _making = Making(self);
+        let pipeline = make()?;
+        // Only the thread that marked the cell sets it, and it was empty when marked.
+        let _ = self.made.set(pipeline);
+        Ok(pipeline)
+    }
+}
+
+/// The next content's [`RenderCompiled::id`].
+static CONTENT_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One stage's shader module and what a `VkPipeline` of it takes.
+pub(crate) struct Module {
+    pub(crate) module: vk::ShaderModule,
+    pub(crate) entry: CString,
+    pub(crate) stage: vk::ShaderStageFlags,
+    pub(crate) flags: vk::PipelineShaderStageCreateFlags,
+    /// The subgroup size the translator pins for the stage (`StageModule::required_subgroup_size`:
+    /// Metal's 32, on a device that lists the stage in `requiredSubgroupSizeStages`), which its
+    /// SIMD-group operations are lowered for; `None` where it pins none.
+    pub(crate) subgroup_size: Option<u32>,
+}
+
+/// Each of `stages`' required subgroup size as Vulkan chains it
+/// (`VkPipelineShaderStageRequiredSubgroupSizeCreateInfo`), where the translator pins one.
+pub(crate) fn subgroup_sizes(
+    stages: &[Module],
+) -> Vec<Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>> {
+    (stages.iter())
+        .map(|stage| {
+            (stage.subgroup_size).map(|size| {
+                vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo::default()
+                    .required_subgroup_size(size)
+            })
+        })
+        .collect()
+}
+
+/// The create info of each of `stages`, with its required subgroup size of `subgroups`
+/// ([`subgroup_sizes`]) chained where it has one. A stage's module holds its specialization
+/// constants fixed ([`specialize`]), so no create info takes a specialization.
+pub(crate) fn stage_infos<'a>(
+    stages: &'a [Module],
+    subgroups: &'a mut [Option<vk::PipelineShaderStageRequiredSubgroupSizeCreateInfo<'static>>],
+) -> Vec<vk::PipelineShaderStageCreateInfo<'a>> {
+    (stages.iter())
+        .zip(subgroups.iter_mut())
+        .map(|(stage, subgroup)| {
+            let info = vk::PipelineShaderStageCreateInfo::default()
+                .flags(stage.flags)
+                .stage(stage.stage)
+                .module(stage.module)
+                .name(&stage.entry);
+            match subgroup {
+                Some(subgroup) => info.push_next(subgroup),
+                None => info,
+            }
+        })
+        .collect()
+}
+
+/// The fixed-function state of a content's `VkPipeline`s, as Vulkan takes it: the descriptor's
+/// vertex layout, attachments, blending, sample count and private sample mask, as the translator
+/// states them.
+struct Fixed {
+    bindings: Vec<vk::VertexInputBindingDescription>,
+    /// Whether a binding's stride is set per bind: every binding's stride is dynamic state
+    /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`, core in Vulkan 1.3), which each draw binds
+    /// ([`Draws::strides`]).
+    strides: bool,
+    /// Each instance-rate binding's divisor other than 1, a per-instance step rate the translator
+    /// states only where device creation enabled the step-rate feature.
+    divisors: Vec<vk::VertexInputBindingDivisorDescriptionKHR>,
+    attributes: Vec<vk::VertexInputAttributeDescription>,
+    discard: bool,
+    samples: vk::SampleCountFlags,
+    alpha_to_coverage: bool,
+    /// `alphaToOneEnabled`, the device's own (`alphaToOne`, which device creation enables where
+    /// the device reports it; the translator refuses the state on a device without it).
+    alpha_to_one: bool,
+    /// The descriptor's private sample mask and sample coverage as one mask of the samples the
+    /// draws write (`GraphicsState::sample_mask`), Vulkan's `pSampleMask`; `None` where it keeps
+    /// every sample or the fragment function applies it itself.
+    sample_mask: Option<u32>,
+    blends: Vec<vk::PipelineColorBlendAttachmentState>,
+    /// The logic operation the translator states (private render state), the device's own
+    /// (`logicOp`, which the floor requires); `None` with the operation off, or copy or no-op,
+    /// which the attachments' states already draw.
+    logic_op: Option<vk::LogicOp>,
+    /// Each colour attachment's format by Metal index, `UNDEFINED` for an absent one, and past
+    /// them the second plane of each attachment of a format Metal holds in two planes
+    /// (`metal::format::second_plane_attachments`).
+    colors: Vec<vk::Format>,
+    /// How many of `colors`' last entries are second planes.
+    planes: usize,
+    /// A patch list's control points per patch (`patchControlPoints`), 0 but for a
+    /// post-tessellation vertex function's content.
+    patch_control_points: u32,
+    /// The depth and the stencil attachment's formats, `UNDEFINED` for none.
+    depth: vk::Format,
+    stencil: vk::Format,
+    /// Whether the vertex function folds the viewport's depth range into its position
+    /// (`RuntimeFact::DepthRangeFold`): its clip distances clip what Metal's clip volume clips,
+    /// and every `VkPipeline` of the content takes `depthClampEnable`, which clamps the depth to
+    /// the viewport's `[0, 1]` as Metal stores it, in place of the depth clip.
+    fold: bool,
+}
+
+impl crate::Device {
+    /// `newRenderPipelineStateWithDescriptor:error:`, without reflection.
+    ///
+    /// A state's content is its descriptor: its functions with their constant values and linked
+    /// functions, and every field. Every state of one content shares its translation, its shader
+    /// modules and their `VkPipeline`s: a state of a content the device holds (the last 1,024
+    /// contents used, compute and render together) costs the translator's key of the descriptor,
+    /// which reads no function, and a lookup. For a
+    /// content the device does not hold, the translator lowers each function on the calling
+    /// thread, which waits for it, within its 20-second budget per lowering, and its shader
+    /// modules are made here. The call answers before the driver's create of the content's main
+    /// `VkPipeline`s, the triangle class's, and the line or the point class's where the
+    /// descriptor's `inputPrimitiveTopology` names that class, which the consumer's
+    /// [`finish_pipeline`](RenderPipelineState::finish_pipeline) call makes after it, on a thread
+    /// of its own, or else the first draw that needs each; any other class's comes with the draws.
+    /// Where the device has a cache directory ([`DeviceOptions::pipeline_cache_dir`]), a lowering
+    /// a device made before is read from it in place of lowering again, and each `VkPipeline` is
+    /// made through the pipeline data kept for it there; a content a device made before is read
+    /// by its record there, kept under the translator's key of the descriptor, which names its two
+    /// lowerings, so its functions are neither decoded nor specialized
+    /// ([`Metrics::render_records_read`](crate::Metrics::render_records_read)). The
+    /// `completionHandler:` forms are not built (no replay stream calls them).
+    ///
+    /// [`DeviceOptions::pipeline_cache_dir`]: crate::DeviceOptions::pipeline_cache_dir
+    ///
+    /// Built: one vertex and at most one fragment function, colour attachments of any format the
+    /// translator maps for the device, a depth and a stencil attachment of a format the device
+    /// renders depth or stencil in (its format query, through the translator's mapping; another
+    /// is the translator's refusal), the raster sample count with the private sample mask and
+    /// sample coverage, the private logic operation, and every blend state, write mask and
+    /// vertex descriptor of static strides Vulkan's fixed-function state takes with
+    /// what device creation enables; what else the translator states is refused at the creation,
+    /// by kind.
+    ///
+    /// The state numbers samplers as Metal's pipeline creation does
+    /// (`PipelineInterface::numbered_samplers`), as
+    /// [`new_compute_pipeline_state`](Self::new_compute_pipeline_state) numbers a kernel's: once
+    /// the functions are lowered, `sampler_ids` takes the vertex function's, then the fragment
+    /// function's, each in Metal's order, and answers the sampler index the consumer gives each.
+    /// Each constexpr sampler a function samples through takes the device sampler of each use it
+    /// has at its index before the call returns, and every draw pushes the index.
+    ///
+    /// Err: [`Error::Translation`], the translator's typed refusal or a descriptor Metal refuses,
+    /// naming the vertex and the fragment function;
+    /// [`Gap::RenderPipeline`] for what the runtime does not build, naming it;
+    /// [`Refusal::PointSizeTopology`] for a vertex function that writes `[[point_size]]` under
+    /// the line or the triangle class; [`Refusal::SamplerIds`] where `sampler_ids` answers another
+    /// count; [`Refusal::IndicesNotGranted`] for a constexpr sampler's index;
+    /// [`Limit::DeviceSamplers`](crate::Limit::DeviceSamplers); [`Error::Vulkan`] where a shader
+    /// module cannot be made.
+    pub fn new_render_pipeline_state(
+        &self,
+        descriptor: &RenderPipelineDescriptor,
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        let stages = std::iter::once(&descriptor.vertex).chain(&descriptor.fragment);
+        (self.render_pipeline_state(
+            descriptor,
+            (0, 0, &Aliases::default(), Chroma::default(), false),
+            sampler_ids,
+        ))
+        .map_err(|error| error.of_stages(stages))
+    }
+
+    /// `newRenderPipelineStateWithMeshDescriptor:options:reflection:error:`, without reflection.
+    ///
+    /// The translator compiles the descriptor's content on the calling thread, which waits for
+    /// it, within its 20-second budget per lowering: its object function where it has one (a
+    /// launcher task stage the translator adds where it has none), its mesh function and its
+    /// fragment function (`metal2vulkan::device::Device::compile_mesh_pipeline`). It does so at
+    /// each call: the translator gives no key of a mesh descriptor before its compile, so neither
+    /// the device's map of contents nor the cache directory holds one, and two states of one
+    /// descriptor are two contents, each compiled. A device without the floor's mesh set
+    /// (`VK_EXT_mesh_shader` with `taskShader`, `meshShader` and `multiDrawIndirect`) refuses the
+    /// descriptor through the translator. Each of the object and
+    /// mesh stages runs each draw's threadgroup in one workgroup of the state's maximum for the
+    /// stage
+    /// ([`max_total_threads_per_object_threadgroup`](RenderPipelineState::max_total_threads_per_object_threadgroup),
+    /// [`max_total_threads_per_mesh_threadgroup`](RenderPipelineState::max_total_threads_per_mesh_threadgroup)),
+    /// specialized here. The call answers before the driver's create of the content's one
+    /// `VkPipeline`, which [`finish_pipeline`](RenderPipelineState::finish_pipeline) makes after
+    /// it, or else the first draw that needs it. The render encoder's mesh draws draw it
+    /// ([`RenderCommandEncoder::draw_mesh_threadgroups`](crate::RenderCommandEncoder::draw_mesh_threadgroups),
+    /// [`draw_mesh_threads`](crate::RenderCommandEncoder::draw_mesh_threads),
+    /// [`draw_mesh_threadgroups_indirect`](crate::RenderCommandEncoder::draw_mesh_threadgroups_indirect));
+    /// a draw of primitives
+    /// or patches with the state is [`Refusal::MeshDraw`].
+    ///
+    /// The state numbers samplers as
+    /// [`new_render_pipeline_state`](Self::new_render_pipeline_state) does: `sampler_ids` takes
+    /// the object function's, then the mesh function's, then the fragment function's.
+    ///
+    /// Err: [`Error::Translation`], the translator's typed refusal (`Unsupported{MeshShading}`
+    /// on a device without the mesh set) or a descriptor Metal refuses, naming the object, mesh
+    /// and fragment functions; [`Gap::RenderPipeline`] of [`RenderPipelineKind::SampleCount`] for
+    /// a raster sample count other than a power of two up to 64, of
+    /// [`RenderPipelineKind::DrawInput`] or [`RenderPipelineKind::Specialization`] for an object or
+    /// mesh function's threadgroup memory argument (`setObjectThreadgroupMemoryLength:atIndex:`
+    /// and its mesh form are not built), of [`RenderPipelineKind::Specialization`] for a stage
+    /// whose device limit holds no multiple of its subgroup size, and of the other kinds as
+    /// [`new_render_pipeline_state`](Self::new_render_pipeline_state);
+    /// [`Refusal::SamplerIds`]; [`Refusal::IndicesNotGranted`];
+    /// [`Limit::DeviceSamplers`](crate::Limit::DeviceSamplers); [`Error::Vulkan`] where a shader
+    /// module cannot be made.
+    pub fn new_mesh_render_pipeline_state(
+        &self,
+        descriptor: &MeshPipelineDescriptor,
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        let stages = (descriptor.object.iter())
+            .chain([&descriptor.mesh])
+            .chain(&descriptor.fragment);
+        (self.mesh_render_pipeline_state(descriptor, sampler_ids))
+            .map_err(|error| error.of_stages(stages))
+    }
+
+    /// [`new_mesh_render_pipeline_state`](Self::new_mesh_render_pipeline_state), its
+    /// translator's error naming no function.
+    fn mesh_render_pipeline_state(
+        &self,
+        descriptor: &MeshPipelineDescriptor,
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        let samples = descriptor.raster_sample_count;
+        if !(samples.is_power_of_two() && samples <= 64) {
+            return Err(Error::Unsupported(Gap::RenderPipeline {
+                kind: RenderPipelineKind::SampleCount,
+            }));
+        }
+        let core = self.core();
+        let began = host_time();
+        let compiled = RenderCompiled::of_mesh(core, descriptor, &Budget::standard());
+        (core.counters).render_content_made(host_time().saturating_sub(began));
+        let compiled = Arc::new(compiled?);
+        let numbered = number_samplers(
+            core,
+            compiled.numbered.clone(),
+            &compiled.constexprs,
+            sampler_ids,
+            constexpr_unstated,
+        )?;
+        Ok(RenderPipelineState {
+            inner: Arc::new(RenderInner {
+                compiled,
+                tag: AtomicU64::new(0),
+                numbered,
+                descriptor: None,
+                folded: OnceLock::new(),
+                taken: Mutex::default(),
+            }),
+        })
+    }
+
+    /// [`new_render_pipeline_state`](Self::new_render_pipeline_state), its translator's error
+    /// naming no function; with `arrays` (bit `i` colour `i`), the content whose fragment
+    /// function fetches those colours through an element holding a 2D array view
+    /// (`LoweringInputs::arrayed_fetches`), and with `words` (bit `i` the vertex function's buffer
+    /// slot `i`, bit `32 + i` the fragment function's), the content that holds those slots to
+    /// what their accesses need (`LoweringInputs::word_bound_buffers`), and with `aliases` (its
+    /// first the vertex function's texture slots, its second the fragment function's), the
+    /// content that declares each such slot as its bound texture's storage alias and converts
+    /// there (`LoweringInputs::storage_images`), and with `chroma`, the content that
+    /// decodes the 4:2:2 textures it reaches (`LoweringInputs::chroma_pairs`,
+    /// `LoweringInputs::chroma_handles`) and reads those held in two planes
+    /// (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`). The device's map
+    /// of contents keeps
+    /// each under the descriptor's key with them, and the cache directory neither reads nor keeps
+    /// such a content's record (the record is the descriptor's own content's). Where `encode`,
+    /// the caller is a render encoder's: the lookup counts in
+    /// [`Metrics::content_lookups_at_encode`](crate::Metrics), and a content made here counts in
+    /// [`Metrics::translations_at_encode`](crate::Metrics), and one for `chroma`'s 4:2:2 textures
+    /// in [`Metrics::chroma_contents`](crate::Metrics) too, and for its textures held in two planes
+    /// in [`Metrics::two_plane_contents`](crate::Metrics).
+    fn render_pipeline_state(
+        &self,
+        descriptor: &RenderPipelineDescriptor,
+        (arrays, words, aliases, chroma, encode): (u8, u64, &Aliases, Chroma, bool),
+        sampler_ids: impl FnOnce(&[NumberedSampler]) -> Result<Vec<u32>, Error>,
+    ) -> Result<RenderPipelineState, Error> {
+        refuse(descriptor)?;
+        let core = self.core();
+        if encode {
+            core.counters.count(Metric::ContentLookupsAtEncode);
+        }
+        let key = KernelKey {
+            pipeline: core.translator.queried_render_descriptor_key(descriptor),
+            required: None,
+            aliases: aliases.clone(),
+            words,
+            arrays,
+            chroma,
+            constant_views: false,
+        };
+        let compiled = match core.kernels.find_render(&key) {
+            Some(compiled) => compiled,
+            None => {
+                let began = host_time();
+                if chroma.four_two_two() {
+                    core.counters.count(Metric::ChromaContents);
+                }
+                if chroma.two_plane() {
+                    core.counters.count(Metric::TwoPlaneContents);
+                }
+                let made = (|| -> Result<Arc<RenderCompiled>, Error> {
+                    let budget = Budget::standard();
+                    let content = key.pipeline.digest();
+                    // A content for a pass's 2D arrays or for its draws' bindings has no record of
+                    // its own.
+                    let own = (arrays, words, aliases.any(), chroma.any()) == (0, 0, false, false);
+                    let record = match own {
+                        true => recorded(core, descriptor, content),
+                        false => None,
+                    };
+                    let made_for: MadeFor = (arrays, words, aliases.clone(), chroma);
+                    // The lowerings a record names, or those made now, which a content of its own
+                    // keeps in its record, its no inputs form's fragment lowering with them where
+                    // it needs one ([`Bare`]).
+                    let (lowered, bare, mut lowerings, kept) = match record {
+                        Some((lowered, bare, lowerings)) => (lowered, bare, lowerings, true),
+                        None => {
+                            let (lowered, lowerings) = lowered_content(
+                                core,
+                                descriptor,
+                                &made_for,
+                                (false, true),
+                                &budget,
+                            )?;
+                            (lowered, None, lowerings, false)
+                        }
+                    };
+                    let mut bared = false;
+                    let compiled =
+                        RenderCompiled::of(core, &lowered, made_for.clone(), &budget, || {
+                            if let Some(bare) = bare {
+                                return Ok(bare);
+                            }
+                            let inputs = (false, false);
+                            let (bare, made) =
+                                lowered_content(core, descriptor, &made_for, inputs, &budget)?;
+                            (lowerings.bare, bared) = (made.fragment, true);
+                            Ok(bare)
+                        })?;
+                    if own && (!kept || bared) {
+                        cache::keep_record(core, content, &lowerings);
+                    }
+                    Ok((core.kernels).keep_render(key, Arc::new(compiled), &core.counters))
+                })();
+                let nanos = host_time().saturating_sub(began);
+                core.counters.render_content_made(nanos);
+                if encode {
+                    (core.counters).translation_at_encode(nanos);
+                }
+                made?
+            }
+        };
+        let numbered = number_samplers(
+            core,
+            compiled.numbered.clone(),
+            &compiled.constexprs,
+            sampler_ids,
+            constexpr_unstated,
+        )?;
+        Ok(RenderPipelineState {
+            inner: Arc::new(RenderInner {
+                compiled,
+                tag: AtomicU64::new(0),
+                numbered,
+                descriptor: Some(descriptor.clone()),
+                folded: OnceLock::new(),
+                taken: Mutex::default(),
+            }),
+        })
+    }
+}
+
+/// Whether a content's lines are drawn by the device's default rule rather than Bresenham's:
+/// its state enables alpha to coverage or alpha to one, which Vulkan's Bresenham mode does not
+/// take (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`).
+fn lines_by_device_rule(fixed: &Fixed) -> bool {
+    fixed.alpha_to_coverage || fixed.alpha_to_one
+}
+
+/// The samplers a state of a content numbers and the constexpr samplers its functions sample
+/// through ([`RenderCompiled::numbered`]).
+type Numbering = (Vec<NumberedSampler>, Vec<(usize, CombinedSampler)>);
+
+/// [`Gap::RenderPipeline`] of [`RenderPipelineKind::DrawInput`] for `cause`.
+fn draw_input(cause: DrawInputCause) -> Error {
+    Error::Unsupported(Gap::RenderPipeline {
+        kind: RenderPipelineKind::DrawInput { cause },
+    })
+}
+
+/// [`draw_input`] of a constexpr sampler whose use the translator states no device sampler for.
+fn constexpr_unstated() -> Error {
+    draw_input(DrawInputCause::ConstexprSampler)
+}
+
+/// The samplers a state of `pipeline` numbers and the constexpr samplers its functions sample
+/// through ([`RenderCompiled::numbered`]), and what a draw of it supplies, its fragment function
+/// fetching the colours of `arrays` through elements holding 2D array views ([`Draws::arrays`]).
+/// A mesh render pipeline's (`mesh`) object and mesh stages take their threadgroup facts from the
+/// state's specialization ([`MeshThreads`]) and each draw's region and group counts.
+///
+/// Err: [`Gap::RenderPipeline`] of [`RenderPipelineKind::DrawInput`] for a pipeline that reads
+/// what a draw does not supply, its [`DrawInputCause`] naming what: a function table, a parameter
+/// block longer than a ring chunk, push bytes past the
+/// device's push `window` (`DeviceProfile::push_window`), a push field or bind-time fact the
+/// encoder does not fill, or an unnormalized constexpr sampler.
+fn draws(
+    pipeline: &RenderPipeline,
+    (nonzero_first_instance, window): (bool, u32),
+    arrays: u8,
+    mesh: bool,
+    occupancy: bool,
+) -> Result<(Draws, Numbering), Error> {
+    let translated = &pipeline.interface;
+    if !pipeline
+        .layout
+        .sets
+        .iter()
+        .all(|set| of_the_device(set, occupancy))
+    {
+        return Err(draw_input(DrawInputCause::DescriptorSet));
+    }
+    let table = |stage| match (stage, mesh) {
+        (Stage::Vertex, false) => Ok(VERTEX),
+        (Stage::Fragment, _) => Ok(FRAGMENT),
+        (Stage::Object, true) => Ok(OBJECT),
+        (Stage::Mesh, true) => Ok(MESH),
+        _ => Err(draw_input(DrawInputCause::Stage)),
+    };
+    // The slot's address, rounded down to a multiple of its argument's alignment.
+    let mut aligned = Vec::new();
+    for dependency in &pipeline.dependencies {
+        match dependency.fact {
+            RuntimeFact::AddressAlignment {
+                slot:
+                    SlotRef {
+                        stage,
+                        class: SlotClass::Buffer,
+                        index,
+                    },
+                align,
+            } if align.is_power_of_two() => {
+                aligned.push((table(stage)?, index, u64::from(align) - 1))
+            }
+            RuntimeFact::DeviceAddresses { .. } => {}
+            // The draw's base vertex and base instance: under the floor's `shaderDrawParameters`
+            // the `BaseVertex` and `BaseInstance` built-ins, which are the draw's own Vulkan
+            // parameters. The push field the translator places without the feature is a push
+            // field the encoder does not fill, refused below.
+            RuntimeFact::BaseVertexInstance => {}
+            // The rasterization sample count (`get_num_samples()`, the mask of a sample index):
+            // the `SpecKey::SampleCount` constant, which the state's creation sets to its
+            // `rasterSampleCount`, the count of every pass it draws in (`renders_into`).
+            RuntimeFact::SampleCount => {}
+            // The vertex amplification count (`[[amplification_count]]`): the
+            // `SpecKey::AmplificationCount` constant, which the state's creation sets to 1, the
+            // count of every draw of it: the runtime makes no state whose
+            // `maxVertexAmplificationCount` is above 1 (`RenderPipelineKind::VertexAmplification`),
+            // and its render encoder sets no count, so each draw has Metal's default.
+            RuntimeFact::AmplificationCount => {}
+            // The pulled attributes and their layouts' strides of a post-tessellation function and
+            // of a state made for indirect command buffers, which pulls every attribute: the
+            // content's own descriptor, whose projection link checked. A stride set per bind is
+            // the bind's, which a draw pushes (its push field below).
+            RuntimeFact::VertexFetch { .. } | RuntimeFact::VertexBufferStride { .. } => {}
+            // A colour attachment the fragment function reads, through the element its push field
+            // names (`FieldValue::FetchedColor`); one read through an input attachment or a storage
+            // image is a descriptor, which the translator refuses under the identity domains.
+            RuntimeFact::FramebufferFetch { .. } => {}
+            // A vertex function's `[[render_target_array_index]]`, in its one form: the variant
+            // that writes `Layer`, which reads the pass's length from its push field
+            // (`FieldValue::RenderTargetArrayLength`). The variant that writes none renders every
+            // index into the pass's first layer, so a draw of it in a layered pass is not
+            // supplied.
+            RuntimeFact::RenderTargetArrayLength {
+                layer_dropped: false,
+            } => {}
+            // A vertex function's `[[viewport_array_index]]`, which stores `ViewportIndex` 0 at or
+            // past the encoder's viewport count, read from its push field
+            // (`FieldValue::ViewportCount`).
+            RuntimeFact::ViewportCount => {}
+            // A fragment function's stencil output on a device without stencil export, which each
+            // draw takes by bits through its push field (`Draws::stencil_bit`).
+            RuntimeFact::StencilBitDraws => {}
+            // A depth range twin's vertex function, which folds the range its push field holds
+            // (`FieldValue::DepthRangeFold`) into its position (`Fixed::fold`).
+            RuntimeFact::DepthRangeFold => {}
+            // An object or mesh function's threadgroups at the state's maximum: its workgroup of
+            // that many threads in one row, a multiple of its subgroup size, within the stage's
+            // device limits, which the state's creation specializes ([`MeshThreads`]), and each
+            // draw's threadgroup size, group counts and partial flag in its region and counts
+            // (`FieldValue::DispatchRegion`, `FieldValue::GroupCounts`), whose object grid runs
+            // folded in pieces (`FoldedGroups`).
+            RuntimeFact::ThreadsPerThreadgroup
+            | RuntimeFact::LocalSizeLimits
+            | RuntimeFact::IndirectGroupCount
+            | RuntimeFact::LocalSizeConstraint { .. }
+            | RuntimeFact::DispatchGrid
+            | RuntimeFact::FoldedGroups
+            | RuntimeFact::PartialObjectThreadgroups
+                if mesh => {}
+            // An object or mesh function's predicated walk votes in a workgroup word beside its
+            // arena, which the translator counted against the stage's workgroup memory at the
+            // creation (refusing a function whose word does not fit). A mesh state answers no
+            // threadgroup memory length and takes no length a draw sets, so nothing is left for
+            // the runtime to supply.
+            RuntimeFact::PredicationVote if mesh => {}
+            // `RuntimeFact` is non-exhaustive: a fact this match does not name is one a draw does
+            // not supply, and the refusal names it.
+            fact => {
+                return Err(draw_input(DrawInputCause::RuntimeFact {
+                    fact: fact.name(),
+                }));
+            }
+        }
+    }
+    let mut buffers = Vec::new();
+    let mut textures = Vec::new();
+    let mut texel_buffers = Vec::new();
+    let mut usages = Vec::new();
+    let mut storage_reads = Vec::new();
+    let mut formatless = Vec::new();
+    for (slot, used) in &translated.slots {
+        let at = table(slot.stage)?;
+        match (slot.class, used) {
+            (SlotClass::Buffer, SlotInterface::Buffer(buffer))
+                if buffer.kind == BufferKind::Buffer =>
+            {
+                buffers.push((at, slot.index, access(buffer.access)));
+            }
+            (SlotClass::Texture, SlotInterface::Texture(texture)) => {
+                textures.push((at, slot.index, texture_access(texture.access)));
+                usages.push((at, slot.index, slot_usage(texture)));
+                if texture.texture_type == metal2vulkan::metal::TextureType::TextureBuffer {
+                    texel_buffers.push((at, slot.index));
+                }
+                if texture.storage && texture.access.read {
+                    storage_reads.push((at, slot.index));
+                }
+                if texture.storage && !texture.declared_format {
+                    formatless.push((at, slot.index));
+                }
+            }
+            (SlotClass::Sampler, SlotInterface::Sampler(_)) => {}
+            _ => return Err(draw_input(DrawInputCause::Slot)),
+        }
+    }
+    // The samplers a state numbers: the vertex function's, then the fragment function's.
+    let mut numbered = Vec::new();
+    let mut firsts = [0; TABLES];
+    for (stage, samplers) in &translated.numbered_samplers {
+        firsts[table(*stage)?] = numbered.len();
+        numbered.extend(samplers.iter().copied());
+    }
+    let mut constexprs = Vec::new();
+    let mut fields = Vec::new();
+    let mut fetched = Vec::new();
+    let mut planes_fetched = Vec::new();
+    let mut bicubic = Vec::new();
+    let mut levels = Vec::new();
+    let mut push_len = 0;
+    let mut blocks = [None; TABLES];
+    let mut stencil_bit = None;
+    for placement in &translated.push {
+        let at = table(placement.stage)?;
+        if let Some((offset, size)) = placement.push_range {
+            push_len = push_len.max(offset + size);
+        }
+        let mut address = None;
+        for placed in &placement.fields {
+            let offset = match placed.loc {
+                PushLoc::Push { offset } => DrawPlace::Push(offset),
+                PushLoc::ArgumentTable { offset } => DrawPlace::Block(at, offset),
+                _ => return Err(draw_input(DrawInputCause::PushField)),
+            };
+            let value = match placed.field {
+                // The function's parameter block's address, which a draw writes once the block is
+                // in the ring.
+                PushField::ArgumentTableAddress => match offset {
+                    DrawPlace::Push(pushed) => {
+                        address = Some(pushed);
+                        continue;
+                    }
+                    DrawPlace::Block(..) => {
+                        return Err(draw_input(DrawInputCause::ArgumentBlockAddress));
+                    }
+                },
+                PushField::SlotGuestBase(SlotRef {
+                    stage,
+                    class,
+                    index,
+                }) => {
+                    let of = table(stage)?;
+                    let value = match class {
+                        SlotClass::Buffer => FieldValue::BufferAddress {
+                            slot: index,
+                            mask: (aligned.iter())
+                                .find(|&&(table, slot, _)| table == of && slot == index)
+                                .map_or(0, |&(_, _, mask)| mask),
+                        },
+                        SlotClass::Texture => FieldValue::TextureId(index),
+                        SlotClass::Sampler => FieldValue::SamplerId(index),
+                    };
+                    fields.push((offset, of, value));
+                    continue;
+                }
+                PushField::TextureIntegerChannels(SlotRef {
+                    stage,
+                    class: SlotClass::Texture,
+                    index,
+                }) => {
+                    fields.push((offset, table(stage)?, FieldValue::IntegerChannels(index)));
+                    continue;
+                }
+                // How Metal's bicubic filter treats the bound texture's texels, the word a
+                // dispatch writes for its kernel's slot (`FieldValue::BicubicTexels`).
+                PushField::BicubicTexels(SlotRef {
+                    stage,
+                    class: SlotClass::Texture,
+                    index,
+                }) => {
+                    let of = table(stage)?;
+                    fields.push((offset, of, FieldValue::BicubicTexels(index)));
+                    bicubic.push((of, index));
+                    continue;
+                }
+                // The bound texture's level count, and the first element of the run that holds
+                // its levels, the words a dispatch writes for its kernel's slot.
+                PushField::TextureLevels(SlotRef {
+                    stage,
+                    class: SlotClass::Texture,
+                    index,
+                }) => {
+                    fields.push((offset, table(stage)?, FieldValue::TextureLevels(index)));
+                    continue;
+                }
+                PushField::TextureLevelBase(SlotRef {
+                    stage,
+                    class: SlotClass::Texture,
+                    index,
+                }) => {
+                    let of = table(stage)?;
+                    fields.push((offset, of, FieldValue::TextureLevelBase(index)));
+                    levels.push((of, index));
+                    continue;
+                }
+                PushField::ConstexprSampler(sampler) => {
+                    let SamplerRef::Constexpr(words) = sampler.sampler else {
+                        return Err(draw_input(DrawInputCause::ConstexprSampler));
+                    };
+                    let first = firsts[at];
+                    let place = (numbered[first..].iter())
+                        .position(|&n| n == NumberedSampler::Constexpr(words))
+                        .ok_or_else(|| draw_input(DrawInputCause::ConstexprSampler))?
+                        + first;
+                    constexprs.push((place, sampler));
+                    FieldValue::ConstexprSampler(place)
+                }
+                // A pulled layout's stride: the descriptor's, which the content fixes, or one set
+                // per bind (`MTLBufferLayoutStrideDynamic`), which a draw pushes from the slot's
+                // binding.
+                PushField::VertexBufferStride(layout) => {
+                    let stride = (pipeline.vertex_input.pulled.iter())
+                        .find(|pulled| pulled.buffer_index == layout)
+                        .map(|pulled| pulled.stride);
+                    match stride {
+                        Some(VertexStride::Static(stride)) => FieldValue::Word(stride),
+                        Some(VertexStride::PerBind) if at == VERTEX => {
+                            FieldValue::VertexStride(layout)
+                        }
+                        _ => return Err(draw_input(DrawInputCause::PushField)),
+                    }
+                }
+                PushField::SlotBounds(SlotRef {
+                    stage,
+                    class: SlotClass::Buffer,
+                    index,
+                }) => {
+                    fields.push((offset, table(stage)?, FieldValue::BufferBounds(index)));
+                    continue;
+                }
+                PushField::ZeroAddress => FieldValue::ZeroAddress,
+                PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
+                PushField::PatchIndexAddress => FieldValue::PatchIndices,
+                PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
+                // The encoder's reference, which a fragment function under the private alpha test
+                // compares its color 0's alpha with.
+                PushField::AlphaTestReference => FieldValue::AlphaTestReference,
+                // The element a fragment function reads a colour attachment through, which the
+                // draw pushes for the pass's attachment there.
+                PushField::FetchedColor { color, .. } if at == FRAGMENT => {
+                    fetched.push(color);
+                    FieldValue::FetchedColor(color)
+                }
+                // The second-plane element a fragment function reads a fetched attachment's alpha
+                // plane through, which the draw pushes for the pass's attachment there.
+                PushField::FetchedPlane { color } if at == FRAGMENT => {
+                    planes_fetched.push(color);
+                    FieldValue::FetchedPlane(color)
+                }
+                // The pass's length, below which the vertex or mesh function's index selects its
+                // layer.
+                PushField::RenderTargetArrayLength if at == VERTEX || at == MESH => {
+                    FieldValue::RenderTargetArrayLength
+                }
+                // The encoder's viewport count, below which the vertex or mesh function's index
+                // selects its viewport.
+                PushField::ViewportCount if at == VERTEX || at == MESH => FieldValue::ViewportCount,
+                // The viewport's depth range, which a depth range twin's vertex function folds
+                // into its position.
+                PushField::DepthRangeFold if at == VERTEX => FieldValue::DepthRangeFold,
+                // An object or mesh function's region: its draw's threadgroup size, and the object
+                // function's threads per grid and partial flag where its draw states them.
+                PushField::DispatchRegion if at == OBJECT || at == MESH => {
+                    FieldValue::DispatchRegion
+                }
+                // The address of the draw's group counts, which the object function or the
+                // launcher reads.
+                PushField::GroupCountsAddress if at == OBJECT => FieldValue::GroupCounts,
+                // The execution range and the command a vertex function of a state made for
+                // indirect command buffers reads (`crate::indirect`).
+                PushField::IndirectRange if at == VERTEX => FieldValue::IndirectRange,
+                PushField::IndirectSequence if at == VERTEX => FieldValue::IndirectSequence,
+                PushField::IndirectBase if at == VERTEX => FieldValue::IndirectBase,
+                // The bit a fragment function whose stencil output is drawn by bits keeps its
+                // fragments for: every fragment, but in a draw's bit draws, which write their own
+                // bit over it. One in the parameter block is not supplied.
+                PushField::StencilBit if at == FRAGMENT => match offset {
+                    DrawPlace::Push(pushed) => {
+                        stencil_bit = Some(pushed);
+                        FieldValue::Word(EVERY_FRAGMENT)
+                    }
+                    DrawPlace::Block(..) => return Err(draw_input(DrawInputCause::PushField)),
+                },
+                _ => return Err(draw_input(DrawInputCause::PushField)),
+            };
+            fields.push((offset, at, value));
+        }
+        // The block, where there is one, is in one ring chunk, and its address in the range. A
+        // placement with none leaves its table's: the address form's control stage states its
+        // fields as a second placement of the vertex stage's, after the vertex function's.
+        match (placement.argument_table_size, address) {
+            (0, None) => {}
+            (len @ 1.., Some(_)) if u64::from(len) > CHUNK => {
+                return Err(draw_input(DrawInputCause::ArgumentBlock));
+            }
+            (len @ 1.., Some(address)) if blocks[at].is_none() => blocks[at] = Some((len, address)),
+            _ => return Err(draw_input(DrawInputCause::ArgumentBlockAddress)),
+        }
+    }
+    if push_len > window {
+        return Err(draw_input(DrawInputCause::PushBytes));
+    }
+    let bindings = (pipeline.vertex_input.bindings.iter())
+        .map(|binding| DrawBinding {
+            binding: binding.binding,
+            index: binding.buffer_index,
+            stride: match binding.stride {
+                VertexStride::Static(stride) => BindingStride::Static(stride),
+                VertexStride::PerBind => per_bind(pipeline, binding.binding),
+            },
+        })
+        .collect::<Vec<_>>();
+    let strides = (bindings.iter()).any(|b| matches!(b.stride, BindingStride::PerBind { .. }));
+    let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
+    let reads_front_facing = fragment_reads_front_facing(&pipeline.stages);
+    // Only a fragment stage states them.
+    let sorted = |of: fn(&metal2vulkan::pipeline::StageModule) -> &Vec<u32>| {
+        let mut all: Vec<u32> = (pipeline.stages.iter()).flat_map(of).copied().collect();
+        all.sort_unstable();
+        all.dedup();
+        all
+    };
+    let own_pixel = sorted(|stage| &stage.own_pixel_textures);
+    let in_place_textures = sorted(|stage| &stage.in_place_textures);
+    const { assert!(metal2vulkan::pipeline::IN_PLACE_COLORS <= u8::BITS) }
+    let mut in_place_colors = 0;
+    for &color in pipeline.stages.iter().flat_map(|s| &s.in_place_colors) {
+        in_place_colors |= 1u8
+            .checked_shl(color)
+            .ok_or_else(|| draw_input(DrawInputCause::PushField))?;
+    }
+    fetched.sort_unstable();
+    fetched.dedup();
+    planes_fetched.sort_unstable();
+    planes_fetched.dedup();
+    let offsets = (blocks == [None; TABLES])
+        .then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+    let vertex_writes = translated.writes_unbound_resources
+        || (buffers.iter().chain(&textures))
+            .any(|&(table, _, access)| table != FRAGMENT && access.writes());
+    let draws = Draws {
+        buffers,
+        textures,
+        texel_buffers,
+        usages,
+        storage_reads,
+        formatless,
+        own_pixel,
+        fetched,
+        planes_fetched,
+        in_place_colors,
+        in_place_textures,
+        arrays,
+        bicubic,
+        levels,
+        bindings,
+        strides,
+        vertex_textures: vertex_textures(&pipeline.layout.sets),
+        vertex_writes,
+        reads_unbound: translated.reads_unbound_resources,
+        handle_float_images: translated.handle_float_images,
+        planes: reads_second_planes(&pipeline.layout.sets),
+        inputs: reads_input_attachments(&pipeline.layout.sets),
+        needs_own_inputs: false,
+        writes_unbound: translated.writes_unbound_resources,
+        unbound_storage: translated.unbound_storage_textures,
+        reaches_unbound: translated.reaches_unbound_handles,
+        writes_memory: translated.writes_memory,
+        push_len,
+        fields,
+        offsets,
+        blocks,
+        first_instance_zero: divided && !nonzero_first_instance,
+        divided,
+        patches: pipeline.graphics.tessellation.is_some(),
+        control_point_index_type: (pipeline.graphics.tessellation.as_ref())
+            .map_or(TessellationControlPointIndexType::None, |t| {
+                t.control_point_index_type
+            }),
+        selects_viewport: pipeline.graphics.writes_viewport_index,
+        reads_primitive_id: pipeline.graphics.reads_primitive_id,
+        reads_front_facing,
+        reads_draw_bases: pipeline
+            .dependencies
+            .iter()
+            .any(|d| d.fact == RuntimeFact::BaseVertexInstance),
+        stencil_bit,
+    };
+    Ok((draws, (numbered, constexprs)))
+}
+
+/// Whether any fragment stage's SPIR-V module decorates an input with `BuiltIn FrontFacing`.
+fn fragment_reads_front_facing(stages: &[metal2vulkan::pipeline::StageModule]) -> bool {
+    const OP_FUNCTION: u32 = 54;
+    const OP_DECORATE: u32 = 71;
+    const OP_MEMBER_DECORATE: u32 = 72;
+    const DECORATION_BUILTIN: u32 = 11;
+    const BUILTIN_FRONT_FACING: u32 = 17;
+    stages
+        .iter()
+        .filter(|s| s.stage == metal2vulkan::vk::ShaderStage::FRAGMENT)
+        .any(|s| {
+            let words = &s.spirv;
+            let mut i = 5usize; // SPIR-V 5-word header
+            while i < words.len() {
+                let head = words[i];
+                let count = (head >> 16) as usize;
+                let op = head & 0xffff;
+                if count == 0 || i + count > words.len() || op == OP_FUNCTION {
+                    break;
+                }
+                if (op == OP_DECORATE
+                    && count >= 4
+                    && words[i + 2] == DECORATION_BUILTIN
+                    && words[i + 3] == BUILTIN_FRONT_FACING)
+                    || (op == OP_MEMBER_DECORATE
+                        && count >= 5
+                        && words[i + 3] == DECORATION_BUILTIN
+                        && words[i + 4] == BUILTIN_FRONT_FACING)
+                {
+                    return true;
+                }
+                i += count;
+            }
+            false
+        })
+}
+
+/// The stride source of `pipeline`'s fixed-function vertex binding `binding`, whose stride is set
+/// per bind: the largest vertex alignment of the attributes it holds, and where they end.
+fn per_bind(pipeline: &RenderPipeline, binding: u32) -> BindingStride {
+    let (mut alignment, mut end) = (1, 0);
+    for attribute in (pipeline.vertex_input.attributes.iter()).filter(|a| a.binding == binding) {
+        // Every fixed-function format has a block and a vertex alignment: link takes no other.
+        let block = attribute.format.block();
+        let size = block.map_or(0, |block| block.size);
+        let aligned = block
+            .and_then(|block| block.vertex_alignment())
+            .unwrap_or(1);
+        alignment = alignment.max(aligned);
+        end = end.max(attribute.offset.saturating_add(size));
+    }
+    BindingStride::PerBind { alignment, end }
+}
+
+/// Whether a stage of a pipeline of `sets` before the fragments uses a descriptor of an image or
+/// a texel buffer, the only way of the translator's to a texel ([`Draws::vertex_textures`]). A
+/// tessellation pipeline's control stage, which the layout does not see, reads buffers alone.
+fn vertex_textures(sets: &[DescriptorSetLayout]) -> bool {
+    let buffers = [
+        metal2vulkan::vk::DescriptorType::SAMPLER,
+        metal2vulkan::vk::DescriptorType::UNIFORM_BUFFER,
+        metal2vulkan::vk::DescriptorType::STORAGE_BUFFER,
+    ];
+    (sets.iter().flat_map(|set| &set.bindings)).any(|binding| {
+        let fragment = metal2vulkan::vk::ShaderStageFlags::FRAGMENT;
+        binding.stages.as_raw() & !fragment.as_raw() != 0 && !buffers.contains(&binding.ty)
+    })
+}
+
+/// What the descriptor asks that the runtime does not build. Its tessellation state is not
+/// among them: Metal reads it only for a post-tessellation vertex function, and ignores it for any
+/// other, as the translator does; the translation states such a function (`unbuilt`).
+fn refuse(d: &RenderPipelineDescriptor) -> Result<(), Error> {
+    let kind = if !(d.raster_sample_count.is_power_of_two() && d.raster_sample_count <= 64) {
+        RenderPipelineKind::SampleCount
+    } else if d.max_vertex_amplification_count != 1 {
+        RenderPipelineKind::VertexAmplification
+    } else {
+        return Ok(());
+    };
+    Err(Error::Unsupported(Gap::RenderPipeline { kind }))
+}
+
+/// What the translator's pipeline states that the runtime does not build, where it states one;
+/// `enabled` is what device creation enabled, and `mesh` whether it is a mesh render pipeline,
+/// whose stages are a task stage (the object function's or its launcher), the mesh stage and the
+/// fragment stage.
+fn unbuilt(
+    pipeline: &RenderPipeline,
+    enabled: &EnabledCaps,
+    mesh: bool,
+) -> Option<RenderPipelineKind> {
+    use metal2vulkan::vk::ShaderStage;
+    let g = &pipeline.graphics;
+    let requirements = &pipeline.requirements;
+    // A tessellation state the control stage reads beside the factors' address: the instance
+    // stride of a per-instance step function, or the scale.
+    let pushes =
+        |field| (pipeline.interface.push.iter()).any(|p| p.fields.iter().any(|f| f.field == field));
+    let tessellated = pushes(PushField::TessellationFactorInstanceStride)
+        || pushes(PushField::TessellationFactorScale);
+    // A post-tessellation function's pipeline: its synthesized vertex and control stages, and the
+    // function's evaluation stage.
+    let stages: &[ShaderStage] = match (g.tessellation, mesh) {
+        (Some(_), _) => &[
+            ShaderStage::VERTEX,
+            ShaderStage::TESSELLATION_CONTROL,
+            ShaderStage::TESSELLATION_EVALUATION,
+            ShaderStage::FRAGMENT,
+        ],
+        (None, true) => &[
+            ShaderStage::TASK_EXT,
+            ShaderStage::MESH_EXT,
+            ShaderStage::FRAGMENT,
+        ],
+        (None, false) => &[ShaderStage::VERTEX, ShaderStage::FRAGMENT],
+    };
+    let synthesized = g.line_band.is_some()
+        || (pipeline.stages.iter()).any(|stage| !stages.contains(&stage.stage));
+    let unenabled = !(requirements.features).is_subset(&enabled.features)
+        || !(requirements.extensions).is_subset(&enabled.extensions);
+    let separate = matches!(
+        (g.depth_format, g.stencil_format),
+        (Some(depth), Some(stencil)) if depth != stencil
+    );
+    Some(if separate {
+        RenderPipelineKind::DepthStencilFormats
+    } else if tessellated {
+        RenderPipelineKind::Tessellation
+    } else if synthesized {
+        RenderPipelineKind::SynthesizedStages
+    } else if !(g.dynamic_states.iter()).all(|state| {
+        let state = dynamic(*state);
+        DYNAMIC.contains(&state)
+            || (state == vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE
+                && per_bind_strides(pipeline))
+    }) {
+        RenderPipelineKind::DynamicState
+    } else if unenabled {
+        RenderPipelineKind::DeviceFeature
+    } else {
+        return None;
+    })
+}
+
+/// Whether a fixed-function vertex binding of `pipeline` takes its stride per bind
+/// (`MTLBufferLayoutStrideDynamic`): its pipelines take the binding strides as dynamic state.
+fn per_bind_strides(pipeline: &RenderPipeline) -> bool {
+    (pipeline.vertex_input.bindings.iter()).any(|binding| binding.stride == VertexStride::PerBind)
+}
+
+/// The ash form of a translator dynamic state, as the pipeline holds it: the viewport and the
+/// scissor are the with-count states, which set them with their count, as a pipeline holds no
+/// state in both forms (VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-04132 and -04133).
+fn dynamic(state: metal2vulkan::vk::DynamicState) -> vk::DynamicState {
+    match vk::DynamicState::from_raw(state.as_raw()) {
+        vk::DynamicState::VIEWPORT => vk::DynamicState::VIEWPORT_WITH_COUNT,
+        vk::DynamicState::SCISSOR => vk::DynamicState::SCISSOR_WITH_COUNT,
+        other => other,
+    }
+}
+
+impl Fixed {
+    /// Its attachments' formats and samples, which the render pass object its `VkPipeline`s are
+    /// made against holds (`crate::render_pass`).
+    fn form(&self) -> crate::render_pass::Form {
+        crate::render_pass::Form {
+            colors: self.colors.clone(),
+            planes: self.planes,
+            depth: self.depth,
+            stencil: self.stencil,
+            samples: self.samples,
+        }
+    }
+
+    /// The Vulkan colour blend attachment states of `graphics`.
+    fn blends(graphics: &GraphicsState) -> Vec<vk::PipelineColorBlendAttachmentState> {
+        let factor =
+            |factor: metal2vulkan::vk::BlendFactor| vk::BlendFactor::from_raw(factor.as_raw());
+        let op = |op: metal2vulkan::vk::BlendOp| vk::BlendOp::from_raw(op.as_raw());
+        (graphics.color_blend_attachments().into_iter())
+            .map(|(mask, blend)| {
+                let state = vk::PipelineColorBlendAttachmentState::default()
+                    .color_write_mask(vk::ColorComponentFlags::from_raw(mask.as_raw()));
+                match blend {
+                    Some(blend) => state
+                        .blend_enable(true)
+                        .src_color_blend_factor(factor(blend.src_color))
+                        .dst_color_blend_factor(factor(blend.dst_color))
+                        .color_blend_op(op(blend.color_op))
+                        .src_alpha_blend_factor(factor(blend.src_alpha))
+                        .dst_alpha_blend_factor(factor(blend.dst_alpha))
+                        .alpha_blend_op(op(blend.alpha_op)),
+                    None => state,
+                }
+            })
+            .collect()
+    }
+
+    /// The fixed-function state the translator states for `pipeline`.
+    fn of(pipeline: &RenderPipeline) -> Fixed {
+        let g = &pipeline.graphics;
+        let bindings = (pipeline.vertex_input.bindings.iter())
+            .map(|binding| vk::VertexInputBindingDescription {
+                binding: binding.binding,
+                // A stride set per bind is dynamic state (`VERTEX_INPUT_BINDING_STRIDE`), which
+                // ignores every binding's stride here.
+                stride: match binding.stride {
+                    VertexStride::Static(stride) => stride,
+                    VertexStride::PerBind => 0,
+                },
+                input_rate: vk::VertexInputRate::from_raw(binding.input_rate.as_raw()),
+            })
+            .collect();
+        let divisors = (pipeline.vertex_input.bindings.iter())
+            .filter(|binding| binding.divisor != 1)
+            .map(|binding| vk::VertexInputBindingDivisorDescriptionKHR {
+                binding: binding.binding,
+                divisor: binding.divisor,
+            })
+            .collect();
+        let attributes = (pipeline.vertex_input.attributes.iter())
+            .map(|attribute| vk::VertexInputAttributeDescription {
+                location: attribute.location,
+                binding: attribute.binding,
+                format: vk::Format::from_raw(attribute.format.as_raw()),
+                offset: attribute.offset,
+            })
+            .collect();
+        let blends = Fixed::blends(g);
+        let colors = (g.color_attachments.iter())
+            .map(|attachment| {
+                attachment
+                    .as_ref()
+                    .map_or(vk::Format::UNDEFINED, |attachment| {
+                        vk::Format::from_raw(attachment.format.as_raw())
+                    })
+            })
+            .collect();
+        let format = |format: Option<metal2vulkan::vk::Format>| {
+            format.map_or(vk::Format::UNDEFINED, |format| {
+                vk::Format::from_raw(format.as_raw())
+            })
+        };
+        Fixed {
+            bindings,
+            strides: per_bind_strides(pipeline),
+            divisors,
+            attributes,
+            patch_control_points: g.tessellation.map_or(0, |t| t.patch_control_points),
+            discard: g.rasterizer_discard,
+            samples: vk::SampleCountFlags::from_raw(g.rasterization_samples.as_raw()),
+            alpha_to_coverage: g.alpha_to_coverage,
+            alpha_to_one: g.alpha_to_one,
+            sample_mask: g.sample_mask,
+            blends,
+            logic_op: (g.logic_op).map(|op| vk::LogicOp::from_raw(op.as_raw())),
+            colors,
+            planes: 0,
+            depth: format(g.depth_format),
+            stencil: format(g.stencil_format),
+            fold: (pipeline.dependencies.iter())
+                .any(|dependency| dependency.fact == RuntimeFact::DepthRangeFold),
+        }
+    }
+}
+
+/// `descriptor` with each `Function` stage lowered under `keys` through the cache directory
+/// ([`lower`]), and the keys of the lowerings, which the content's record keeps
+/// ([`cache::keep_record`]).
+fn lower_stages(
+    core: &Core,
+    descriptor: &RenderPipelineDescriptor,
+    keys: &RenderPipelineKeys,
+    budget: &Budget,
+    entries: &StageEntries,
+) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+    let mut lowered = descriptor.clone();
+    let mut lowerings = Lowerings {
+        vertex: None,
+        fragment: None,
+        bare: None,
+    };
+    if let (StageSource::Function(function), Some(inputs)) =
+        (&descriptor.vertex, &keys.vertex_inputs)
+    {
+        let of = TranslatorCall::Render;
+        let function = lower(core, function, inputs, budget, entries, of);
+        let function = function.map_err(Error::translation)?;
+        lowerings.vertex = Some(*function.key().digest());
+        lowered.vertex = StageSource::Compiled(function);
+    }
+    // The keys' fragment inputs start its push fields at the vertex function's end, in the
+    // floor's one range.
+    if let (Some(StageSource::Function(function)), Some(inputs)) =
+        (&descriptor.fragment, &keys.fragment_inputs)
+    {
+        let of = TranslatorCall::FragmentLowering;
+        let function = lower(core, function, inputs, budget, entries, of);
+        let function = function.map_err(Error::translation)?;
+        lowerings.fragment = Some(*function.key().digest());
+        lowered.fragment = Some(StageSource::Compiled(function));
+    }
+    Ok((lowered, lowerings))
+}
+
+/// `descriptor` with each `Function` stage lowered ([`lower_stages`]) under the translator's keys
+/// of it, and under what the content is made for beside it ([`RenderCompiled::content`]): the
+/// colours of `arrays` fetched through 2D array views, the buffer slots of `words` held to what
+/// their accesses need and the texture slots of `aliases` declared as their storage aliases
+/// ([`Device::render_pipeline_state`](crate::Device)), and, where `fold`, the vertex function
+/// folding the viewport's depth range into its position (`VariantKey::depth_range_fold`,
+/// [`RenderPipelineState::folded`]); where `inputs`, on a device without the feedback loop, the
+/// fragment function reading its colours in place through the input attachments of a render pass
+/// object of the own inputs form (`VariantKey::input_attachments`, `crate::render_pass`), and
+/// else not, for the no inputs form ([`Bare`]); on a device with coherent tile-image reads
+/// (`Core::tile_image_color_read`), every content's fragment function reading the colours it
+/// fetches in place through their tile images (`VariantKey::tile_image_attachments`).
+fn lowered_content(
+    core: &Core,
+    descriptor: &RenderPipelineDescriptor,
+    (arrays, words, aliases, chroma): &MadeFor,
+    (fold, inputs): (bool, bool),
+    budget: &Budget,
+) -> Result<(RenderPipelineDescriptor, Lowerings), Error> {
+    let entries = &core.entries;
+    let mut variant = VariantKey::new();
+    variant.depth_range_fold = fold;
+    variant.input_attachments = inputs && core.render_pass_inputs;
+    variant.tile_image_attachments = core.tile_image_color_read;
+    let mut keys = translating(core, TranslatorCall::Render, || {
+        (core.translator).render_variant_key(descriptor, &variant, budget, entries)
+    })
+    .map_err(Error::translation)?;
+    let (arrays, words, chroma) = (*arrays, *words, *chroma);
+    let word_bound = |stage, first: u32| {
+        (0..BUFFER_SLOTS)
+            .filter(|&index| words >> (first + index) & 1 == 1)
+            .map(|index| SlotRef {
+                stage,
+                class: SlotClass::Buffer,
+                index,
+            })
+            .collect()
+    };
+    if let Some(inputs) = keys.vertex_inputs.as_mut() {
+        inputs.word_bound_buffers = word_bound(Stage::Vertex, 0);
+        inputs
+            .storage_images
+            .extend(aliases.choices(0, Stage::Vertex));
+        inputs
+            .extended_range
+            .extend(aliases.codes(0, Stage::Vertex));
+        inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Vertex, chroma.slots[0]);
+        inputs.chroma_handles = chroma.handles;
+        inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Vertex, chroma.planes[0]);
+        inputs.two_plane_handles = chroma.plane_handles;
+    }
+    if let Some(inputs) = keys.fragment_inputs.as_mut() {
+        inputs.arrayed_fetches = (0..8).filter(|&color| arrays >> color & 1 == 1).collect();
+        inputs.word_bound_buffers = word_bound(Stage::Fragment, 32);
+        inputs
+            .storage_images
+            .extend(aliases.choices(1, Stage::Fragment));
+        inputs
+            .extended_range
+            .extend(aliases.codes(1, Stage::Fragment));
+        inputs.chroma_pairs = crate::pipeline::chroma_slots(Stage::Fragment, chroma.slots[1]);
+        inputs.chroma_handles = chroma.handles;
+        inputs.two_plane_slots = crate::pipeline::chroma_slots(Stage::Fragment, chroma.planes[1]);
+        inputs.two_plane_handles = chroma.plane_handles;
+    }
+    let lowered = lower_stages(core, descriptor, &keys, budget, entries);
+    core.note_entries();
+    lowered
+}
+
+/// `descriptor` with each `Function` stage the lowering its content's record names, where the
+/// cache directory holds the record of `content`, the descriptor's key, and every lowering it
+/// names (the key holds each stage's kind, so the record names a lowering for each `Function`
+/// stage the compile lowered, as [`lower_stages`] kept them): read with no decode or
+/// specialization of a function, counted
+/// ([`Metrics::render_records_read`](crate::Metrics::render_records_read), each lowering in
+/// `translations_loaded`); with it, the descriptor of the content's no inputs form, its fragment
+/// stage the record's lowering of it, where the record names one ([`Bare`]), and the record's
+/// lowerings. None where it holds no record, and the content takes the path of a content with no
+/// record; a record that names a lowering the directory no longer holds is counted
+/// ([`Metrics::render_records_stale`](crate::Metrics::render_records_stale)).
+fn recorded(
+    core: &Core,
+    descriptor: &RenderPipelineDescriptor,
+    content: &Hash256,
+) -> Option<(
+    RenderPipelineDescriptor,
+    Option<RenderPipelineDescriptor>,
+    Lowerings,
+)> {
+    let lowerings = core.caches.record(content)?;
+    let read = |key: Option<Hash256>| key.map(|key| loaded(core, &key));
+    let (vertex, fragment) = (read(lowerings.vertex), read(lowerings.fragment));
+    let bare = read(lowerings.bare);
+    if [&vertex, &fragment, &bare]
+        .iter()
+        .any(|s| matches!(s, Some(None)))
+    {
+        core.counters.count(Metric::RenderRecordsStale);
+        return None;
+    }
+    let mut lowered = descriptor.clone();
+    if let Some(Some(vertex)) = vertex {
+        lowered.vertex = StageSource::Compiled(vertex);
+        core.counters.count(Metric::TranslationsLoaded);
+    }
+    if let Some(Some(fragment)) = fragment {
+        lowered.fragment = Some(StageSource::Compiled(fragment));
+        core.counters.count(Metric::TranslationsLoaded);
+    }
+    let bare = bare.flatten().map(|fragment| {
+        core.counters.count(Metric::TranslationsLoaded);
+        let mut bare = lowered.clone();
+        bare.fragment = Some(StageSource::Compiled(fragment));
+        bare
+    });
+    core.counters.count(Metric::RenderRecordsRead);
+    Some((lowered, bare, lowerings))
+}
+
+/// What a content's compile reads of its descriptor beside its translated pipeline
+/// ([`RenderCompiled::compiled`]).
+struct Content {
+    /// The descriptor's `rasterSampleCount`.
+    samples: u32,
+    /// Its colour attachments' pixel formats, by index.
+    colors: [Option<metal2vulkan::metal::PixelFormat>; 8],
+    /// Its `inputPrimitiveTopology`; `Unspecified` for a mesh descriptor, which has none.
+    class: PrimitiveTopologyClass,
+    /// Its `supportIndirectCommandBuffers`.
+    indirect: bool,
+    /// What the content is made for beside its descriptor ([`RenderCompiled::content`]): the
+    /// colours its fragment function fetches through elements holding 2D array views
+    /// ([`Draws::arrays`]), the buffer slots it holds to 4 and the texture slots it declares as
+    /// their bound textures' storage aliases; none for a mesh descriptor's.
+    made_for: MadeFor,
+    /// Whether its fragment function may read `[[position]]`'s z or w
+    /// ([`RenderCompiled::reads_position_depth`]).
+    reads_position_depth: bool,
+    /// A mesh descriptor's threadgroups; `None` for a render pipeline descriptor's.
+    mesh: Option<MeshThreads>,
+}
+
+/// Whether `error` is the translator refusing a `bare` (no-inputs) lowering because the fragment
+/// shader requires in-place input attachments (an `RGB10A8_2P_XR10` alpha-plane framebuffer fetch
+/// without `VK_EXT_attachment_feedback_loop_layout`, or a shader-emulated extended-range blend
+/// that requires in-place input attachments): the own-inputs lowering already succeeded through set
+/// 3's input attachments, so the content keeps its own-inputs form alone (`Draws::needs_own_inputs`).
+fn is_in_place_only_refusal(error: &Error) -> bool {
+    let Error::Translation { error: inner, .. } = error else {
+        return false;
+    };
+    if matches!(
+        inner,
+        metal2vulkan::error::Error::NeedsInput(
+            metal2vulkan::error::RuntimeInput::OrderedColorInput
+        )
+    ) {
+        return true;
+    }
+    let metal2vulkan::error::Error::Unsupported(u) = inner else {
+        return false;
+    };
+    (u.feature == metal2vulkan::error::Feature::FramebufferFetch
+        && u.needs
+            == metal2vulkan::error::Needs::AnyOf(vec![vec![
+                metal2vulkan::error::Capability::Feature(
+                    metal2vulkan::device::VkFeature::AttachmentFeedbackLoopLayout,
+                ),
+            ]]))
+        || (u.feature == metal2vulkan::error::Feature::Format
+            && u.needs == metal2vulkan::error::Needs::NotImplemented
+            && matches!(
+                u.cause,
+                None | Some(metal2vulkan::error::Cause::Format(
+                    metal2vulkan::error::FormatCause::TwoPlaneBlend
+                ))
+            ))
+}
+
+// The ordered input variant already linked. Without that input, BGR10_XR and
+// BGRA10_XR fall back to fixed-function blending at link time and may need a
+// second output (SRC1_COLOR, SRC1_ALPHA).
+// Keep the ordered variant alone, just as for an input-only lowering.
+fn bare_needs_dual_source(error: &metal2vulkan::error::Error) -> bool {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Needs};
+    let metal2vulkan::error::Error::Unsupported(u) = error else {
+        return false;
+    };
+    use metal2vulkan::metal::PixelFormat;
+    let extended = matches!(
+        u.attachment_format,
+        Some(PixelFormat::BGR10XR | PixelFormat::BGRA10XR)
+    );
+    extended
+        && u.feature == Feature::DualSourceBlending
+        && u.needs == Needs::AnyOf(vec![vec![Capability::Feature(VkFeature::DualSrcBlend)]])
+}
+
+#[test]
+fn bare_dual_source_is_specific_to_the_extended_range_unorm_formats() {
+    use metal2vulkan::device::VkFeature;
+    use metal2vulkan::error::{Capability, Feature, Unsupported};
+    use metal2vulkan::metal::PixelFormat;
+    let mut refusal = Unsupported::needs(
+        Feature::DualSourceBlending,
+        Capability::Feature(VkFeature::DualSrcBlend),
+    );
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::RGBA16Float);
+    assert!(!bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGRA10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
+    refusal.attachment_format = Some(PixelFormat::BGR10XR);
+    assert!(bare_needs_dual_source(&refusal.clone().into()));
+    refusal.feature = Feature::Format;
+    assert!(!bare_needs_dual_source(&refusal.into()));
+}
+
+impl RenderCompiled {
+    /// The translation of `lowered`, a descriptor whose `Function` stages are lowered
+    /// ([`lower_stages`], [`recorded`]) for `content` ([`content`](Self::content)), its fragment
+    /// function fetching the colours of its first through elements holding 2D array views
+    /// ([`Draws::arrays`]), with its shader modules and no `VkPipeline` made. On a device without
+    /// the feedback loop, where its fragment function reads an input attachment, with the
+    /// translation of the descriptor `bare` lowers for the no inputs form too ([`Bare`]).
+    fn of(
+        core: &Arc<Core>,
+        lowered: &RenderPipelineDescriptor,
+        content: MadeFor,
+        budget: &Budget,
+        bare: impl FnOnce() -> Result<RenderPipelineDescriptor, Error>,
+    ) -> Result<RenderCompiled, Error> {
+        let translator = &core.translator;
+        let of = TranslatorCall::Render;
+        let pipeline = translating(core, of, || {
+            translator.compile_render_pipeline(lowered, budget)
+        })
+        .map_err(Error::translation)?;
+        let bare = match core.render_pass_inputs && reads_input_attachments(&pipeline.layout.sets) {
+            true => match bare() {
+                Ok(bare) => {
+                    let compiled = translating(core, of, || {
+                        translator.compile_render_pipeline(&bare, budget)
+                    });
+                    match compiled {
+                        Ok(pipeline) => Some(pipeline),
+                        Err(error) if bare_needs_dual_source(&error) => None,
+                        Err(error) => return Err(Error::translation(error)),
+                    }
+                }
+                Err(error) if is_in_place_only_refusal(&error) => None,
+                Err(error) => return Err(error),
+            },
+            false => None,
+        };
+        // Metal makes no pipeline of a vertex function that writes `[[point_size]]` under the line
+        // or the triangle class.
+        let class = lowered.input_primitive_topology;
+        if pipeline.graphics.writes_point_size
+            && matches!(
+                class,
+                PrimitiveTopologyClass::Line | PrimitiveTopologyClass::Triangle
+            )
+        {
+            return Err(Error::Refused(Refusal::PointSizeTopology { class }));
+        }
+        let content = Content {
+            samples: lowered.raster_sample_count,
+            colors: (lowered.color_attachments).map(|color| color.map(|c| c.pixel_format)),
+            class,
+            indirect: lowered.support_indirect_command_buffers,
+            made_for: content,
+            // Lowered, the fragment function is compiled (`lower_stages`, `recorded`).
+            reads_position_depth: match &lowered.fragment {
+                None => false,
+                Some(StageSource::Compiled(function)) => function.reads_position_depth(),
+                Some(StageSource::Function(_)) => true,
+            },
+            mesh: None,
+        };
+        Self::compiled(core, &pipeline, bare.as_ref(), content)
+    }
+
+    /// The translation of mesh descriptor `d`, whose stages are lowered here, with its shader
+    /// modules, their object and mesh stages specialized to the state's workgroups
+    /// ([`MeshThreads`]), and no `VkPipeline` made.
+    fn of_mesh(
+        core: &Arc<Core>,
+        d: &MeshPipelineDescriptor,
+        budget: &Budget,
+    ) -> Result<RenderCompiled, Error> {
+        let translator = &core.translator;
+        let of = TranslatorCall::Render;
+        let pipeline = translating(core, of, || translator.compile_mesh_pipeline(d, budget))
+            .map_err(Error::translation)?;
+        let mesh = MeshThreads::of(&pipeline, d, &translator.profile().limits().mesh)?;
+        let content = Content {
+            samples: d.raster_sample_count,
+            colors: (d.color_attachments).map(|color| color.map(|c| c.pixel_format)),
+            class: PrimitiveTopologyClass::Unspecified,
+            indirect: d.support_indirect_command_buffers,
+            made_for: (0, 0, Aliases::default(), Chroma::default()),
+            // A mesh state lowers no function apart from its compile, so a fragment function of
+            // its AIR is taken to read it.
+            reads_position_depth: match &d.fragment {
+                None => false,
+                Some(StageSource::Compiled(function)) => function.reads_position_depth(),
+                Some(StageSource::Function(_)) => true,
+            },
+            mesh: Some(mesh),
+        };
+        Self::compiled(core, &pipeline, None, content)
+    }
+
+    /// The content of translated `pipeline`, of what its descriptor states beside it (`content`):
+    /// its shader modules, and no `VkPipeline` made; on a device without the feedback loop, with
+    /// its no inputs form ([`Bare`]), of the modules of `bare`, its second translation, where it
+    /// has one.
+    ///
+    /// Err: as [`of`](Self::of); [`DrawInputCause::DescriptorSet`] where the fragment function
+    /// reads an input attachment and no second translation that reads none, of the same slots and
+    /// push fields, is given.
+    fn compiled(
+        core: &Arc<Core>,
+        pipeline: &RenderPipeline,
+        bare: Option<&RenderPipeline>,
+        content: Content,
+    ) -> Result<RenderCompiled, Error> {
+        let translator = &core.translator;
+        let mesh = content.mesh;
+        if let Some(kind) = unbuilt(pipeline, translator.profile().enabled(), mesh.is_some()) {
+            return Err(Error::Unsupported(Gap::RenderPipeline { kind }));
+        }
+        // No helper compiles a render stage: one past the kernels' bound compiles here, counted,
+        // and one past the render stages' own bound is refused.
+        let heaviest = (pipeline.stages.iter())
+            .map(|stage| stage.stats.entry_weight)
+            .max();
+        if let Some(weight) = heaviest.filter(|&weight| weight > crate::stage::bound()) {
+            core.counters.render_past_kernel_bound(weight);
+        }
+        if let Some(weight) = heaviest.filter(|&weight| weight > crate::stage::RENDER_STAGE_WEIGHT)
+        {
+            return Err(Error::Unsupported(Gap::StageSize {
+                weight,
+                cause: StageGap::RenderStage,
+            }));
+        }
+        let nonzero_first_instance = translator
+            .profile()
+            .limits()
+            .supports_non_zero_first_instance;
+        let window = translator.profile().push_window();
+        let window = (nonzero_first_instance, window);
+        let occupancy = !translator
+            .profile()
+            .enabled()
+            .features
+            .contains(&metal2vulkan::device::VkFeature::NullDescriptor);
+        let (mut draws, (numbered, constexprs)) = draws(
+            pipeline,
+            window,
+            content.made_for.0,
+            mesh.is_some(),
+            occupancy,
+        )?;
+        // Set 2 is in a pipeline's layout only on a device that holds its layout, whose profile
+        // makes such a texture.
+        if draws.planes && core.planes_layout.is_none() {
+            return Err(draw_input(DrawInputCause::DescriptorSet));
+        }
+        let samples = content.samples;
+        let mut stages = Vec::new();
+        let mut notes: Vec<_> = constexpr_notes(translator.profile(), &constexprs).collect();
+        // Where a stage declares `SpecKey::TexelBufferWords`, whether one reaches a texture buffer
+        // through a handle: the content's words twin is made beside it.
+        let mut handles = None;
+        for stage in &pipeline.stages {
+            for constant in &stage.specialization.constants {
+                if let SpecKey::TexelBufferWords { handles: h, .. } = constant.key {
+                    handles = Some(handles.unwrap_or(false) | h);
+                }
+            }
+            match stage_module(core, stage, (samples, mesh), false) {
+                Ok(module) => stages.push(module),
+                Err(error) => {
+                    release(core, &stages);
+                    return Err(error);
+                }
+            }
+            notes.extend(stage.precision_notes.iter().copied());
+        }
+        // The words twin's modules: each stage's specialized with the constant true.
+        let words = match handles {
+            Some(handles) => {
+                core.counters.count(Metric::WordContents);
+                let mut twin = Vec::new();
+                for stage in &pipeline.stages {
+                    match stage_module(core, stage, (samples, mesh), true) {
+                        Ok(module) => twin.push(module),
+                        Err(error) => {
+                            release(core, &stages);
+                            release(core, &twin);
+                            return Err(error);
+                        }
+                    }
+                }
+                Some(Box::new(RenderWords {
+                    stages: twin,
+                    cells: Cells::default(),
+                    handles,
+                }))
+            }
+            None => None,
+        };
+        notes.sort_unstable();
+        notes.dedup();
+        core.counters.rise(Gauge::RenderContents);
+        if pipeline.graphics.interpolates_at_sample {
+            core.counters.count(Metric::SampleInterpolatingStates);
+        }
+        // A state whose fragment function reaches an imageblock is not made (`unbuilt`), so its
+        // sample is its colors alone.
+        let imageblock_sample =
+            metal2vulkan::metal::format::imageblock_sample_length(&content.colors);
+        // A descriptor that names the line or the point class (`inputPrimitiveTopology`) gives
+        // that class's key: its `VkPipeline` is a main one too, made as the primary class's is.
+        let named = match (draws.patches, content.class) {
+            (false, PrimitiveTopologyClass::Line) => Some(vk::PrimitiveTopology::LINE_LIST),
+            (false, PrimitiveTopologyClass::Point) => Some(vk::PrimitiveTopology::POINT_LIST),
+            _ => None,
+        };
+        let fixed = Fixed {
+            planes: metal2vulkan::metal::format::second_plane_attachments(&content.colors).len(),
+            ..Fixed::of(pipeline)
+        };
+        let made = (|| {
+            if !core.render_pass_inputs {
+                return Ok((None, None));
+            }
+            let passes = &core.render_passes;
+            let pass = passes.compat(core, &fixed.form(), true)?;
+            let bare_pass = passes.compat(core, &fixed.form(), false)?;
+            let twin = words.is_some();
+            let bare = match (draws.inputs, bare) {
+                (true, None) => {
+                    // The fragment stage requires in-place input attachments (no `bare` variant
+                    // exists without `VK_EXT_attachment_feedback_loop_layout`); draws on a
+                    // no-inputs pass are refused at encode time.
+                    draws.needs_own_inputs = true;
+                    None
+                }
+                (inputs_used, bare_pipe) => {
+                    let (modules, blends) = match (inputs_used, bare_pipe) {
+                        (false, _) => (None, None),
+                        (true, Some(bare_pipe)) => (
+                            Some(Bare::modules(
+                                core,
+                                bare_pipe,
+                                &draws,
+                                (window, twin),
+                                &content,
+                            )?),
+                            Some(Fixed::blends(&bare_pipe.graphics)),
+                        ),
+                        (true, None) => unreachable!(),
+                    };
+                    Some(Box::new(Bare {
+                        pass: bare_pass,
+                        modules,
+                        blends,
+                        cells: Cells::default(),
+                        word_cells: Cells::default(),
+                    }))
+                }
+            };
+            Ok((Some(pass), bare))
+        })();
+        let (pass, bare) = match made {
+            Ok(made) => made,
+            Err(error) => {
+                release(core, &stages);
+                if let Some(twin) = &words {
+                    release(core, &twin.stages);
+                }
+                return Err(error);
+            }
+        };
+        Ok(RenderCompiled {
+            core: Arc::clone(core),
+            pass,
+            stages,
+            fixed,
+            cells: Cells::default(),
+            parts: Parts::default(),
+            named,
+            words,
+            bare,
+            rasterizes_points: pipeline.graphics.writes_point_size
+                || content.class == PrimitiveTopologyClass::Point,
+            interpolates_at_sample: pipeline.graphics.interpolates_at_sample,
+            reads_position_depth: content.reads_position_depth,
+            notes,
+            digest: pipeline.content_digest(),
+            allocated_size: (pipeline.stages.iter())
+                .map(|stage| size_of_val(&*stage.spirv) as u64)
+                .sum(),
+            draws,
+            numbered,
+            constexprs,
+            imageblock_sample,
+            samples,
+            indirect: content.indirect,
+            mesh,
+            id: CONTENT_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            content: content.made_for,
+            twin: OnceLock::new(),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            meeting: Meeting::default(),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            handed: Mutex::default(),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            passes: Mutex::default(),
+        })
+    }
+
+    /// Makes the content's main `VkPipeline`s on the calling thread where they are neither made
+    /// nor being made ([`RenderPipelineState::finish_pipeline`]): the primary class's, then the
+    /// named class's, each counted as made, both tried where the first fails. Err: the first
+    /// make's error, the call counted as failed.
+    fn finish(&self) -> Result<(), Error> {
+        let cells = &self.cells;
+        let primary = (
+            self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+            &cells.primary,
+        );
+        let named = self.named.map(|list| (list, &cells.named));
+        let mut failed = None;
+        for (class, main) in std::iter::once(primary).chain(named) {
+            match main.make_ahead(|| self.make_formed(class, Raster::default(), true)) {
+                Ok(Some(nanos)) => self.core.counters.finished(nanos),
+                Ok(None) => {}
+                Err(error) => failed = failed.or(Some(error)),
+            }
+        }
+        match failed {
+            Some(error) => {
+                self.core.counters.finish_failed();
+                Err(error)
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// The list topology of `topology`'s class, which its `VkPipeline` is made with: a
+    /// post-tessellation vertex function's content draws the patch class alone.
+    fn class(&self, topology: vk::PrimitiveTopology) -> vk::PrimitiveTopology {
+        use vk::PrimitiveTopology as T;
+        match (self.draws.patches, topology) {
+            (true, _) => T::PATCH_LIST,
+            (false, T::LINE_LIST | T::LINE_STRIP) => T::LINE_LIST,
+            (false, T::POINT_LIST) => T::POINT_LIST,
+            (false, _) => T::TRIANGLE_LIST,
+        }
+    }
+
+    /// The content's depth range twin ([`twin`](Self::twin)): `descriptor`, the content's own,
+    /// lowered again for what the content is made for ([`content`](Self::content)) with its
+    /// vertex function folding the viewport's depth range into its position
+    /// (`VariantKey::depth_range_fold`), made by the calling thread where the content holds none,
+    /// counted ([`Metrics::depth_range_twins`](crate::Metrics::depth_range_twins)) and timed as a
+    /// make at encode ([`Metrics::translations_at_encode`](crate::Metrics)).
+    ///
+    /// Err: as [`new_render_pipeline_state`](crate::Device::new_render_pipeline_state); the
+    /// translator's refusal ([`Error::Translation`]) where the function's clip distances and the
+    /// fold's two pass the device's `maxClipDistances` or `maxCombinedClipAndCullDistances`, kept
+    /// with the content, so a later draw answers it again with no lowering.
+    fn depth_range_twin(
+        &self,
+        descriptor: &RenderPipelineDescriptor,
+    ) -> Result<Arc<RenderCompiled>, Error> {
+        let answer = |twin: &Result<Arc<RenderCompiled>, metal2vulkan::error::Error>| match twin {
+            Ok(twin) => Ok(Arc::clone(twin)),
+            Err(error) => Err(Error::translation(error.clone())),
+        };
+        if let Some(twin) = self.twin.get() {
+            return answer(twin);
+        }
+        let core = &self.core;
+        let began = host_time();
+        let made = (|| {
+            let budget = Budget::standard();
+            let lower =
+                |inputs| lowered_content(core, descriptor, &self.content, (true, inputs), &budget);
+            let (lowered, _) = lower(true)?;
+            RenderCompiled::of(core, &lowered, self.content.clone(), &budget, || {
+                Ok(lower(false)?.0)
+            })
+        })();
+        let nanos = host_time().saturating_sub(began);
+        core.counters.render_content_made(nanos);
+        (core.counters).translation_at_encode(nanos);
+        // The translator's refusal is kept; any other error, the device's, is not.
+        let made = match made {
+            Ok(made) => {
+                core.counters.count(Metric::DepthRangeTwins);
+                Ok(Arc::new(made))
+            }
+            Err(Error::Translation { error, .. }) => Err(error),
+            Err(error) => return Err(error),
+        };
+        // A twin another thread made first stands, and this one is dropped.
+        answer(self.twin.get_or_init(|| made))
+    }
+
+    /// Whether the fragment function may read `[[position]]`'s z or w (`reads_position_depth`),
+    /// where a viewport's depth range past `[0, 1]` shows
+    /// ([`RenderCommandEncoder::set_viewport`](crate::RenderCommandEncoder::set_viewport)).
+    pub(crate) fn reads_position_depth(&self) -> bool {
+        self.reads_position_depth
+    }
+
+    /// Whether a draw of points rasterizes them (`rasterizes_points`): else the encoder draws them
+    /// behind an empty scissor, its vertex function run.
+    pub(crate) fn rasterizes_points(&self) -> bool {
+        self.rasterizes_points
+    }
+
+    /// Whether the content's `VkPipeline`s discard every primitive (Metal's rasterization
+    /// disabled): a dynamic state each bind sets.
+    pub(crate) fn discards(&self) -> bool {
+        self.fixed.discard
+    }
+
+    /// The `VkPipeline` of the content for draws of `topology`'s class, a point, line or triangle
+    /// one, or for a post-tessellation vertex function's content the patch one, which the encoder
+    /// draws alone with it, under `raster`, whose fill mode a line or point class does not take:
+    /// one not made yet is made by its first draw, which waits for it, and a draw that meets
+    /// another thread's make of it in flight waits for that make, each a first-use wait
+    /// ([`Metrics::first_use_waits`](crate::Metrics::first_use_waits)), counted as a main
+    /// pipeline's before its `finish_pipeline` made it, as the line or point class's at the
+    /// default raster state, and as a raster state's otherwise. A draw making one waits for no
+    /// make of another. On a device without the feedback loop, of the own inputs form where
+    /// `inputs`, else of the no inputs form (`crate::render_pass`); each make makes both
+    /// ([`make_formed`](Self::make_formed)).
+    ///
+    /// Err: [`Gap::Draw`] of [`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)
+    /// where `raster` sets sample positions and the fragment module interpolates at a sample;
+    /// [`Error::Vulkan`] where the pipeline cannot be made.
+    pub(crate) fn pipeline(
+        &self,
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+        words: bool,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        use vk::PrimitiveTopology as T;
+        if raster.positions && self.interpolates_at_sample {
+            return Err(Error::Unsupported(Gap::Draw {
+                kind: crate::DrawKind::SamplePositions,
+            }));
+        }
+        let class = self.class(topology);
+        let polygons = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST);
+        let raster = Raster {
+            clamp: raster.clamp,
+            lines: raster.lines && polygons,
+            positions: raster.positions,
+        };
+        let inputs = inputs || self.bare.is_none();
+        let (cells, word_cells) = self.cells_of(inputs);
+        let plain = self.found(cells, (class, raster), || {
+            self.make_formed(class, raster, inputs)
+        })?;
+        match (words, word_cells) {
+            (true, Some(word_cells)) => self.found(word_cells, (class, raster), || {
+                self.make_twin(class, raster, inputs)
+            }),
+            _ => Ok(plain),
+        }
+    }
+
+    /// The cells of the content's `VkPipeline`s of the own inputs form where `inputs`, else of
+    /// the no inputs form ([`Bare`]), and of its words twin's of the form, where it has a twin.
+    fn cells_of(&self, inputs: bool) -> (&Cells, Option<&Cells>) {
+        match (&self.bare, inputs) {
+            (Some(bare), false) => (&bare.cells, self.words.as_ref().map(|_| &bare.word_cells)),
+            _ => (&self.cells, self.words.as_ref().map(|twin| &twin.cells)),
+        }
+    }
+
+    /// The stage modules of the own inputs form where `inputs`, else of the no inputs form, and of
+    /// the words twin where `words`.
+    fn stages_of(&self, inputs: bool, words: bool) -> &[Module] {
+        let own = match (words, &self.words) {
+            (true, Some(twin)) => &twin.stages,
+            _ => &self.stages,
+        };
+        match (&self.bare, inputs) {
+            (Some(bare), false) => match &bare.modules {
+                Some((plain, twin)) => match words {
+                    true => twin,
+                    false => plain,
+                },
+                None => own,
+            },
+            _ => own,
+        }
+    }
+
+    /// The colour blend attachment states of the own inputs form where `inputs`, else of the no
+    /// inputs form ([`Bare::blends`], falling back to [`Fixed::blends`] where the bare form
+    /// shares the own inputs form's blend state).
+    fn blends_of(&self, inputs: bool) -> &[vk::PipelineColorBlendAttachmentState] {
+        match (&self.bare, inputs) {
+            (Some(bare), false) => bare.blends.as_deref().unwrap_or(&self.fixed.blends),
+            _ => &self.fixed.blends,
+        }
+    }
+
+    /// Whether a draw with `tables` bound runs the words twin: where a stage declares
+    /// `SpecKey::TexelBufferWords`, a texture buffer held as words bound at a texture buffer slot
+    /// a function declares, or, where one reaches a texture buffer through a handle, a live texture
+    /// buffer held as words on the device
+    /// ([`Gauges::word_texture_buffers`](crate::Gauges::word_texture_buffers)). `held` answers
+    /// whether a function's slot holds such a texture.
+    pub(crate) fn binds_words(&self, held: impl Fn(usize, u32) -> bool) -> bool {
+        let Some(twin) = &self.words else {
+            return false;
+        };
+        (self.draws.texel_buffers.iter()).any(|&(table, slot)| held(table, slot))
+            || twin.handles && self.core.counters.live(Gauge::WordTextureBuffers) > 0
+    }
+
+    /// The `VkPipeline` of `cells` for `class` under `raster`, made by `make` where it is not, by
+    /// [`Main::pipeline`]: a main one's cell, or another's ([`Cells::later`]), made by the first
+    /// draw that takes it, a first-use wait, as [`RenderCompiled::pipeline`] counts them.
+    fn found(
+        &self,
+        cells: &Cells,
+        (class, raster): (vk::PrimitiveTopology, Raster),
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<vk::Pipeline, Error> {
+        use vk::PrimitiveTopology as T;
+        let polygons = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST);
+        let counters = &self.core.counters;
+        if polygons && raster == Raster::default() {
+            return (cells.primary).pipeline(counters, FirstUse::Unfinished, make);
+        }
+        if self.named == Some(class) && raster == Raster::default() {
+            return (cells.named).pipeline(counters, FirstUse::Unfinished, make);
+        }
+        let site = match (class, raster == Raster::default()) {
+            (T::LINE_LIST, true) => FirstUse::Lines,
+            (T::POINT_LIST, true) => FirstUse::Points,
+            _ => FirstUse::Raster,
+        };
+        cells
+            .later_cell(class, raster)
+            .pipeline(counters, site, make)
+    }
+
+    /// For the device tests: [`pipeline`](Self::pipeline) for a draw of `topology` at the default
+    /// raster state that binds no texture buffer held as words, which runs `during` in its make,
+    /// where it makes one, before the driver's create.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn pipeline_during(
+        &self,
+        topology: vk::PrimitiveTopology,
+        during: impl FnOnce(),
+    ) -> Result<vk::Pipeline, Error> {
+        let class = self.class(topology);
+        self.found(&self.cells, (class, Raster::default()), || {
+            during();
+            self.make_formed(class, Raster::default(), true)
+        })
+    }
+
+    /// The plain `VkPipeline` of `class` under `raster`, and, where the content has a words twin,
+    /// the twin's of the same class and raster state in the same make, kept in its cells: a draw
+    /// that binds a texture buffer held as words then makes nothing its plain pipeline's draw
+    /// would not. The twin's make is counted
+    /// ([`Metrics::word_pipelines_created`](crate::Metrics::word_pipelines_created)); where it
+    /// fails, the plain one is given back and the error answered.
+    fn make_twinned(
+        &self,
+        class: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        let plain = self.make(false, class, raster, inputs)?;
+        let (_, Some(cells)) = self.cells_of(inputs) else {
+            return Ok(plain);
+        };
+        let make = || self.make_twin(class, raster, inputs);
+        match self.ahead(cells, (class, raster), make) {
+            Ok(()) => Ok(plain),
+            Err(error) => {
+                (self.core.reaper).give(Job::Free(Free::Pipeline(plain)));
+                Err(error)
+            }
+        }
+    }
+
+    /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
+    /// the feedback loop, of the other form in the same make, kept in its cells: so a draw of a
+    /// pass of either form makes nothing a draw of the other would not, and a state's
+    /// `finish_pipeline` makes both forms' main `VkPipeline`s. The two forms' makes share nothing
+    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so the
+    /// other form's runs on one helper thread that lives only for this make, beside this form's
+    /// on the calling thread, and the make takes as long as the longer of the two. Where the
+    /// helper cannot start, the calling thread makes the other form after its own. Where the
+    /// other's fails, this form's is given back and the error answered; where this form's fails,
+    /// the other's stays in its cell.
+    fn make_formed(
+        &self,
+        class: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        if self.bare.is_none() {
+            return self.make_twinned(class, raster, inputs);
+        }
+        let (cells, _) = self.cells_of(!inputs);
+        let other = || {
+            let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
+            self.ahead(cells, (class, raster), make)
+        };
+        let (made, other) = std::thread::scope(|scope| {
+            let helper =
+                (std::thread::Builder::new().name("m2v-form".into())).spawn_scoped(scope, other);
+            let made = self.formed(|| self.make_twinned(class, raster, inputs));
+            let other = match helper {
+                Ok(helper) => {
+                    (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                }
+                Err(_) => other(),
+            };
+            (made, other)
+        });
+        match (made, other) {
+            (Ok(made), Ok(())) => Ok(made),
+            (Ok(made), Err(error)) => {
+                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
+                Err(error)
+            }
+            (Err(error), _) => Err(error),
+        }
+    }
+
+    /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
+    /// device tests met by the other form's where the content's `Meeting` is held.
+    fn formed<T>(&self, make: impl FnOnce() -> T) -> T {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        self.meeting.arrive();
+        let made = make();
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        self.meeting.leave();
+        made
+    }
+
+    /// Makes the `VkPipeline` of `cells` for `class` under `raster` with `make` where it is
+    /// neither made nor being made ([`Main::make_ahead`]): a main one's cell, or another's
+    /// ([`Cells::later`]).
+    fn ahead(
+        &self,
+        cells: &Cells,
+        (class, raster): (vk::PrimitiveTopology, Raster),
+        make: impl FnOnce() -> Result<vk::Pipeline, Error>,
+    ) -> Result<(), Error> {
+        match (class, raster == Raster::default()) {
+            (vk::PrimitiveTopology::TRIANGLE_LIST | vk::PrimitiveTopology::PATCH_LIST, true) => {
+                cells.primary.make_ahead(make).map(drop)
+            }
+            (class, true) if self.named == Some(class) => cells.named.make_ahead(make).map(drop),
+            _ => cells.later_cell(class, raster).make_ahead(make).map(drop),
+        }
+    }
+
+    /// Whether the content's `VkPipeline`s render into `pass`'s attachments: its colour formats are
+    /// the pass's colour attachments', by index, an absent one where the pass has none, and its
+    /// second planes' the pass's (`Pass::planes`), its depth and stencil formats the pass's depth
+    /// and stencil attachments', or none without one, and its raster sample count the
+    /// attachments'. Its colours and second planes are one slice of the pass's
+    /// (`Pass::formats`), compared whole, as each set of a state asks.
+    pub(crate) fn renders_into(&self, pass: &Pass) -> bool {
+        let fixed = &self.fixed;
+        let format = |t: Option<&crate::pass::Target>| {
+            t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
+        };
+        fixed.colors.as_slice() == pass.formats.as_slice()
+            && fixed.depth == format(pass.depth.as_ref())
+            && fixed.stencil == format(pass.stencil.as_ref())
+            && fixed.samples == pass.samples
+    }
+
+    /// The colours of the content `pass` has no attachment for, one bit an index, where the
+    /// content renders into the pass but for them and each lies past the pass's last colour
+    /// attachment: its colour formats up to the pass's last colour attachment are the pass's, its
+    /// depth and stencil formats and its raster sample count too, and it names a colour past
+    /// them. `None` otherwise, a colour it names before the pass's last colour attachment that the
+    /// pass leaves unset among them: there plain Metal writes the next colour's value into the
+    /// attachment after the unset one (`pass-pipeline-color-unattached-between`, an Apple M3 Max
+    /// under macOS 27.0.1), a draw [`DrawKind::AttachmentFormats`] refuses.
+    ///
+    /// [`DrawKind::AttachmentFormats`]: crate::DrawKind::AttachmentFormats
+    pub(crate) fn lacked_past(&self, pass: &Pass) -> Option<u8> {
+        let fixed = &self.fixed;
+        let format = |t: Option<&crate::pass::Target>| {
+            t.map_or(vk::Format::UNDEFINED, |t| t.attachment.format)
+        };
+        // Its second planes lie past its colours, as the pass's do: the content of the lacked
+        // colours unset places its own (`RenderPipelineState::for_pass`), which `renders_into`
+        // checks.
+        let colors = &fixed.colors[..fixed.colors.len() - fixed.planes];
+        let (within, past) = colors.split_at_checked(pass.colors.len())?;
+        let renders = (within.iter().zip(&pass.colors)).all(|(&f, t)| f == format(t.as_ref()))
+            && fixed.depth == format(pass.depth.as_ref())
+            && fixed.stencil == format(pass.stencil.as_ref())
+            && fixed.samples == pass.samples;
+        let lacked = (past.iter().enumerate())
+            .filter(|(_, &f)| f != vk::Format::UNDEFINED)
+            .fold(0u8, |bits, (at, _)| bits | 1 << (pass.colors.len() + at));
+        (renders && lacked != 0).then_some(lacked)
+    }
+
+    /// The colours the content's fragment function fetches (`[[color(n)]]`) whose attachment in
+    /// `pass` is a 2D array texture, a multisampled one included, bit `i` colour `i`: those its
+    /// content for the pass fetches through elements holding 2D array views
+    /// ([`RenderPipelineState::for_pass`]). 0 for a content that fetches none.
+    pub(crate) fn arrayed_fetches(&self, pass: &Pass) -> u8 {
+        (self.draws.fetched.iter())
+            .filter(|&&color| {
+                (pass.colors.get(color as usize))
+                    .and_then(Option::as_ref)
+                    .is_some_and(|target| {
+                        matches!(
+                            target.texture.descriptor().texture_type,
+                            crate::TextureType::Type2DArray
+                                | crate::TextureType::Type2DMultisampleArray
+                        )
+                    })
+            })
+            .fold(0, |bits, &color| bits | 1 << color)
+    }
+
+    /// The words twin's `VkPipeline` of `class` under `raster`, counted live and made
+    /// ([`Metrics::word_pipelines_created`](crate::Metrics::word_pipelines_created)).
+    fn make_twin(
+        &self,
+        class: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        let began = host_time();
+        let made = self.make(true, class, raster, inputs)?;
+        self.core
+            .counters
+            .word_pipeline(host_time().saturating_sub(began));
+        self.core.counters.rise(Gauge::WordPipelines);
+        Ok(made)
+    }
+
+    /// A `VkPipeline` of the content's plain or words twin's modules (`words`) of the own inputs
+    /// form where `inputs`, else of the no inputs form ([`stages_of`](Self::stages_of)), for
+    /// draws of the class of `topology`, a list topology, under `raster`. On a device with
+    /// graphics pipeline libraries (`Core::pipeline_libraries`) it is a link of the content's
+    /// front and back libraries of what it takes ([`Part`]), with no link-time optimization,
+    /// counted ([`Metrics::pipelines_linked`](crate::Metrics::pipelines_linked)): each library
+    /// is made by the first make that takes it, and waited for where another thread's make of it
+    /// is in flight, and one made before the other's make or the link failed is kept for the
+    /// next make. So the first draw of another class makes that class's front, which compiles the
+    /// vertex stage alone, and a link. Elsewhere it is one whole `VkPipeline`.
+    fn make(
+        &self,
+        words: bool,
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let stages = self.stages_of(inputs, words);
+        if !self.core.pipeline_libraries {
+            return self.create(stages, topology, raster, inputs, L::empty());
+        }
+        let fragment = self.fragment();
+        let front = Part::Front {
+            words,
+            inputs,
+            topology,
+            raster: Raster {
+                positions: raster.positions && !fragment,
+                ..raster
+            },
+        };
+        let back = Part::Back {
+            words: words && fragment,
+            inputs,
+            positions: raster.positions,
+        };
+        let mut libraries = [vk::Pipeline::null(); 2];
+        for (library, part) in libraries.iter_mut().zip([front, back]) {
+            let mut made = false;
+            *library = (self.parts.cell(part)).waited(|| {
+                made = true;
+                self.library(part)
+            })?;
+            if !made {
+                self.core.counters.library_found(part.counted());
+            }
+        }
+        self.link(&libraries, inputs)
+    }
+
+    /// Whether the content has a fragment function's stage.
+    fn fragment(&self) -> bool {
+        (self.stages.iter()).any(|stage| stage.stage == vk::ShaderStageFlags::FRAGMENT)
+    }
+
+    /// The library of `part`, counted made, by its part with its time, and live
+    /// ([`Metrics::libraries_made`](crate::Metrics::libraries_made),
+    /// [`Metrics::front_libraries_made`](crate::Metrics::front_libraries_made),
+    /// [`Metrics::back_libraries_made`](crate::Metrics::back_libraries_made),
+    /// [`Gauges::libraries`](crate::Gauges::libraries)).
+    fn library(&self, part: Part) -> Result<vk::Pipeline, Error> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let fragment = self.fragment();
+        let (words, inputs, topology, raster, subset) = match part {
+            Part::Front {
+                words,
+                inputs,
+                topology,
+                raster,
+            } => {
+                let input = match self.mesh {
+                    Some(_) => L::empty(),
+                    None => L::VERTEX_INPUT_INTERFACE,
+                };
+                let shaders = match fragment {
+                    true => L::PRE_RASTERIZATION_SHADERS,
+                    false => L::PRE_RASTERIZATION_SHADERS | L::FRAGMENT_SHADER,
+                };
+                (words, inputs, topology, raster, input | shaders)
+            }
+            Part::Back {
+                words,
+                inputs,
+                positions,
+            } => {
+                let subset = match fragment {
+                    true => L::FRAGMENT_SHADER | L::FRAGMENT_OUTPUT_INTERFACE,
+                    false => L::FRAGMENT_OUTPUT_INTERFACE,
+                };
+                let raster = Raster {
+                    positions,
+                    ..Raster::default()
+                };
+                // A back takes no input assembly: the class is any.
+                let class = vk::PrimitiveTopology::TRIANGLE_LIST;
+                (words, inputs, class, raster, subset)
+            }
+        };
+        let stages = self.stages_of(inputs, words);
+        let began = host_time();
+        let library = self.create(stages, topology, raster, inputs, subset)?;
+        let counters = &self.core.counters;
+        counters.library_made(part.counted(), host_time().saturating_sub(began));
+        counters.count(Metric::LibrariesMade);
+        counters.rise(Gauge::Libraries);
+        Ok(library)
+    }
+
+    /// The `VkPipeline` linked from `libraries`, a front and a back of the form (`inputs`), with
+    /// no link-time optimization: a fast link where the device answers
+    /// `graphicsPipelineLibraryFastLinking`, which the form requires
+    /// (`floor::Capabilities::pipeline_libraries`). On a device without the feedback loop it
+    /// names the render pass object and subpass its libraries were made against, the environment
+    /// it is used in. A link sets no state subset of its own, so the matching rules of a
+    /// pipeline that sets one (`VUID-VkGraphicsPipelineCreateInfo-renderpass-06624`, `-06625`) do
+    /// not bind it; named, its create is valid also where
+    /// `VUID-VkGraphicsPipelineCreateInfo-renderPass-09652` is read to bind a link with a null
+    /// render pass whose libraries' fragment shader reads an input attachment.
+    fn link(&self, libraries: &[vk::Pipeline], inputs: bool) -> Result<vk::Pipeline, Error> {
+        let core = &self.core;
+        let mut linked = vk::PipelineLibraryCreateInfoKHR::default().libraries(libraries);
+        let mut info = vk::GraphicsPipelineCreateInfo::default()
+            .push_next(&mut linked)
+            .layout(self.layout(inputs));
+        if let (Some(pass), _) = self.form(inputs) {
+            info = info.render_pass(pass.handle()).subpass(pass.subpass());
+        }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        lock(&self.handed).push(vk::ShaderStageFlags::empty());
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        lock(&self.passes).push(PipelineCall {
+            inputs,
+            linked: true,
+            pass: info.render_pass,
+            ordered: self.form(inputs).0.is_some_and(|pass| pass.ordered),
+            ordered_blend: false,
+        });
+        let began = host_time();
+        let pipeline = made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+            // SAFETY: the libraries are the content's, live, of one form, its layout and render
+            // pass, and together hold every state subset once.
+            unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+        })?;
+        core.counters.link(host_time().saturating_sub(began));
+        core.counters.count(Metric::PipelinesLinked);
+        Ok(pipeline)
+    }
+
+    /// The render pass object a `VkPipeline` of the own inputs form (`inputs`) or of the no inputs
+    /// form is made against, `None` for dynamic rendering, and whether its layout reads input
+    /// attachments.
+    fn form(&self, inputs: bool) -> (Option<&Arc<crate::render_pass::Object>>, bool) {
+        match (&self.bare, inputs) {
+            (Some(bare), false) => (Some(&bare.pass), false),
+            _ => (self.pass.as_ref(), self.draws.inputs),
+        }
+    }
+
+    /// The pipeline layout of a `VkPipeline` of the form (`inputs`).
+    fn layout(&self, inputs: bool) -> vk::PipelineLayout {
+        let (_, reads_inputs) = self.form(inputs);
+        self.core.pipeline_layout((self.draws.planes, reads_inputs))
+    }
+
+    /// A `VkPipeline` of `stages` for draws of the class of `topology`, a list topology, under
+    /// `raster`, made through the device's pipeline data, rendering dynamically into the
+    /// descriptor's attachment formats, or, on a device without the feedback loop, against the
+    /// render pass object of the own inputs form where `inputs`, else of the no inputs form:
+    /// whole where `subset` is empty, counted as made, and otherwise the library of `subset`, of
+    /// the stages it takes, with every state the content's `VkPipeline`s take, each library
+    /// reading its own subset's. A draw sets its own topology within the class as dynamic state.
+    /// A patch list takes the translator's control points per patch.
+    fn create(
+        &self,
+        stages: &[Module],
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+        subset: vk::GraphicsPipelineLibraryFlagsEXT,
+    ) -> Result<vk::Pipeline, Error> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let core = &self.core;
+        let fixed = &self.fixed;
+        // A stage at the subgroup size the translator pins, as a kernel's is: one it pins none for
+        // runs at the device's own size.
+        let mut subgroups = subgroup_sizes(stages);
+        // A library takes the stages of its subset alone.
+        let stages: Vec<_> = (stage_infos(stages, &mut subgroups).into_iter())
+            .filter(|info| {
+                let fragment = info.stage == vk::ShaderStageFlags::FRAGMENT;
+                subset.is_empty()
+                    || fragment && subset.contains(L::FRAGMENT_SHADER)
+                    || !fragment && subset.contains(L::PRE_RASTERIZATION_SHADERS)
+            })
+            .collect();
+        let mut divided = vk::PipelineVertexInputDivisorStateCreateInfoKHR::default()
+            .vertex_binding_divisors(&fixed.divisors);
+        let mut vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(&fixed.bindings)
+            .vertex_attribute_descriptions(&fixed.attributes);
+        // The divisor structure has at least one divisor where it is chained.
+        if !fixed.divisors.is_empty() {
+            vertex_input = vertex_input.push_next(&mut divided);
+        }
+        let input_assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(topology);
+        let tessellation = vk::PipelineTessellationStateCreateInfo::default()
+            .patch_control_points(fixed.patch_control_points);
+        // The draw sets its viewports and scissors with their count (`VIEWPORT_WITH_COUNT`).
+        let viewport = vk::PipelineViewportStateCreateInfo::default();
+        // `Clamp` keeps what lies past the near and far planes and clamps its depth to the
+        // viewport's range, as Vulkan's depth clamp does (`depthClamp`, Floor); `Lines` draws each
+        // triangle's edges as lines 1 pixel wide (`fillModeNonSolid`, which the encoder asks of
+        // the device before it sets the mode).
+        let polygon_mode = match raster.lines {
+            true => vk::PolygonMode::LINE,
+            false => vk::PolygonMode::FILL,
+        };
+        // A content that folds the depth range clips by its clip distances, and clamps its depth
+        // to the viewport's `[0, 1]` (`Fixed::fold`), under the `Clip` mode alone (the encoder).
+        let mut rasterization = vk::PipelineRasterizationStateCreateInfo::default()
+            .depth_clamp_enable(raster.clamp || fixed.fold)
+            .polygon_mode(polygon_mode)
+            .rasterizer_discard_enable(fixed.discard)
+            .line_width(1.0);
+        // Lines, of the line class or a triangle's edges under `Lines`, draw by Bresenham's rule,
+        // Metal's (`bresenhamLines`, Floor), except under alpha to coverage or alpha to one, which
+        // Vulkan's Bresenham mode does not take
+        // (`VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`; the runtime enables no
+        // sample shading, the third it names): such a state draws its lines by the device's
+        // default rule (`lines_by_device_rule`). Either way a draw of lines records
+        // `RenderCommandEncoder::LINE_NOTE`.
+        let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
+            .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
+        let draws_lines = topology == vk::PrimitiveTopology::LINE_LIST || raster.lines;
+        if draws_lines && !lines_by_device_rule(fixed) {
+            rasterization = rasterization.push_next(&mut line);
+        }
+        // The private sample mask, which the translator states (`GraphicsState::sample_mask`)
+        // where Vulkan's mask keeps the samples Metal's keeps. Its one word is the first 32
+        // samples'; Vulkan's
+        // `pSampleMask` "has a length equal to ⌈rasterizationSamples / 32⌉ words", and a second
+        // keeps every sample past them.
+        let words = fixed.sample_mask.map(|mask| [mask, u32::MAX]);
+        let count = fixed.samples.as_raw().div_ceil(32) as usize;
+        let mut multisample = vk::PipelineMultisampleStateCreateInfo::default()
+            .rasterization_samples(fixed.samples)
+            .alpha_to_coverage_enable(fixed.alpha_to_coverage)
+            .alpha_to_one_enable(fixed.alpha_to_one);
+        if let Some(words) = &words {
+            multisample = multisample.sample_mask(&words[..count.min(words.len())]);
+        }
+        // A pass's own positions: the locations are dynamic state, so the ones given here, each
+        // sample at the pixel's centre, are ignored, and the structure is valid all the same (the
+        // pass's count is one of the device's `sampleLocationSampleCounts`, `crate::positions`).
+        let centre = vk::SampleLocationEXT { x: 0.5, y: 0.5 };
+        let centres = vec![centre; fixed.samples.as_raw() as usize];
+        let mut locations = vk::PipelineSampleLocationsStateCreateInfoEXT::default()
+            .sample_locations_enable(true)
+            .sample_locations_info(
+                vk::SampleLocationsInfoEXT::default()
+                    .sample_locations_per_pixel(fixed.samples)
+                    .sample_location_grid_size(vk::Extent2D {
+                        width: 1,
+                        height: 1,
+                    })
+                    .sample_locations(&centres),
+            );
+        if raster.positions {
+            multisample = multisample.push_next(&mut locations);
+        }
+        let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
+        let mut blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(self.blends_of(inputs));
+        if let Some(op) = fixed.logic_op {
+            blend = blend.logic_op_enable(true).logic_op(op);
+        }
+        // A state without rasterization takes its discard as dynamic state, which the encoder sets
+        // at each bind: a static discard would leave the fragment shader and output state out of
+        // the pipeline, its attachment formats and the dynamic depth, stencil and blend state above
+        // with them, which every draw records and its pass renders into.
+        // A mesh pipeline has no primitive topology or restart to set: its mesh stage states its
+        // primitives (`VUID-VkGraphicsPipelineCreateInfo-pDynamicStates-07065` and `-07066`).
+        let mesh = self.mesh.is_some();
+        let assembled = |state: &vk::DynamicState| {
+            !(mesh
+                && matches!(
+                    *state,
+                    vk::DynamicState::PRIMITIVE_TOPOLOGY
+                        | vk::DynamicState::PRIMITIVE_RESTART_ENABLE
+                ))
+        };
+        // Where device creation enabled the attachment feedback loop, its enable: each draw sets
+        // the colour aspect where it reads an attachment through the loop, none elsewhere
+        // (`crate::render_encoder`), so a pipeline takes no create flag of the loop's.
+        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(assembled))
+            .chain(
+                fixed
+                    .discard
+                    .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
+            )
+            .chain(
+                core.feedback_loop
+                    .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
+            )
+            .chain(
+                raster
+                    .positions
+                    .then_some(vk::DynamicState::SAMPLE_LOCATIONS_EXT),
+            )
+            .chain(
+                fixed
+                    .strides
+                    .then_some(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE),
+            )
+            .collect();
+        let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
+        let mut rendering = vk::PipelineRenderingCreateInfo::default()
+            .color_attachment_formats(&fixed.colors)
+            .depth_attachment_format(fixed.depth)
+            .stencil_attachment_format(fixed.stencil);
+        let mut info = vk::GraphicsPipelineCreateInfo::default();
+        // Against the render pass object of its formats where the device renders through them, else
+        // for dynamic rendering of its formats.
+        let (pass, reads_inputs) = self.form(inputs);
+        info = match pass {
+            Some(pass) => {
+                // A pipeline that reads input attachments, in a subpass that orders their reads
+                // within a draw (`render_pass::Object::ordered`), takes the blend flag that orders
+                // its reads after the colour writes of every earlier fragment at its pixel, its own
+                // draw's included. Any other takes none, in an ordered subpass too: the flag needs
+                // the subpass's flag (`VUID-VkGraphicsPipelineCreateInfo-renderPass-09527`), the
+                // feature
+                // (`VUID-VkPipelineColorBlendStateCreateInfo-rasterizationOrderColorAttachmentAccess-06465`)
+                // and a render pass object (`VUID-VkGraphicsPipelineCreateInfo-flags-06482`), but
+                // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
+                // with" it); and the second scope of the flag's dependency is the input attachment
+                // reads of its own pipeline's fragments, so a pipeline that reads none gains
+                // nothing by it.
+                if pass.ordered && reads_inputs {
+                    blend = blend.flags(
+                        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+                    );
+                }
+                info.render_pass(pass.handle()).subpass(pass.subpass())
+            }
+            None => info.push_next(&mut rendering),
+        };
+        let mut info = info
+            .stages(&stages)
+            .viewport_state(&viewport)
+            .rasterization_state(&rasterization)
+            .multisample_state(&multisample)
+            .depth_stencil_state(&depth_stencil)
+            .color_blend_state(&blend)
+            .dynamic_state(&dynamic_states)
+            .layout(self.layout(inputs));
+        // A mesh pipeline takes neither: Vulkan ignores both for one with a mesh stage.
+        if !mesh {
+            info = (info.vertex_input_state(&vertex_input)).input_assembly_state(&input_assembly);
+        }
+        if topology == vk::PrimitiveTopology::PATCH_LIST {
+            info = info.tessellation_state(&tessellation);
+        }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        lock(&self.handed).push(
+            (stages.iter()).fold(vk::ShaderStageFlags::empty(), |all, info| all | info.stage),
+        );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        lock(&self.passes).push(PipelineCall {
+            inputs,
+            linked: false,
+            pass: info.render_pass,
+            ordered: pass.is_some_and(|pass| pass.ordered),
+            ordered_blend: (blend.flags).contains(
+                vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
+            ),
+        });
+        // What the driver is asked to compile, said where it fails, or for every pipeline where
+        // the modules' words are kept (`M2V_DUMP_SPIRV`, a directory).
+        let described = || {
+            use ash::vk::Handle as _;
+            let modules: Vec<String> = (stages.iter())
+                .map(|s| format!("{:x}:{:#x}", s.module.as_raw(), s.stage.as_raw()))
+                .collect();
+            let colors: Vec<i32> = fixed.colors.iter().map(|f| f.as_raw()).collect();
+            format!(
+                "modules {modules:?} colors {colors:?} depth {} stencil {} samples {} topology {} pass {} inputs {reads_inputs}",
+                fixed.depth.as_raw(),
+                fixed.stencil.as_raw(),
+                fixed.samples.as_raw(),
+                topology.as_raw(),
+                pass.is_some(),
+            )
+        };
+        let kept = std::env::var_os("M2V_DUMP_SPIRV").is_some();
+        if kept {
+            eprintln!("metal2vulkan: pipeline: {}", described());
+        }
+        let made = if subset.is_empty() {
+            made_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+                // SAFETY: the modules, the layout and the cache are the device's; each module
+                // holds its constants fixed; the formats are the attachments' the translator maps
+                // for the device, for the features device creation enabled.
+                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+            })
+        } else {
+            let mut library = vk::GraphicsPipelineLibraryCreateInfoEXT::default().flags(subset);
+            let info = (info.flags(vk::PipelineCreateFlags::LIBRARY_KHR)).push_next(&mut library);
+            created_through_cache(core, "vkCreateGraphicsPipelines", |cache| {
+                // SAFETY: as for a whole pipeline; device creation enabled graphics pipeline
+                // libraries (`Core::pipeline_libraries`), whose subset this is.
+                unsafe { core.device.create_graphics_pipelines(cache, &[info], None) }
+            })
+        };
+        if made.is_err() {
+            eprintln!("metal2vulkan: pipeline not made: {}", described());
+        }
+        made
+    }
+}
+
+/// The module of `stage`, its specialization constants fixed at the content's values: the
+/// descriptor's raster `samples`, `SpecKey::TexelBufferWords` true for the words twin
+/// (`words`), and a mesh state's object and mesh workgroups (`mesh`): each that many threads in
+/// one row (`ObjectLocalSize` and `ObjectFlatLocalSize`, `LocalSize` and `FlatLocalSize`), the
+/// object function's grid read from its region (`ObjectMultiRegion` 1) and the mesh function's
+/// from the grid its task stage launches (`MultiRegion` 0), so the driver is handed no
+/// specialization, as a kernel's module is.
+///
+/// Err: [`RenderPipelineKind::Specialization`] for a constant a draw does not set, a
+/// threadgroup memory length of an object or mesh function among them;
+/// [`RenderPipelineKind::SynthesizedStages`] for an entry point a C string cannot name; the
+/// translator's error of the specialization; [`Error::Vulkan`] where the module's create fails.
+fn stage_module(
+    core: &Core,
+    stage: &metal2vulkan::pipeline::StageModule,
+    (samples, mesh): (u32, Option<MeshThreads>),
+    words: bool,
+) -> Result<Module, Error> {
+    let [object, threads] = mesh.map_or([0; 2], |mesh| mesh.workgroups);
+    let mut values = Vec::new();
+    for constant in &stage.specialization.constants {
+        let value: u32 = match (constant.key, constant.size) {
+            (SpecKey::SampleCount, 4) => samples,
+            (SpecKey::AmplificationCount, 4) => 1,
+            (SpecKey::TexelBufferWords { .. }, 4) => u32::from(words),
+            (SpecKey::ObjectLocalSize(Axis::X) | SpecKey::ObjectFlatLocalSize, 4) if object > 0 => {
+                object
+            }
+            (SpecKey::ObjectLocalSize(_), 4) if object > 0 => 1,
+            (SpecKey::ObjectMultiRegion, 4) if object > 0 => 1,
+            (SpecKey::LocalSize(Axis::X) | SpecKey::FlatLocalSize, 4) if threads > 0 => threads,
+            (SpecKey::LocalSize(_), 4) if threads > 0 => 1,
+            (SpecKey::MultiRegion, 4) if threads > 0 => 0,
+            _ => {
+                return Err(Error::Unsupported(Gap::RenderPipeline {
+                    kind: RenderPipelineKind::Specialization,
+                }));
+            }
+        };
+        values.push((constant.id, u64::from(value)));
+    }
+    let words = specialize(&stage.spirv, &values).map_err(Error::translation)?;
+    // The translator's entry points hold no NUL; one that did would name no entry point.
+    let Ok(entry) = CString::new(stage.entry_point.as_str()) else {
+        return Err(Error::Unsupported(Gap::RenderPipeline {
+            kind: RenderPipelineKind::SynthesizedStages,
+        }));
+    };
+    let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
+    let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
+    let info = vk::ShaderModuleCreateInfo::default().code(&words);
+    // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where the
+    // translator's are, for the features device creation enabled.
+    let module = unsafe { core.device.create_shader_module(&info, None) }
+        .map_err(Error::vulkan("vkCreateShaderModule"))?;
+    // The module's words, by its handle, where a directory is named to keep them in.
+    if let Some(dir) = std::env::var_os("M2V_DUMP_SPIRV") {
+        use ash::vk::Handle as _;
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let name = format!("{:x}.spv", module.as_raw());
+        let _ = std::fs::write(std::path::Path::new(&dir).join(name), bytes);
+    }
+    Ok(Module {
+        module,
+        entry,
+        stage: kind,
+        flags,
+        subgroup_size: stage.required_subgroup_size,
+    })
+}
+
+/// Gives `stages`' modules to the reaper: a creation that failed after making them.
+fn release(core: &Core, stages: &[Module]) {
+    for stage in stages {
+        core.reaper
+            .give(Job::Free(Free::ShaderModule(stage.module)));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The calls of [`RenderPipelineState::for_pass`] on this thread, each of which takes the
+    /// translator's key of a descriptor and a lookup of the device's map of contents, which a test
+    /// reads.
+    pub(crate) static FOR_PASS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+impl RenderPipelineState {
+    /// The state of this state's content for `pass`: of its descriptor with the colours of
+    /// `lacked` (one bit an index) unset, for a pass that has no attachment for them
+    /// ([`RenderCompiled::lacked_past`]), the fragment function storing those colours nowhere as
+    /// for any descriptor that leaves them unset; and with the colours of `arrays` (one bit an
+    /// index) fetched through elements holding 2D array views, at their layer 0, for a pass whose
+    /// attachments of those colours are 2D array textures ([`RenderCompiled::arrayed_fetches`]),
+    /// as `LoweringInputs::arrayed_fetches` lowers them. A content of its own, which this state
+    /// keeps among the last two it took (`taken`), taking it again with no key of the
+    /// descriptor and no lookup; else the device's map of contents holds it as any content, and
+    /// the calling thread makes it where the device holds none, its functions lowered again. Its samplers are numbered at this state's
+    /// indices; its `VkPipeline` is made by the first draw (a first-use wait,
+    /// `Metrics::first_use_unfinished_waits`).
+    ///
+    /// Err: as [`new_render_pipeline_state`](crate::Device::new_render_pipeline_state);
+    /// [`DrawKind::AttachmentFormats`](crate::DrawKind::AttachmentFormats) where that content
+    /// numbers other samplers or does not render into `pass`.
+    pub(crate) fn for_pass(
+        &self,
+        device: &crate::Device,
+        (lacked, arrays): (u8, u8),
+        pass: &Pass,
+    ) -> Result<RenderPipelineState, Error> {
+        #[cfg(test)]
+        FOR_PASS.with(|calls| calls.set(calls.get() + 1));
+        let refused = || {
+            Error::Unsupported(Gap::Draw {
+                kind: crate::DrawKind::AttachmentFormats,
+            })
+        };
+        // A mesh state's content draws only the pass its attachments are.
+        let Some(descriptor) = &self.inner.descriptor else {
+            return Err(refused());
+        };
+        let taken = Taken::Pass(lacked, arrays);
+        let found = lock(&self.inner.taken).find(|k| *k == taken);
+        let state = match found {
+            Some(state) => state,
+            None => {
+                let mut descriptor = descriptor.clone();
+                for (at, color) in descriptor.color_attachments.iter_mut().enumerate() {
+                    if lacked & 1 << at != 0 {
+                        *color = None;
+                    }
+                }
+                let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+                let state = device.render_pipeline_state(
+                    &descriptor,
+                    (arrays, 0, &Aliases::default(), Chroma::default(), true),
+                    |samplers| match samplers == numbered.0.as_slice() {
+                        true => Ok(numbered.1.clone()),
+                        false => Err(refused()),
+                    },
+                )?;
+                let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+                state
+            }
+        };
+        match state.inner.compiled.renders_into(pass) {
+            true => Ok(state),
+            false => Err(refused()),
+        }
+    }
+
+    /// The state of this state's content for draws under a viewport depth range past `[0, 1]`
+    /// that reads the depth, a depth attachment's or the fragment function's `[[position]]`
+    /// (`RenderCommandEncoder::route`): its content's depth range twin
+    /// (`RenderCompiled::depth_range_twin`), whose vertex function stores Metal's depth for the
+    /// range the draw pushes (`PushField::DepthRangeFold`) as its position's z, and its clip
+    /// space's z bounds as two clip distances after its own, so that every `VkPipeline` of it
+    /// clips what Metal clips and clamps the depth to the viewport's `[0, 1]`
+    /// (`depthClampEnable`), as Metal stores it. Made at the state's first such draw, the twin's
+    /// lowering and its `VkPipeline`'s compile a stall of that draw, and held as long as the state
+    /// and its content. Its samplers are numbered at this state's indices.
+    ///
+    /// Err: [`DrawKind::Viewport`](crate::DrawKind::Viewport) for a mesh state or a vertex
+    /// function the consumer compiled, which have no vertex function to fold, or a twin that
+    /// stores no fold or numbers other samplers; as [`RenderCompiled::depth_range_twin`].
+    pub(crate) fn folded(&self) -> Result<RenderPipelineState, Error> {
+        if let Some(state) = self.inner.folded.get() {
+            return Ok(state.clone());
+        }
+        let viewport = || {
+            Error::Unsupported(Gap::Draw {
+                kind: crate::DrawKind::Viewport,
+            })
+        };
+        let Some(descriptor) = &self.inner.descriptor else {
+            return Err(viewport());
+        };
+        if !self.lowered_stages()[VERTEX] {
+            return Err(viewport());
+        }
+        let compiled = &self.inner.compiled;
+        let twin = compiled.depth_range_twin(descriptor)?;
+        // A function that stores no position rasterizes nothing: it has no depth to fold.
+        if !twin.fixed.fold && !twin.fixed.discard {
+            return Err(viewport());
+        }
+        let ids = &self.inner.numbered.ids;
+        let numbered = number_samplers(
+            &compiled.core,
+            twin.numbered.clone(),
+            &twin.constexprs,
+            |samplers| match samplers == compiled.numbered.as_slice() {
+                true => Ok(ids.clone()),
+                false => Err(viewport()),
+            },
+            constexpr_unstated,
+        )?;
+        let state = RenderPipelineState {
+            inner: Arc::new(RenderInner {
+                compiled: twin,
+                tag: AtomicU64::new(0),
+                numbered,
+                descriptor: Some(descriptor.clone()),
+                folded: OnceLock::new(),
+                taken: Mutex::default(),
+            }),
+        };
+        Ok(self.inner.folded.get_or_init(|| state).clone())
+    }
+
+    /// Whether the state lowers every function it has from its AIR again for a content of its
+    /// draws ([`for_draws`](Self::for_draws)): a render pipeline descriptor's, none of whose
+    /// functions the consumer compiled. Not a mesh state's.
+    pub(crate) fn lowers_every_stage(&self) -> bool {
+        self.inner.descriptor.as_ref().is_some_and(|d| {
+            matches!(d.vertex, StageSource::Function(_))
+                && !matches!(d.fragment, Some(StageSource::Compiled(_)))
+        })
+    }
+
+    /// Whether the state lowers each function from its AIR again for a content of its draws
+    /// ([`for_draws`](Self::for_draws)), by table: the vertex function and the fragment function
+    /// of a render pipeline descriptor, not a function the consumer compiled, which has no
+    /// function to lower again, nor a fragment function the descriptor does not set. None of a
+    /// mesh state's, whose content is its own alone: a bind its functions' slots take only
+    /// through such a content is the draw's checks' to refuse.
+    pub(crate) fn lowered_stages(&self) -> [bool; TABLES] {
+        match &self.inner.descriptor {
+            Some(d) => [
+                matches!(d.vertex, StageSource::Function(_)),
+                matches!(d.fragment, Some(StageSource::Function(_))),
+                false,
+                false,
+            ],
+            None => [false; TABLES],
+        }
+    }
+
+    /// The buffer slots a content for its draws' bindings can hold to 4
+    /// ([`for_draws`](Self::for_draws)): bit `i` the vertex function's slot `i`, bit `32 + i` the
+    /// fragment function's, of each function the state lowers from its AIR
+    /// ([`lowered_stages`](Self::lowered_stages)). None of a function the consumer compiled: its
+    /// own module's checks refuse such a bind.
+    pub(crate) fn word_slots(&self) -> u64 {
+        let all = (1u64 << BUFFER_SLOTS) - 1;
+        let [vertex, fragment, ..] = self.lowered_stages();
+        (if vertex { all } else { 0 }) | (if fragment { all << 32 } else { 0 })
+    }
+
+    /// The state of this state's content for draws whose buffer slots of `words` (bit `i` the
+    /// vertex function's slot `i`, bit `32 + i` the fragment function's) are bound at a multiple
+    /// of 4 below their argument's alignment, 8 or 16, and whose texture slots of `aliases` (its
+    /// first the vertex function's, its second the fragment function's), each written or read as
+    /// storage there, are bound to a texture written through its storage alias: its functions lowered
+    /// again with those buffer slots held to what their accesses need, 4, or 8 where a 64-bit
+    /// atomic may reach one (`LoweringInputs::word_bound_buffers`), each element read and written
+    /// at its own address, as plain Metal draws (Metal's API validation stops the bind), and with
+    /// each of those texture slots declared as its texture's storage alias and converted there
+    /// (`LoweringInputs::storage_images`), as Metal stores and reads the texture's format; and with its reads of the 4:2:2 textures `chroma` reaches decoded
+    /// (`LoweringInputs::chroma_pairs`, `LoweringInputs::chroma_handles`), and of those held in two
+    /// planes (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`). A content
+    /// of its own, which this state keeps among the last two it took (`taken`), taking it again
+    /// with no key of the descriptor and no lookup; else the device's map of contents holds it as
+    /// any content, and the calling thread makes it where the device holds none. Its samplers are
+    /// numbered at this state's indices; its `VkPipeline` is made by its first draw (a first-use
+    /// wait, `Metrics::first_use_unfinished_waits`).
+    ///
+    /// Err: as [`new_render_pipeline_state`](crate::Device::new_render_pipeline_state);
+    /// [`Gap::KernelInput`] of a constexpr sampler where that content numbers other samplers.
+    pub(crate) fn for_draws(
+        &self,
+        device: &crate::Device,
+        (words, aliases, chroma): (u64, &Aliases, Chroma),
+    ) -> Result<RenderPipelineState, Error> {
+        let numbered = (&self.inner.compiled.numbered, &self.inner.numbered.ids);
+        let arrays = self.inner.compiled.draws.arrays;
+        // A mesh state lowers no function again (`lowered_stages`), so its draws hold no slot
+        // for such a content.
+        let Some(descriptor) = &self.inner.descriptor else {
+            return Ok(self.clone());
+        };
+        let found = lock(&self.inner.taken).find(|taken| match taken {
+            Taken::Draws((a, w, al, c)) => (*a, *w, *c) == (arrays, words, chroma) && al == aliases,
+            Taken::Pass(..) => false,
+        });
+        if let Some(state) = found {
+            return Ok(state);
+        }
+        let state = device.render_pipeline_state(
+            descriptor,
+            (arrays, words, aliases, chroma, true),
+            |samplers| match samplers == numbered.0.as_slice() {
+                true => Ok(numbered.1.clone()),
+                false => Err(crate::pipeline::gap(
+                    crate::error::KernelInputKind::ConstexprSampler,
+                )),
+            },
+        )?;
+        let taken = Taken::Draws((arrays, words, aliases.clone(), chroma));
+        let (state, _gone) = lock(&self.inner.taken).keep(taken, state);
+        Ok(state)
+    }
+
+    /// No Metal counterpart: makes the state's main `VkPipeline`s on the calling thread, through
+    /// the device's pipeline cache, once the state's creation has answered. Metal compiles a
+    /// render state when the state is made. Here the creation does everything up to the driver's
+    /// create (the lowerings, every refusal and Metal's own errors, the shader modules and the
+    /// samplers' numbering) and answers, and this call runs the driver's create, so a consumer
+    /// can answer the program before the driver's compile ends and let that compile overlap the
+    /// program's own work. The runtime starts no standing thread for it: the consumer calls it on a
+    /// thread of its own after it has answered. On a device without the attachment feedback loop,
+    /// where each main pipeline is made in both render pass object forms, the no inputs form's is
+    /// made on one helper thread that lives only for that make, beside the own inputs form's on
+    /// the calling thread.
+    ///
+    /// The main pipelines are the triangle class's (a post-tessellation vertex function's patch
+    /// class's, its only class) and, where the descriptor's `inputPrimitiveTopology` names the
+    /// line or the point class, that class's, each at the default depth clip and fill modes. Each
+    /// is made where it is neither made nor being made, so a second call makes nothing. A draw
+    /// that needs one first waits for the make in flight, or makes it itself where none is: a
+    /// first-use wait
+    /// ([`Metrics::first_use_unfinished_waits`](crate::Metrics::first_use_unfinished_waits)),
+    /// after which it records what it records with the pipeline made here. So a state this is
+    /// never called for draws as one it was called for, its first draw making the pipeline.
+    ///
+    /// Counted as [`Metrics::finished_pipelines`](crate::Metrics::finished_pipelines), with their
+    /// time.
+    ///
+    /// Err: [`Error::Vulkan`] where a driver's create failed, which Metal would have answered at
+    /// the creation (Vulkan lets it fail for exhausted host or device memory, or with
+    /// `VK_ERROR_UNKNOWN` or `VK_ERROR_VALIDATION_FAILED`), counted in
+    /// [`Metrics::failed_finishes`](crate::Metrics::failed_finishes), the other main pipeline
+    /// still made: the failed one is not kept, the first draw that needs it makes it again, and
+    /// that draw answers the driver's error where that make fails too.
+    pub fn finish_pipeline(&self) -> Result<(), Error> {
+        self.inner.compiled.finish()
+    }
+
+    /// No Metal counterpart: the consumer's tag for the state, which a lost device's fault report
+    /// names it by among the states a command buffer set
+    /// ([`RecentCommandBuffer`](crate::RecentCommandBuffer)), read as an encoder sets the state;
+    /// 0 until given. Metal's nearest is the state's `label`, a string its descriptor gives, which
+    /// names it to tools. A tag changes no behaviour: it is only reported. Clones share it.
+    pub fn set_tag(&self, tag: u64) {
+        self.inner.tag.store(tag, Relaxed);
+    }
+
+    /// No Metal counterpart: the tag [`RenderPipelineState::set_tag`] last gave the state, or any
+    /// of its clones, 0 until given. Metal's nearest is reading the state's `label`. A read
+    /// changes nothing.
+    pub fn tag(&self) -> u64 {
+        self.inner.tag.load(Relaxed)
+    }
+
+    /// No Metal counterpart: the translator's notes of where this pipeline's answers may differ
+    /// from Metal's, of its modules ([`PrecisionNote`]), and
+    /// [`PrecisionNote::SwizzledOpaqueBlackBorder`] where a function samples through a constexpr
+    /// sampler whose address mode reads an opaque-black border (decided by the sampler's own
+    /// constants, as [`SamplerState::precision_note`](crate::SamplerState::precision_note) is by
+    /// its descriptor); [`PrecisionNote::DevicePackConversion`] where a function the state lowers
+    /// from its AIR writes a texture slot (`access::write` or `access::read_write`): an 8-bit sRGB
+    /// texture, or a `BGR10_XR` or `BGRA10_XR` one, bound there is written through its storage
+    /// alias by the state's variant, which encodes by the device's conversion. The note is fixed
+    /// at creation, from its functions' slots, and never decided at a draw. Empty
+    /// where they match. A draw's lines carry their own note
+    /// ([`RenderCommandEncoder::LINE_NOTE`](crate::RenderCommandEncoder::LINE_NOTE)).
+    pub fn precision_notes(&self) -> Vec<PrecisionNote> {
+        let compiled = &self.inner.compiled;
+        let mut notes = compiled.notes.clone();
+        let draws = &compiled.draws;
+        let lowered = self.lowered_stages();
+        let written =
+            (draws.textures.iter()).any(|&(table, _, access)| lowered[table] && access.writes());
+        if written {
+            notes.push(PrecisionNote::DevicePackConversion);
+            notes.sort_unstable();
+            notes.dedup();
+        }
+        notes
+    }
+
+    /// No Metal counterpart: the translator's content digest of the state's pipeline
+    /// ([`RenderPipeline::content_digest`]). It covers each stage's module (its SPIR-V words and
+    /// everything else the translator states of it), the layout, the vertex input, the
+    /// fixed-function state, the interface, the runtime dependencies, the requirements and the
+    /// variant bits, and no version of either crate: two builds that translate the state's content
+    /// to the same pipeline answer one digest, and one SPIR-V word changed answers another. The
+    /// states of one content answer one digest; the samplers' numbering, each state's own, is not
+    /// in it. Computed once per content, when its translation is made.
+    pub fn content_digest(&self) -> Hash256 {
+        self.inner.compiled.digest
+    }
+
+    /// `allocatedSize` (`MTLAllocation`, which Metal's render pipeline state adopts): the bytes of
+    /// the translated SPIR-V of the state's stages, summed, taken as a number when the state's
+    /// content is made. It is our code's size, not the driver's compiled binary, which the
+    /// runtime does not measure, so it differs from Metal's answer. A content the runtime makes
+    /// later for a draw's pass, one that lacks some of the state's colours or fetches a 2D array
+    /// attachment, does not count, so the answer never changes once a state is made, and the
+    /// states of one content answer one size.
+    pub fn allocated_size(&self) -> u64 {
+        self.inner.compiled.allocated_size
+    }
+
+    /// No Metal counterpart as such: each texture slot `stage`'s function uses
+    /// ([`Stage::Vertex`], [`Stage::Fragment`], or a mesh state's [`Stage::Object`] and
+    /// [`Stage::Mesh`]; none for another stage), by index, ascending,
+    /// with the access a draw of the state marks in its encoder's hazards for the texture bound
+    /// there, read from the same interface, as
+    /// [`ComputePipelineState::texture_accesses`](crate::ComputePipelineState::texture_accesses)
+    /// answers a kernel's: what the function's operations do, not the argument's `access::`
+    /// qualifier. Metal's counterpart is reflection's `MTLBinding.access` of a texture binding in
+    /// `vertexBindings` or `fragmentBindings`, the declared access; the consumer builds
+    /// reflection itself.
+    pub fn texture_accesses(&self, stage: Stage) -> Vec<(u32, BindingAccess)> {
+        let table = match stage {
+            Stage::Vertex => VERTEX,
+            Stage::Fragment => FRAGMENT,
+            Stage::Object => OBJECT,
+            Stage::Mesh => MESH,
+            _ => return Vec::new(),
+        };
+        (self.inner.compiled.draws.textures.iter())
+            .filter(|&&(at, _, _)| at == table)
+            .map(|&(_, slot, access)| (slot, access.binding()))
+            .collect()
+    }
+
+    /// `imageblockSampleLength`: the bytes of one sample of the state's imageblock, its color
+    /// attachments' texels as Metal packs them, each set format's in index order at its
+    /// component's alignment, depth and stencil excluded
+    /// (`metal2vulkan::metal::format::imageblock_sample_length`, measured on an M3 Max and an M4).
+    /// A state whose fragment function reaches an imageblock is not made
+    /// ([`Gap::RenderPipeline`] of kind `Imageblock`), so no explicit imageblock adds to it.
+    ///
+    /// Err: [`Gap::ImageblockLength`] for a color format that has no measured place in Metal's
+    /// record (no direct Vulkan format, or no whole-byte component or packed word).
+    pub fn imageblock_sample_length(&self) -> Result<u32, Error> {
+        (self.inner.compiled.imageblock_sample).ok_or(Error::Unsupported(Gap::ImageblockLength))
+    }
+
+    /// `imageblockMemoryLengthForDimensions:`: the sample length
+    /// ([`RenderPipelineState::imageblock_sample_length`]) times the dimensions' width and height
+    /// and the state's raster sample count, the depth ignored, none rounded (measured on an M3 Max
+    /// and an M4).
+    ///
+    /// Err: as [`RenderPipelineState::imageblock_sample_length`].
+    pub fn imageblock_memory_length_for_dimensions(
+        &self,
+        dimensions: [u32; 3],
+    ) -> Result<u64, Error> {
+        let [width, height, _] = dimensions.map(u64::from);
+        let samples = u64::from(self.inner.compiled.samples);
+        let sample = u64::from(self.imageblock_sample_length()?);
+        Ok(sample
+            .saturating_mul(width)
+            .saturating_mul(height)
+            .saturating_mul(samples))
+    }
+
+    /// `supportIndirectCommandBuffers`: the descriptor's. A state made with it pulls every vertex
+    /// attribute its vertex function reads, and its vertex function tests its command against an
+    /// execution's range, which a direct draw pushes as every command
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)).
+    pub fn support_indirect_command_buffers(&self) -> bool {
+        self.inner.compiled.indirect
+    }
+
+    /// No Metal counterpart: whether draws with this pipeline statically read a colour attachment
+    /// in place (framebuffer fetch or own-pixel colour input), independent of dynamically bound
+    /// fragment textures.
+    pub fn uses_own_inputs(&self) -> bool {
+        let draws = &self.inner.compiled.draws;
+        !draws.fetched.is_empty() || draws.needs_own_inputs || draws.in_place_colors != 0
+    }
+
+    /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
+    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
+    /// an unbound address (`writes_unbound`).
+    pub fn writable_buffer_masks(&self) -> (u32, u32) {
+        let draws = &self.inner.compiled.draws;
+        if draws.writes_unbound {
+            return (u32::MAX, u32::MAX);
+        }
+        let masks = draws.offsets.as_ref().map_or_else(
+            || OffsetLayout::writable_slots(&draws.buffers),
+            |layout| layout.writable,
+        );
+        (masks[VERTEX], masks[FRAGMENT])
+    }
+
+    /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
+    /// rule (the threads of the descriptor's required size, else its maximum, else the object
+    /// function's `[[max_total_threads_per_threadgroup(n)]]`, else 1024, as an M3 recorded them;
+    /// Metal's headers state no default), capped by the device's `maxTaskWorkGroupInvocations`
+    /// and `maxTaskWorkGroupSize[0]` where those are below it, so a device of 128 task
+    /// invocations answers 128 where Metal answers 1024. 0 for a mesh state without an object
+    /// function, where an M3 Max answers 3 (docs/API.md, accepted differences), and for a vertex
+    /// function's state.
+    pub fn max_total_threads_per_object_threadgroup(&self) -> u32 {
+        (self.inner.compiled.mesh).map_or(0, |mesh| mesh.object.unwrap_or(0))
+    }
+
+    /// `maxTotalThreadsPerMeshThreadgroup`: as
+    /// [`max_total_threads_per_object_threadgroup`](Self::max_total_threads_per_object_threadgroup),
+    /// of the mesh stage, capped by `maxMeshWorkGroupInvocations` and `maxMeshWorkGroupSize[0]`.
+    /// 0 for a vertex function's state.
+    pub fn max_total_threads_per_mesh_threadgroup(&self) -> u32 {
+        (self.inner.compiled.mesh).map_or(0, |mesh| mesh.mesh)
+    }
+
+    /// `objectThreadExecutionWidth`: 32, Metal's answer on Apple's GPUs, for a mesh state with an
+    /// object function, as a compute state's
+    /// [`thread_execution_width`](crate::ComputePipelineState::thread_execution_width) is: an
+    /// object function that observes its SIMD group runs it 32 wide. 0 for a mesh state without
+    /// an object function, where an M3 Max answers 32 (docs/API.md, accepted differences), and
+    /// for a vertex function's state.
+    pub fn object_thread_execution_width(&self) -> u32 {
+        match self.inner.compiled.mesh {
+            Some(MeshThreads {
+                object: Some(_), ..
+            }) => EXECUTION_WIDTH,
+            _ => 0,
+        }
+    }
+
+    /// `meshThreadExecutionWidth`: 32 for a mesh state, as
+    /// [`object_thread_execution_width`](Self::object_thread_execution_width); 0 for a vertex
+    /// function's state.
+    pub fn mesh_thread_execution_width(&self) -> u32 {
+        (self.inner.compiled.mesh).map_or(0, |_| EXECUTION_WIDTH)
+    }
+
+    /// `maxTotalThreadgroupsPerMeshGrid`: a mesh state's descriptor's, or 1,048,576 where it
+    /// states 0, as an M3 Max answers both (an object function's
+    /// `[[max_total_threadgroups_per_mesh_grid(n)]]` changes neither). 0 for a vertex function's
+    /// state.
+    pub fn max_total_threadgroups_per_mesh_grid(&self) -> u32 {
+        (self.inner.compiled.mesh).map_or(0, |mesh| mesh.grid)
+    }
+
+    /// `requiredThreadsPerObjectThreadgroup`: a mesh state's descriptor's size, as Metal answers
+    /// it, zeros where it states none and for a vertex function's state.
+    pub fn required_threads_per_object_threadgroup(&self) -> [u32; 3] {
+        (self.inner.compiled.mesh).map_or([0; 3], |mesh| mesh.required[0])
+    }
+
+    /// `requiredThreadsPerMeshThreadgroup`: as
+    /// [`required_threads_per_object_threadgroup`](Self::required_threads_per_object_threadgroup),
+    /// of the mesh stage.
+    pub fn required_threads_per_mesh_threadgroup(&self) -> [u32; 3] {
+        (self.inner.compiled.mesh).map_or([0; 3], |mesh| mesh.required[1])
+    }
+
+    /// Whether two handles are one state.
+    pub(crate) fn is(&self, other: &RenderPipelineState) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Whether `core` is the device this state was made on.
+    pub(crate) fn is_of(&self, core: &Arc<Core>) -> bool {
+        Arc::ptr_eq(&self.inner.compiled.core, core)
+    }
+}
+
+impl Drop for RenderInner {
+    fn drop(&mut self) {
+        self.numbered.release(&self.compiled.core);
+    }
+}
+
+impl Drop for RenderCompiled {
+    fn drop(&mut self) {
+        // No state holds it, so no command buffer that used it is left: each kept its state until
+        // it retired.
+        self.core.counters.fall(Gauge::RenderContents);
+        // Only what was made: a main pipeline no call or draw made, or whose make failed, is none.
+        for pipeline in self.cells.made() {
+            (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+        }
+        release(&self.core, &self.stages);
+        if let Some(twin) = &mut self.words {
+            for pipeline in twin.cells.made() {
+                self.core.counters.fall(Gauge::WordPipelines);
+                (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+            }
+            release(&self.core, &twin.stages);
+        }
+        if let Some(bare) = &mut self.bare {
+            for pipeline in bare.cells.made() {
+                (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+            }
+            for pipeline in bare.word_cells.made() {
+                self.core.counters.fall(Gauge::WordPipelines);
+                (self.core.reaper).give(Job::Free(Free::Pipeline(pipeline)));
+            }
+            if let Some((plain, twin)) = &bare.modules {
+                release(&self.core, plain);
+                release(&self.core, twin);
+            }
+        }
+        // The libraries after every pipeline linked from them: the reaper frees in order
+        // (Vulkan: "The application must maintain the lifetime of a pipeline library based on
+        // the pipelines that link with it").
+        for library in self.parts.made() {
+            (self.core.reaper).give(Job::Free(Free::Library(library)));
+        }
+    }
+}
+
+impl crate::kept::Uncount for RenderPipelineState {
+    unsafe fn uncounted(&self) -> std::mem::ManuallyDrop<RenderPipelineState> {
+        // SAFETY: the caller keeps the state alive past the copy's last use.
+        let inner = unsafe { crate::kept::Uncount::uncounted(&self.inner) };
+        std::mem::ManuallyDrop::new(RenderPipelineState {
+            inner: std::mem::ManuallyDrop::into_inner(inner),
+        })
+    }
+}
+
+impl crate::kept::Handle for RenderPipelineState {
+    /// The state itself: it holds no handle of the device.
+    type Kept = RenderPipelineState;
+
+    fn object(&self) -> &RenderPipelineState {
+        self
+    }
+
+    fn address_of(object: &RenderPipelineState) -> usize {
+        Arc::as_ptr(&object.inner) as *const () as usize
+    }
+}

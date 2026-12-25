@@ -1,0 +1,450 @@
+//! The device's compiled pipelines by their content ([`KernelKey`]), compute and render alike in
+//! one map: every pipeline state of one content shares one translation, its shader modules and
+//! their `VkPipeline`s, and a state of a content the map holds costs a lookup. The map holds at
+//! most [`KERNEL_ENTRIES`], forgetting the least recently used past it. It bounds what it holds,
+//! not what lives: a state keeps the content it took, which goes once its last state and the map
+//! have let it go. The translator's keys name their kind (`compute` or `render`), so a key of
+//! one kind never meets a content of the other.
+
+use crate::counters::{Counters, Gauge, Metric};
+use crate::device::{lock, Core};
+use crate::pipeline::Compiled;
+use crate::render::RenderCompiled;
+use crate::texture::AliasForm;
+use metal2vulkan::cache::PipelineKey;
+use metal2vulkan::metal::format::ExtendedRange;
+use metal2vulkan::pipeline::{SlotClass, SlotRef, Stage, StorageImageChoice, StorageImageClass};
+use std::collections::BTreeMap;
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+/// The entries the map holds at most.
+pub(crate) const KERNEL_ENTRIES: usize = 1024;
+
+/// What a pipeline state compiles: the translator's key of its descriptor
+/// (`Device::compute_pipeline_key`: the kernel's AIR and entry, its constant values, linked
+/// functions and dynamic libraries, its lowering inputs, the descriptor's fields that change the
+/// compile, the device's profile and the translator's semantics version; or
+/// `Device::queried_render_descriptor_key`, every field of a render pipeline descriptor with its
+/// functions keyed as a kernel is; neither key decodes a function), and a compute descriptor's
+/// `requiredThreadsPerThreadgroup`, which the state answers as its `maxTotalThreadsPerThreadgroup`
+/// and the translator's key leaves out (`None` for a render pipeline); for a compute state's
+/// variant, its texture slots bound to a texture written through its storage alias
+/// (`aliases`' first, [`Aliases`]) and its buffer slots bound at a multiple of 4 below their
+/// argument's alignment, bit `i` slot `i`, and the constant-space slots it reads through storage buffers where no uniform range holds
+/// what is bound there, bit `32 + i` of `words` slot `i` (`PipelineInner::variant`); for a render
+/// state's content for a pass, the colours its fragment function fetches through an element holding
+/// a 2D array view, bit `i` colour `i` (`RenderPipelineState::for_pass`); and for a render state's
+/// content for its draws' bindings, the buffer slots bound at a multiple of 4 below their
+/// argument's alignment, bit `i` the vertex function's slot `i` and bit `32 + i` the fragment
+/// function's, and the texture slots bound to a texture written through its storage alias
+/// (`aliases`' first the vertex function's, its second the fragment function's)
+/// (`RenderPipelineState::for_draws`); and for either state's content for a 4:2:2 texture, where
+/// its draws or dispatches read one ([`Chroma`]). Each is 0 for every other content.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct KernelKey {
+    pub(crate) pipeline: PipelineKey,
+    pub(crate) required: Option<[u32; 3]>,
+    pub(crate) aliases: Aliases,
+    pub(crate) words: u64,
+    pub(crate) arrays: u8,
+    pub(crate) chroma: Chroma,
+    /// The runtime's ask of a kernel it lowers itself, its constant-space arguments through
+    /// uniform buffers (`Core::constant_views`, `LoweringInputs::uniform_constant_buffers`), which
+    /// the translator's key of its descriptor leaves out: false for a kernel the consumer
+    /// compiled, whose own key carries the inputs it was lowered under, and for a render state's
+    /// content. A consumer's kernel lowered under the descriptor's inputs and the runtime's
+    /// lowering of the same function so have two keys.
+    pub(crate) constant_views: bool,
+}
+
+impl KernelKey {
+    /// The key of the compute state `descriptor` makes on `core`'s device.
+    pub(crate) fn compute(core: &Core, descriptor: &crate::ComputePipelineDescriptor) -> KernelKey {
+        KernelKey {
+            pipeline: core.translator.compute_pipeline_key(descriptor),
+            required: descriptor.required_threads_per_threadgroup,
+            aliases: Aliases::default(),
+            words: 0,
+            arrays: 0,
+            chroma: Chroma::default(),
+            constant_views: core.constant_views
+                && matches!(descriptor.kernel, crate::StageSource::Function(_)),
+        }
+    }
+}
+
+/// The texture slots a content's functions hold through a view of their bound texture's storage
+/// alias (`crate::texture::StorageAlias`), each with what its variant lowers it under
+/// ([`AliasForm`]), by slot: the first a kernel's or a vertex function's, the second a fragment
+/// function's (`LoweringInputs::storage_images`). Empty for every other content.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Aliases {
+    pub(crate) slots: [Vec<(u32, AliasForm)>; 2],
+}
+
+impl Aliases {
+    /// Whether a content is made for it: some slot.
+    pub(crate) fn any(&self) -> bool {
+        self.slots.iter().any(|slots| !slots.is_empty())
+    }
+
+    /// Whether `table`'s slot `slot` is among them.
+    pub(crate) fn holds(&self, table: usize, slot: u32) -> bool {
+        (self.slots.get(table)).is_some_and(|slots| slots.iter().any(|&(at, _)| at == slot))
+    }
+
+    /// The storage choices of `table`'s slots, for `stage`'s function
+    /// (`LoweringInputs::storage_images`): each [`AliasForm::Choice`]'s, and for each
+    /// [`AliasForm::Codes`] the raw format's own, declared with its format.
+    pub(crate) fn choices(
+        &self,
+        table: usize,
+        stage: Stage,
+    ) -> BTreeMap<SlotRef, StorageImageChoice> {
+        (self.slots.get(table).into_iter().flatten())
+            .map(|&(index, form)| {
+                let choice = match form {
+                    AliasForm::Choice(choice) => choice,
+                    AliasForm::Codes(codes) => {
+                        StorageImageChoice::new(codes.raw_format(), StorageImageClass::Identity)
+                    }
+                };
+                (texture_slot(stage, index), choice)
+            })
+            .collect()
+    }
+
+    /// The raw forms of `table`'s slots of [`AliasForm::Codes`], for `stage`'s function
+    /// (`LoweringInputs::extended_range`).
+    pub(crate) fn codes(&self, table: usize, stage: Stage) -> BTreeMap<SlotRef, ExtendedRange> {
+        (self.slots.get(table).into_iter().flatten())
+            .filter_map(|&(index, form)| match form {
+                AliasForm::Codes(codes) => Some((texture_slot(stage, index), codes)),
+                AliasForm::Choice(_) => None,
+            })
+            .collect()
+    }
+}
+
+/// `stage`'s texture slot `index`.
+fn texture_slot(stage: Stage, index: u32) -> SlotRef {
+    SlotRef {
+        stage,
+        class: SlotClass::Texture,
+        index,
+    }
+}
+
+/// Where a content's functions read a texture that only a function lowered for it reads as
+/// Metal's texels. Of `GBGR422` or `BGRG422`, which such a function decodes: `slots`' texture
+/// slots bound to one, bit `i` slot `i`, the first a kernel's or a vertex function's and the
+/// second a fragment function's (`LoweringInputs::chroma_pairs`), and, in `handles`, whether one
+/// may be reached through a handle, a stage reaching a `float` colour texture so while a 4:2:2
+/// texture lives on the device (`LoweringInputs::chroma_handles`). Of a format Metal holds in two
+/// planes, whose second plane is its element of set 2: `planes`' texture slots bound to one, by
+/// the same bits (`LoweringInputs::two_plane_slots`), and, in `plane_handles`, whether one may be
+/// reached through a handle while one lives (`LoweringInputs::two_plane_handles`). A content made
+/// for a 4:2:2 texture is counted ([`Metric::ChromaContents`]) and each draw or dispatch of one
+/// too ([`Metric::ChromaLaunches`]); one made for a texture held in two planes likewise
+/// ([`Metric::TwoPlaneContents`], [`Metric::TwoPlaneLaunches`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Chroma {
+    pub(crate) slots: [u128; 2],
+    pub(crate) handles: bool,
+    pub(crate) planes: [u128; 2],
+    pub(crate) plane_handles: bool,
+}
+
+impl Chroma {
+    /// Whether a content is made for it: some slot, or a handle.
+    pub(crate) fn any(self) -> bool {
+        self.four_two_two() || self.two_plane()
+    }
+
+    /// Whether a content is made for a 4:2:2 texture: some slot, or a handle.
+    pub(crate) fn four_two_two(self) -> bool {
+        self.slots != [0; 2] || self.handles
+    }
+
+    /// Whether a content is made for a texture held in two planes: some slot, or a handle.
+    pub(crate) fn two_plane(self) -> bool {
+        self.planes != [0; 2] || self.plane_handles
+    }
+}
+
+/// What one content compiles to.
+#[derive(Clone)]
+pub(crate) enum Content {
+    Kernel(Arc<Compiled>),
+    Render(Arc<RenderCompiled>),
+}
+
+impl Content {
+    /// The address of what it holds, which names it.
+    fn at(&self) -> *const () {
+        match self {
+            Content::Kernel(compiled) => Arc::as_ptr(compiled).cast(),
+            Content::Render(compiled) => Arc::as_ptr(compiled).cast(),
+        }
+    }
+}
+
+/// The device's map of compiled contents.
+pub(crate) struct KernelMap {
+    /// Each entry stamped with the host time of its last lookup or keep, which
+    /// [`forget_idle`](Self::forget_idle) reads.
+    map: Mutex<Lru<KernelKey, Content, Instant>>,
+}
+
+impl KernelMap {
+    /// An empty map of [`KERNEL_ENTRIES`] entries.
+    pub(crate) fn new() -> KernelMap {
+        KernelMap {
+            map: Mutex::new(Lru::new(KERNEL_ENTRIES)),
+        }
+    }
+
+    /// The compiled kernel of `key`, where the map holds it.
+    pub(crate) fn find(&self, key: &KernelKey) -> Option<Arc<Compiled>> {
+        match lock(&self.map).get(key, Instant::now())? {
+            Content::Kernel(compiled) => Some(compiled),
+            Content::Render(_) => None,
+        }
+    }
+
+    /// The compiled render pipeline of `key`, where the map holds it.
+    pub(crate) fn find_render(&self, key: &KernelKey) -> Option<Arc<RenderCompiled>> {
+        match lock(&self.map).get(key, Instant::now())? {
+            Content::Render(compiled) => Some(compiled),
+            Content::Kernel(_) => None,
+        }
+    }
+
+    /// The kernel the map holds under `key`: the one it holds already (another thread compiled
+    /// the content first), or `compiled`, kept now. Past the cap, the least recently used entry
+    /// is forgotten, and goes once no state holds it.
+    pub(crate) fn keep(
+        &self,
+        key: KernelKey,
+        compiled: Arc<Compiled>,
+        counters: &Counters,
+    ) -> Arc<Compiled> {
+        match self.keep_content(key, Content::Kernel(Arc::clone(&compiled)), counters) {
+            Content::Kernel(kept) => kept,
+            Content::Render(_) => compiled,
+        }
+    }
+
+    /// The render pipeline the map holds under `key`, as [`keep`](Self::keep) keeps a kernel.
+    pub(crate) fn keep_render(
+        &self,
+        key: KernelKey,
+        compiled: Arc<RenderCompiled>,
+        counters: &Counters,
+    ) -> Arc<RenderCompiled> {
+        match self.keep_content(key, Content::Render(Arc::clone(&compiled)), counters) {
+            Content::Render(kept) => kept,
+            Content::Kernel(_) => compiled,
+        }
+    }
+
+    fn keep_content(&self, key: KernelKey, content: Content, counters: &Counters) -> Content {
+        // What the map lets go is dropped after its lock, as a content's end gives the reaper
+        // work.
+        let ours = content.at();
+        let (kept, gone) = lock(&self.map).keep(key, content, Instant::now());
+        if kept.at() != ours {
+            counters.count(Metric::KernelMakesDropped);
+        }
+        // A new entry beside the others is one more; one in place of the oldest, or the entry
+        // held already, leaves as many.
+        if gone.is_none() {
+            counters.rise(Gauge::KernelEntries);
+        }
+        drop(gone);
+        kept
+    }
+
+    /// Forgets every entry, at the device's end.
+    pub(crate) fn clear(&self, counters: &Counters) {
+        let held = lock(&self.map).clear();
+        for _ in &held {
+            counters.fall(Gauge::KernelEntries);
+        }
+        drop(held);
+    }
+
+    /// Forgets every entry whose last lookup or keep is at least `idle` old and that nothing else
+    /// holds, for a long-lived consumer's trim: it goes now, and a later state of its content
+    /// compiles it again from the cache directory. An entry a live state holds stays, so a
+    /// later state of its content shares it rather than compiling a second. Answers the entries
+    /// forgotten. The map otherwise keeps its last [`KERNEL_ENTRIES`] contents, with their
+    /// `VkPipeline`s and shader modules, for as long as the device lives, though every state of
+    /// them is gone (a phone's apps that ended).
+    pub(crate) fn forget_idle(&self, idle: Duration, counters: &Counters) -> usize {
+        let Some(since) = Instant::now().checked_sub(idle) else {
+            return 0;
+        };
+        // The map's own count is the only one: no state, encoder or command buffer holds the
+        // content. A lookup clones its content under the map's lock, which the trim holds while it
+        // reads the counts, so a creation that found it holds a second count until it lets go.
+        let unheld = |content: &Content| match content {
+            Content::Kernel(compiled) => Arc::strong_count(compiled) == 1,
+            Content::Render(compiled) => Arc::strong_count(compiled) == 1,
+        };
+        let gone = lock(&self.map).forget_unused_since(since, unheld);
+        for _ in &gone {
+            counters.fall(Gauge::KernelEntries);
+        }
+        let n = gone.len();
+        drop(gone);
+        n
+    }
+
+    /// For the tests: a map of `cap` entries in place of [`KERNEL_ENTRIES`], set before any state.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn set_cap(&self, cap: usize) {
+        lock(&self.map).cap = cap;
+    }
+}
+
+/// A map of at most `cap` entries, the least recently used forgotten first. Each entry keeps the
+/// stamp `S` its caller gave its last use, which [`forget_unused_since`](Self::forget_unused_since)
+/// compares: the host time for the device's map of contents, `()` for a map that forgets only by
+/// its cap.
+pub(crate) struct Lru<K, V, S = ()> {
+    cap: usize,
+    clock: u64,
+    /// Each entry with its last use: on the map's clock, and its caller's stamp.
+    entries: HashMap<K, (V, u64, S)>,
+}
+
+impl<K: Eq + Hash + Clone, V: Clone, S: Copy + Ord> Lru<K, V, S> {
+    /// An empty map of at most `cap` entries.
+    pub(crate) fn new(cap: usize) -> Lru<K, V, S> {
+        Lru {
+            cap,
+            clock: 0,
+            entries: HashMap::new(),
+        }
+    }
+
+    /// The value of `key`, now the most recently used, its use stamped `at`.
+    pub(crate) fn get(&mut self, key: &K, at: S) -> Option<V> {
+        self.clock += 1;
+        let clock = self.clock;
+        let (value, used, stamp) = self.entries.get_mut(key)?;
+        (*used, *stamp) = (clock, at);
+        Some(value.clone())
+    }
+
+    /// The value held under `key`, now the most recently used, its use stamped `at`: the one held
+    /// already, or `value`, kept now; and what that let go: `value` where `key` held one already,
+    /// the least recently used entry's where keeping `value` passed the cap, else nothing.
+    pub(crate) fn keep(&mut self, key: K, value: V, at: S) -> (V, Option<V>) {
+        self.clock += 1;
+        let clock = self.clock;
+        if let Some((held, used, stamp)) = self.entries.get_mut(&key) {
+            (*used, *stamp) = (clock, at);
+            return (held.clone(), Some(value));
+        }
+        let mut forgotten = None;
+        if self.entries.len() >= self.cap.max(1) {
+            let oldest = (self.entries.iter())
+                .min_by_key(|(_, (_, used, _))| *used)
+                .map(|(key, _)| key.clone());
+            if let Some((value, _, _)) = oldest.and_then(|oldest| self.entries.remove(&oldest)) {
+                forgotten = Some(value);
+            }
+        }
+        self.entries.insert(key, (value.clone(), clock, at));
+        (value, forgotten)
+    }
+
+    /// Every value, the map left empty.
+    pub(crate) fn clear(&mut self) -> Vec<V> {
+        self.entries
+            .drain()
+            .map(|(_, (value, _, _))| value)
+            .collect()
+    }
+
+    /// Every value unused since `since`, its last use stamped at or before it, that `forget`
+    /// takes, forgotten.
+    pub(crate) fn forget_unused_since(&mut self, since: S, forget: impl Fn(&V) -> bool) -> Vec<V> {
+        let old: Vec<K> = (self.entries.iter())
+            .filter(|(_, (value, _, at))| *at <= since && forget(value))
+            .map(|(key, _)| key.clone())
+            .collect();
+        old.iter()
+            .filter_map(|key| self.entries.remove(key))
+            .map(|(value, _, _)| value)
+            .collect()
+    }
+
+    /// The entries held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// For the device tests: at most `cap` entries from now on.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn set_cap(&mut self, cap: usize) {
+        self.cap = cap;
+    }
+}
+
+/// The contents a state keeps beside its own: [`Memo`]'s entries.
+pub(crate) const MEMO_ENTRIES: usize = 2;
+
+/// A state's own memo of the contents it was drawn or dispatched through beside its own, each
+/// under what it was taken for (`RenderPipelineState::for_pass`, `RenderPipelineState::for_draws`,
+/// `PipelineInner::variant`): at most [`MEMO_ENTRIES`], the least recently used forgotten first.
+/// Two hold a state's content for a texture alive on the device and its own, or for two binding
+/// shapes, in turn with no lookup of the device's map; what it holds lives while its state does,
+/// whatever the map forgets.
+pub(crate) struct Memo<K, V> {
+    /// The entries, the most recently used first.
+    entries: [Option<(K, V)>; MEMO_ENTRIES],
+}
+
+impl<K, V> Default for Memo<K, V> {
+    fn default() -> Memo<K, V> {
+        Memo {
+            entries: std::array::from_fn(|_| None),
+        }
+    }
+}
+
+impl<K: PartialEq, V: Clone> Memo<K, V> {
+    /// The value of the first key `is` takes, now the most recently used.
+    pub(crate) fn find(&mut self, is: impl Fn(&K) -> bool) -> Option<V> {
+        let at =
+            (self.entries.iter()).position(|entry| entry.as_ref().is_some_and(|(k, _)| is(k)))?;
+        self.entries[..=at].rotate_right(1);
+        self.entries[0].as_ref().map(|(_, value)| value.clone())
+    }
+
+    /// The value held under `key`, now the most recently used: the one held already (another
+    /// thread took it first), or `value`, kept now; and what that let go: `value` where `key` held
+    /// one already, the least recently used entry's where keeping `value` passed the bound, else
+    /// nothing. The caller drops it after its lock.
+    pub(crate) fn keep(&mut self, key: K, value: V) -> (V, Option<V>) {
+        if let Some(held) = self.find(|k| *k == key) {
+            return (held, Some(value));
+        }
+        self.entries.rotate_right(1);
+        let gone = self.entries[0].replace((key, value.clone()));
+        (value, gone.map(|(_, value)| value))
+    }
+
+    /// The entries held.
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.iter().flatten().count()
+    }
+}

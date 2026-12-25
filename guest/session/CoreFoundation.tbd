@@ -1,0 +1,12 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The interface of CoreFoundation that guest/session/session.c links against: the install
+# name and the names of the functions it calls. Written by hand; no file of an SDK.
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ _CFShow, _CFRelease ]
+...

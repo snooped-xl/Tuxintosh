@@ -1,0 +1,199 @@
+use crate::gpu::DeviceType;
+
+/// The exit statuses of the candidate executor's processes (`corpus-vulkan`): one per [`ExecutorError`](crate::check::admission::ExecutorError) kind that is not a failure, so a caller that runs them as processes
+/// (`corpus-vulkan --batch`) reads the kind from the status. A failure exits 1, and so does a
+/// mismatch, whose row the store then holds; a timed-out device wait exits
+/// [`crate::gpu::wait::HANG_EXIT_CODE`].
+pub mod exit_status {
+    /// A run refused by policy (`execution_refused{...}`), distinct from a failure (1).
+    pub const REFUSED: i32 = 3;
+    /// A case the engine executor cannot run (`not_supported{...}`): the product refused it,
+    /// the device did not enable what it needs, or the executor does not implement it.
+    pub const NOT_SUPPORTED: i32 = 4;
+    /// An engine run whose device worker died by a signal (`device_crash{...}`): a driver or
+    /// executor fault, never evidence.
+    pub const DEVICE_CRASH: i32 = 5;
+    /// A case with no current Metal observation to compare against
+    /// (`needs_metal_qualification{...}`): qualify it on Metal first. Nothing ran.
+    pub const NEEDS_METAL: i32 = 6;
+    /// A run recorded under a C3 venue whose device is unlike the venue's profile
+    /// (`venue_mismatch{...}`). Nothing was recorded, and a batch stops.
+    pub const VENUE_MISMATCH: i32 = 7;
+}
+
+/// Create a render row's pipeline on `device` from the binder layout its artifact carries, time
+/// the creation, and destroy it. Nothing is bound or drawn.
+pub fn create_acceptance_pipeline(
+    device: DeviceType,
+    pipeline: &metal2vulkan::pipeline::RenderPipeline,
+) -> Result<crate::acceptance::Acceptance, crate::acceptance::AcceptanceError> {
+    platform::create_acceptance_pipeline(device, pipeline)
+}
+
+/// The sweep's one runtime device of a kind, opened under the validation layer: each kernel row's
+/// pipeline state made on it, as a guest's kernel is made, and one dispatch of one representative
+/// threadgroup of it encoded, never committed; what the runtime, the driver and the layer
+/// answered.
+pub use platform::RuntimeKernels;
+
+/// Restrict every Vulkan context this process opens to committed device profile `stem` through
+/// `VK_LAYER_KHRONOS_profiles` (a command's `--profiles-layer P`). Call it once, before any device
+/// opens. Each restricted context checks that the device has the profile and reports exactly it
+/// before its device is created, and its rows record the layer and the profile and are stored in
+/// the profile's own slot.
+pub fn restrict_devices_to(stem: &str) -> Result<(), String> {
+    platform::restrict_devices_to(stem)
+}
+
+/// Refuses committed profile `stem` as a restriction when the profiles layer cannot present it as
+/// the product reads it (a requirements document): what `restrict_devices_to` checks first, and a
+/// batch restricted to it checks before its first run, so no run is tried.
+pub fn check_presentable(stem: &str) -> Result<(), String> {
+    platform::check_presentable(stem)
+}
+
+/// The `VkFormatProperties3` supplement of a venue profile's `vulkaninfo --json` capture
+/// (`corpus-vulkan --capture-formats`): the identity of the device `device_type` selects, as a
+/// venue run selects it, and the three `VkFormatFeatureFlags2` masks of every format the pinned
+/// registry names that it exposes. Physical-device queries only.
+pub fn capture_formats(device_type: DeviceType) -> Result<serde_json::Value, String> {
+    platform::capture_formats(device_type)
+}
+
+/// The runtime's device measurements (`corpus-vulkan --probe-runtime`): on the device `device_type`
+/// selects, as a venue run selects it, in a validated context of its own, host memory imported
+/// without a copy (`VK_EXT_external_memory_host`) and used by a dispatch, linear images over a
+/// buffer's memory (pitches, aliasing, and explicit layouts through
+/// `VK_EXT_image_drm_format_modifier`), and the fragment's depth (whether `FragCoord.z`, clamped to
+/// the viewport's range, is the depth the device's own test stores). The report is JSON. A GPU
+/// probe checks the hang tripwire first, as every device open does, and every wait is bounded.
+pub fn probe_runtime(device_type: DeviceType) -> Result<serde_json::Value, String> {
+    platform::probe_runtime(device_type)
+}
+
+/// The committed profile every Vulkan context this process opens is restricted to
+/// ([`restrict_devices_to`]), which an engine device worker applies before it opens a device.
+/// Reading it decides that there is none if none was set.
+pub(crate) fn requested_restriction() -> Option<String> {
+    platform::requested_restriction()
+}
+
+/// Write every validation-layer message that fails a row to stderr as the layer reports it, for
+/// this whole process (the engine device worker's setting).
+pub(crate) fn echo_validation_messages() {
+    platform::echo_validation_messages();
+}
+
+/// Refuse candidate execution on macOS: its Vulkan is MoltenVK's, which no candidate runs on.
+fn validate_host() -> Result<(), String> {
+    if cfg!(target_os = "macos") {
+        return Err("Vulkan candidate execution is not available on macOS".into());
+    }
+    Ok(())
+}
+
+pub(crate) mod device_facts;
+pub mod engine;
+pub(crate) mod unsupported_set;
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod platform;
+/// The replay player's device tests run under the layer as the candidate runs do.
+#[cfg(all(
+    test,
+    any(m2v_gpu, m2v_cpu_icd),
+    any(target_os = "linux", target_os = "macos")
+))]
+pub(crate) use platform::LayerOn;
+/// The replay stand-in's device keeps its loader word as the candidate's context does.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use platform::LoaderWord;
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+mod platform {
+    use super::*;
+    use crate::check::admission::ExecutorError;
+
+    pub fn restrict_devices_to(_stem: &str) -> Result<(), String> {
+        Err("candidate execution is supported only on Linux and macOS".into())
+    }
+
+    pub fn capture_formats(_device_type: DeviceType) -> Result<serde_json::Value, String> {
+        Err("device captures are supported only on Linux and macOS".into())
+    }
+
+    pub fn probe_runtime(_device_type: DeviceType) -> Result<serde_json::Value, String> {
+        Err("device probes are supported only on Linux and macOS".into())
+    }
+
+    pub fn venue_check(
+        _device_type: DeviceType,
+        _venue: &crate::c3::VenueProfile,
+        _allowed: &[crate::c3::DeviceIdentity],
+    ) -> Result<crate::c3::VenueCheck, String> {
+        Err("candidate execution is supported only on Linux and macOS".into())
+    }
+
+    pub fn create_acceptance_pipeline(
+        _device: DeviceType,
+        _pipeline: &metal2vulkan::pipeline::RenderPipeline,
+    ) -> Result<crate::acceptance::Acceptance, crate::acceptance::AcceptanceError> {
+        Err(crate::acceptance::AcceptanceError::DeviceUnavailable(
+            "pipeline creation is supported only on Linux and macOS".into(),
+        ))
+    }
+
+    /// No device opens here.
+    pub struct RuntimeKernels(std::convert::Infallible);
+
+    impl RuntimeKernels {
+        pub fn open(
+            _device: DeviceType,
+        ) -> Result<RuntimeKernels, crate::acceptance::AcceptanceError> {
+            Err(crate::acceptance::AcceptanceError::DeviceUnavailable(
+                "pipeline creation is supported only on Linux and macOS".into(),
+            ))
+        }
+
+        pub fn accept(
+            &mut self,
+            _row: &crate::acceptance::RuntimeRow<'_>,
+        ) -> Result<crate::acceptance::Acceptance, crate::acceptance::AcceptanceError> {
+            match self.0 {}
+        }
+
+        pub fn finish(self) -> Result<(), String> {
+            match self.0 {}
+        }
+    }
+
+    pub fn execute_runtime(
+        _device: DeviceType,
+        _case_id: &str,
+        _case: &super::engine::ComputeCase,
+        _kernel: super::engine::RuntimeKernel<'_>,
+    ) -> super::engine::RunAttempt {
+        super::engine::RunAttempt::of(Err(
+            "candidate execution is supported only on Linux and macOS".into(),
+        ))
+    }
+
+    pub fn echo_validation_messages() {}
+
+    pub fn requested_restriction() -> Option<String> {
+        None
+    }
+
+    pub fn check_presentable(_stem: &str) -> Result<(), String> {
+        Err("profile restriction is supported only on Linux and macOS".into())
+    }
+
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub fn opened_worker_device(
+        _device: DeviceType,
+    ) -> Result<crate::worker::compile::WorkerDevice, ExecutorError> {
+        Err("candidate execution is supported only on Linux and macOS".into())
+    }
+}

@@ -1,0 +1,59 @@
+//! The window's OS side, one file per OS: the render thread and what it draws on (`Surface`), the
+//! window's opening, changes and end on the OS's UI thread, the
+//! host's screens, and the keyboard's kind.
+//!
+//! - **macOS** (`native/macos.rs`): AppKit, on the main thread but for the render thread; or,
+//!   built with the `macos-sdl` feature and run with `REIMS_VGPU_WINDOW_IMPL=sdl`, SDL3 in
+//!   AppKit's application there, with AppKit's window's extensions over SDL's `NSWindow`
+//!   (`native/macos/sdl.rs`).
+//! - **Linux and Windows** (`native/sdl_thread.rs`): SDL3, on Wayland or X11, or Win32, on the
+//!   library's UI thread (`reims-vgpu.ui`) but for the render thread, which draws into the
+//!   window's Vulkan swapchain; the window's shell and cursor are SDL's shared ones (`sdl`), with
+//!   the SDL thread's side in `native/sdl_thread/sdl.rs`, and what each OS adds in its own file
+//!   (`native/linux.rs`: the window system the windows open through, and the GPU a Wayland
+//!   compositor composites on; `native/windows.rs`).
+//! - **Android** (`native/android.rs`): the `ANativeWindow` the host gives the library
+//!   ([`set_native_window`]), which a render thread of the library's draws into through a Vulkan
+//!   swapchain over it; no UI thread, and no input.
+
+#[cfg(target_os = "android")]
+mod android;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+mod sdl_thread;
+#[cfg(target_os = "windows")]
+mod windows;
+
+// What the OS adds under the SDL thread's windows: the window system they open through, the GPU
+// its compositor composites on, its names for the release chord's keys in the title, and on Linux
+// the rates a screen's DRM connector lists and an X11 window's resize steps.
+#[cfg(target_os = "linux")]
+use linux::{
+    HOST_OS, ask_x11_steps, compositor_device, connector_rates, direct_plane, window_system,
+};
+#[cfg(target_os = "windows")]
+use windows::{HOST_OS, compositor_device, window_system};
+
+#[cfg(target_os = "android")]
+pub(crate) use android::{
+    Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+};
+#[cfg(target_os = "android")]
+pub use android::{replace_native_window, set_native_window};
+#[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+pub(crate) use macos::sdl as sdl_os;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::shape_checks;
+#[cfg(target_os = "macos")]
+pub(crate) use macos::{
+    Surface, close, cursor_changed, guest_mode_changed, host_screens, input_takes, is_iso_keyboard,
+    launched, monitored_events, now, open, pointer_dropped, quit_requested, screens_changed,
+};
+#[cfg(any(target_os = "linux", target_os = "windows"))]
+pub(crate) use sdl_thread::{
+    Surface, close, cursor_changed, guest_mode_changed, host_screens, now, open, pointer_dropped,
+    sdl as sdl_os,
+};

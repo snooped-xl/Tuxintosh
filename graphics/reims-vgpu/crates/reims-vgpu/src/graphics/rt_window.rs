@@ -1,0 +1,520 @@
+//! A graphics display's window sink on the rt platform: [`RtScanoutSink`] makes a presenter over a
+//! swapchain of the window's surface on rt's device ([`RtSwapchain`], rt's drawables), and each
+//! draw draws the display into the swapchain's next image (`super::sink`), and presents it.
+//!
+//! **The compositor's GPU.** The window presents from rt's device, the process's one device,
+//! wherever the host's compositor composites it. Where that is another GPU (the window system
+//! names it: [`VulkanTarget::compositor_device`]), each image presented crosses to it through the
+//! window system (an RTX 3090 on PCIe 3.0 x4 spends 16.4 ms of its link on a 3648 x 2039
+//! present, the module doc of `reims_vgpu_vulkan::swapchain`). No window device is made on the
+//! compositor's GPU: rt makes one device for everything. The route is logged once a sink, at its
+//! first presenter.
+//!
+//! **The window system.** Before the first window opens, the window crate asks the sink whether
+//! rt's device presents to each window system of the host's session (on Linux the Wayland
+//! compositor and the X server, `reims_vgpu_window::winsys`), of a window it makes for the
+//! question and never shows: rt's swapchain's `presents_to`, which makes a surface of the window
+//! and asks what the swapchain asks of a window's surface. The windows open through one it
+//! presents to, so that a window gets a swapchain.
+//!
+//! **A lost device.** Once rt's device is known lost, which nothing makes again
+//! (`reims_vgpu_vulkan::rt_platform::swapchain`'s module doc, "A lost device"), a presenter's draw
+//! answers [`Drawn::Lost`] with no Vulkan call made: the window keeps it, and the frame it shows,
+//! to its end. The sink makes no presenter on a lost device, nor the window's surface: a window
+//! made after the loss stays empty.
+//!
+//! **The window's plane.** On Linux under Wayland, a presenter keeps the window's direct route
+//! (`super::direct`), over the plane its window gives it: each draw first has the route decide
+//! the frame (`ScanoutDraw::on_plane`), and a frame shown on the plane takes no image of the
+//! swapchain and draws nothing. The plane shows frames only once the swapchain has presented one
+//! of the drawable's size, so the window's own surface has a buffer of its size under the plane.
+//!
+//! **A frame's GPU time** is counted for the host's summary where it counts the window's times
+//! (`reims_vgpu_vulkan::rt_platform::window_times`): a completed handler of the frame's command
+//! buffer, added after its presents' handler and before its commit, hands on its GPU start and
+//! end.
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use reims_vgpu_graphics::region::Region;
+use reims_vgpu_vulkan::RtPlatform;
+use reims_vgpu_vulkan::core::platform::command::{CommandBuffer as _, CompletedInfo};
+use reims_vgpu_vulkan::core::raise::OnFault;
+use reims_vgpu_vulkan::rt_platform::swapchain::RtSwapchain;
+use reims_vgpu_vulkan::rt_platform::window_times;
+use reims_vgpu_vulkan::swapchain::{Acquired, Refused};
+use reims_vgpu_window::{
+    Drawn, DrawnCursor, DrawnOverlay, FrameSink, PixelRect, Presenter, VulkanTarget, WindowSystem,
+};
+
+use super::sink::ScanoutDraw;
+use super::{Presented, Shown};
+use crate::entry;
+use crate::entry::no_catch;
+
+/// The sink of a graphics display on the rt platform, over `region`; `None` where rt refuses a
+/// queue.
+pub(super) fn sink(
+    platform: Arc<RtPlatform>,
+    region: &Arc<Region>,
+    shown: &Arc<Shown>,
+    presented: &Arc<Presented<RtPlatform>>,
+) -> Option<Arc<dyn FrameSink>> {
+    let draw = ScanoutDraw::new(platform, region, shown, presented)?;
+    Some(Arc::new(RtScanoutSink {
+        draw: Arc::new(draw),
+        routed: AtomicBool::new(false),
+    }))
+}
+
+/// What presents a graphics display's scanout in its window on the rt platform.
+pub(super) struct RtScanoutSink {
+    /// The scanout's buffer, the queue and the scanout on rt's device; shared with the
+    /// presenters.
+    draw: Arc<ScanoutDraw<RtPlatform>>,
+    /// The route was logged (the module doc).
+    routed: AtomicBool,
+}
+
+impl RtScanoutSink {
+    /// Logs where the window is composited, against rt's device, once (the module doc).
+    fn log_route(&self, target: &dyn VulkanTarget) {
+        if self.routed.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let Some(node) = target.compositor_device() else {
+            log::info!(
+                target: "reims_vgpu::graphics",
+                "the window system names no GPU the window is composited on: the window presents \
+                 from the runtime's GPU"
+            );
+            return;
+        };
+        let (major, minor) = node;
+        match self.draw.device.composited_here(node) {
+            Some(true) => log::info!(
+                target: "reims_vgpu::graphics",
+                "the window is composited on DRM node {major}:{minor}, the runtime's GPU: the \
+                 window presents from it"
+            ),
+            Some(false) => log::info!(
+                target: "reims_vgpu::graphics",
+                "the window is composited on DRM node {major}:{minor}, another GPU than the \
+                 runtime's: the window presents from the runtime's GPU, each present crossing to \
+                 the compositor's through the window system (the rt platform makes no window \
+                 device there)"
+            ),
+            None => log::info!(
+                target: "reims_vgpu::graphics",
+                "the window is composited on DRM node {major}:{minor}, and the runtime's GPU names \
+                 no DRM node: the window presents from the runtime's GPU"
+            ),
+        }
+    }
+}
+
+impl FrameSink for RtScanoutSink {
+    /// The window's surface on rt's instance and a swapchain over it on rt's device; none where
+    /// either is refused, or rt's device is known lost (the module doc, "A lost device"), which is
+    /// logged.
+    fn presenter(&self, target: &dyn VulkanTarget) -> Option<Box<dyn Presenter>> {
+        if self.draw.device.is_lost() {
+            log::warn!(
+                target: "reims_vgpu::graphics",
+                "no swapchain for the graphics display's window: rt's device is lost, which \
+                 nothing makes again, and the window stays empty"
+            );
+            return None;
+        }
+        self.log_route(target);
+        match swapchain_over(&self.draw, target) {
+            Ok(swapchain) => Some(Box::new(RtPresenter {
+                draw: Arc::clone(&self.draw),
+                swapchain,
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                direct: target.direct_plane().map(super::direct::DirectRoute::new),
+                #[cfg(any(target_os = "linux", target_os = "android"))]
+                presented_size: None,
+            })),
+            Err(refused) => {
+                log::warn!(
+                    target: "reims_vgpu::graphics", kind:% = refused;
+                    "no swapchain for the graphics display's window ({refused}): it stays empty"
+                );
+                None
+            }
+        }
+    }
+
+    /// Whether rt's device presents to `system`'s window, a window the window crate made for the
+    /// question (the module doc, "The window system"), and why not where it does not; not once
+    /// the device is known lost, which presents nothing.
+    fn presents_to(&self, system: WindowSystem) -> Option<Result<(), String>> {
+        if self.draw.device.is_lost() {
+            return Some(Err("the GPU's device is lost".to_owned()));
+        }
+        // SAFETY: the window crate's connection and window, live and its own during the call.
+        let answer = entry::run(|_| unsafe { RtSwapchain::presents_to(&self.draw.device, system) });
+        Some(answer.map_err(|refused| refused.to_string()))
+    }
+}
+
+/// A swapchain over the window's surface `target` makes on the instance of `draw`'s device.
+fn swapchain_over(
+    draw: &ScanoutDraw<RtPlatform>,
+    target: &dyn VulkanTarget,
+) -> Result<RtSwapchain, Refused> {
+    // SAFETY: the target makes the surface on the instance it is given, and hands it over.
+    entry::run(|_| unsafe {
+        RtSwapchain::over(&draw.device, |get_instance_proc_addr, instance| {
+            target.create_surface(get_instance_proc_addr, instance)
+        })
+    })
+}
+
+/// A graphics window's presenter on the rt platform: the scanout's draw and the window's
+/// swapchain, on its render thread, and on Linux the window's direct route, where its window
+/// system gives it a plane (`super::direct`).
+struct RtPresenter {
+    /// The scanout's buffer, the queue and the scanout.
+    draw: Arc<ScanoutDraw<RtPlatform>>,
+    /// The swapchain.
+    swapchain: RtSwapchain,
+    /// The window's direct route, over its plane, where the window system gives one: dropped
+    /// with the presenter, before the window goes, as the swapchain is.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    direct: Option<super::direct::DirectRoute>,
+    /// The drawable's size the swapchain last presented: the plane shows frames only once the
+    /// window's own surface has a buffer of the window's size under it.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    presented_size: Option<(u64, u64)>,
+}
+
+#[cfg(target_os = "android")]
+impl super::DrawnPresents<RtPlatform> {
+    /// A drawable's scheduled callback runs after Vulkan accepted its submission, or on
+    /// retirement with Error. Only the former orders the next GPU write after this copy.
+    pub(super) fn on_window_submission(
+        &self,
+        buffer: &metal2vulkan_runtime::CommandBuffer,
+    ) -> Result<(), metal2vulkan_runtime::Error> {
+        if let Some(source) = self.hold.as_ref().filter(|h| h.queued) {
+            let source = Arc::clone(source);
+            buffer.add_scheduled_handler(move |buffer| {
+                if buffer.status() == metal2vulkan_runtime::CommandBufferStatus::Scheduled {
+                    source.notify_copied();
+                }
+            })?;
+        }
+        Ok(())
+    }
+}
+
+impl Presenter for RtPresenter {
+    /// The window's direct route's look, where the window has one and it waits on a release
+    /// (`super::direct`): nothing otherwise, with no runtime entry, as on every host without a
+    /// plane.
+    fn look(&mut self) -> reims_vgpu_window::Look {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        if let Some(route) = self.direct.as_mut()
+            && route.waits()
+        {
+            return entry::run(|_| self.draw.look(route));
+        }
+        reims_vgpu_window::Look::default()
+    }
+
+    /// The next image, the display drawn into it, with `cursor` drawn over it where the window
+    /// draws the guest's cursor (`sink`'s module doc, "The guest's cursor") and `overlay` over all
+    /// of it where the window shows one ("The window's overlay"), and its present once
+    /// rt has scheduled the draw; nothing, the image kept for the next draw, where the draw is
+    /// refused (`sink`'s module doc, "A refused draw"), or rt refuses its present or its commit.
+    fn draw(
+        &mut self,
+        drawable: (u64, u64),
+        scale: f64,
+        region: PixelRect,
+        cursor: Option<&DrawnCursor>,
+        overlay: Option<&DrawnOverlay>,
+    ) -> Drawn {
+        entry::run(|_| {
+            self.draw.drawn(drawable, scale);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            if let Some(route) = self.direct.as_mut() {
+                let device = &self.draw.device;
+                let here = |node: (u32, u32)| device.composited_here(node);
+                let frame = super::sink::PlaneFrame {
+                    drawable,
+                    scale,
+                    region,
+                    cursor: cursor.is_some(),
+                    overlay: overlay.is_some(),
+                    own_pass: self.presented_size != Some(drawable),
+                    here: &here,
+                };
+                if self.draw.on_plane(route, &frame) == super::direct::Took::Plane {
+                    return Drawn::Presented;
+                }
+            }
+            let frame = match self.swapchain.acquire(drawable) {
+                Acquired::Image(frame) => frame,
+                Acquired::Retry => return Drawn::Retry,
+                // A take that ends answers Failed, or Lost where the device is lost.
+                Acquired::Failed => return Drawn::Ended,
+                Acquired::Lost => return Drawn::Lost,
+            };
+            let Some(texture) = self.swapchain.texture(frame) else {
+                return Drawn::Nothing;
+            };
+            let swapchain = &self.swapchain;
+            let committed = self.draw.scoped(|| {
+                let (command_buffer, presents) =
+                    self.draw.encode(texture, region, cursor, overlay)?;
+                // A draw dropped here answers its presents at the next refresh.
+                if !swapchain.encode_ready(frame, &command_buffer) {
+                    return None;
+                }
+                #[cfg(target_os = "android")]
+                presents.on_window_submission(command_buffer.rt()).ok()?;
+                presents.after(&command_buffer);
+                if window_times::on() {
+                    // Its GPU time, for the host's summary (the module doc).
+                    let ran = Box::new(|info: CompletedInfo| {
+                        window_times::frame_ran(info.gpu_times_ns);
+                    });
+                    no_catch(command_buffer.add_completed_handler(OnFault::Die, ran));
+                }
+                no_catch(command_buffer.commit(OnFault::Die));
+                Some(command_buffer)
+            });
+            let Some(command_buffer) = committed else {
+                return Drawn::Nothing;
+            };
+            match self.swapchain.present(frame, &command_buffer) {
+                true => {
+                    #[cfg(any(target_os = "linux", target_os = "android"))]
+                    {
+                        self.presented_size = Some(drawable);
+                        if let Some(route) = self.direct.as_mut() {
+                            self.draw.presented_own(route);
+                        }
+                    }
+                    Drawn::Presented
+                }
+                false => Drawn::Nothing,
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::AtomicU32;
+    use std::time::Duration;
+
+    use ash::vk;
+    use reims_vgpu_window::{Window, WindowConfig};
+
+    use super::*;
+
+    /// A window that makes no surface, counting the surfaces asked of it.
+    #[derive(Default)]
+    struct Counting(AtomicU32);
+
+    impl VulkanTarget for Counting {
+        fn create_surface(
+            &self,
+            _get_instance_proc_addr: vk::PFN_vkGetInstanceProcAddr,
+            _instance: vk::Instance,
+        ) -> Option<vk::SurfaceKHR> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            None
+        }
+    }
+
+    #[cfg(target_os = "android")]
+    #[test]
+    fn copy_notice_survives_a_draw_that_retires_without_running() {
+        use super::super::{DisplayHold, DisplayHoldAnswers};
+        use reims_vgpu_vulkan::core::platform::command::CommandQueue as _;
+        use reims_vgpu_vulkan::core::platform::device::GpuDevice as _;
+
+        let platform = crate::rt_test_end::platform();
+        let device = platform.system_default_device().expect("a Vulkan device");
+        let gate = device.rt().new_shared_event().unwrap();
+        let frame = Arc::new(Presented::<RtPlatform>::default());
+        for queued in [true, false] {
+            let count = Arc::new(AtomicU32::new(0));
+            let observed = Arc::clone(&count);
+            let hold = Arc::new(DisplayHold {
+                span: None,
+                queued,
+                stamps: Default::default(),
+                answers: parking_lot::Mutex::new(DisplayHoldAnswers {
+                    copied: Some(Box::new(move || {
+                        observed.fetch_add(1, Ordering::SeqCst);
+                    })),
+                    ..Default::default()
+                }),
+            });
+            let ran = device.rt().new_shared_event().unwrap();
+            for attempt in 0..=2 {
+                let queue = device.new_command_queue().unwrap();
+                let buffer = queue.command_buffer(OnFault::Return).unwrap().unwrap();
+                if attempt == 0 {
+                    buffer
+                        .rt()
+                        .encode_wait_for_event(gate.as_event(), 1)
+                        .unwrap();
+                }
+                buffer
+                    .rt()
+                    .encode_signal_event(ran.as_event(), attempt + 1)
+                    .unwrap();
+                let mut draw = frame.drawn();
+                draw.hold = Some(Arc::clone(&hold));
+                draw.on_window_submission(buffer.rt()).unwrap();
+                draw.after(&buffer);
+                buffer.commit(OnFault::Return).unwrap();
+                if attempt == 0 {
+                    queue.rt().abandon();
+                }
+                buffer.wait_until_completed(OnFault::Return).unwrap();
+                assert_eq!(
+                    buffer.rt().error(),
+                    (attempt == 0).then_some(metal2vulkan_runtime::CommandBufferError::NotRun)
+                );
+                assert_eq!(
+                    ran.signaled_value(),
+                    if attempt == 0 { 0 } else { attempt + 1 }
+                );
+                assert_eq!(count.load(Ordering::SeqCst), u32::from(attempt > 0));
+            }
+        }
+    }
+
+    /// On the host's GPU, once rt's device is lost (here a loss reported to rt as its own
+    /// `vkQueueSubmit2`'s, rt's `Device::report_loss`) the sink makes no presenter, and asks the
+    /// window for no surface: a window made after the loss stays empty (the module doc, "A lost
+    /// device")
+    #[test]
+    fn on_vulkan_a_lost_device_s_sink_asks_for_no_surface() {
+        let platform = crate::rt_test_end::platform();
+        entry::run(|_| {
+            let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
+            let shown = Arc::new(Shown::default());
+            let presented = Arc::new(Presented::<RtPlatform>::default());
+            let draw = ScanoutDraw::new(Arc::clone(&platform), &region, &shown, &presented);
+            let sink = RtScanoutSink {
+                draw: Arc::new(draw.expect("the scanout's draw on rt's device")),
+                routed: AtomicBool::new(false),
+            };
+            let window = Counting::default();
+            assert!(
+                sink.presenter(&window).is_none(),
+                "no surface, no presenter"
+            );
+            assert_eq!(window.0.load(Ordering::SeqCst), 1, "asked before the loss");
+            let loss = metal2vulkan_runtime::DeviceLoss {
+                call: "vkQueueSubmit2",
+                result: vk::Result::ERROR_DEVICE_LOST,
+                fault: None,
+            };
+            sink.draw.device.rt().report_loss(loss);
+            assert!(sink.presenter(&window).is_none());
+            assert_eq!(window.0.load(Ordering::SeqCst), 1, "asked for none after");
+        });
+    }
+
+    /// On the host's desktop, a display's window opens through a window system rt's device
+    /// presents to (`reims_vgpu_window::winsys`), and shows: it presents its first frame within
+    /// a few seconds. Ignored, as it opens a window on the desktop: a harness runs it in a job
+    /// with the session's `WAYLAND_DISPLAY` and `DISPLAY`, holding the device's GPU and the
+    /// compositor's; with a `WAYLAND_DISPLAY` that names no compositor, the window opens through
+    /// X11, XWayland's, as on a GPU that presents to X11 alone. The harness unlocks the session
+    /// and turns its screens on first: KWin maps no X11 window while every screen is off, and
+    /// SDL's window then waits in `SDL_ShowWindow` with no frame made (docs/lessons.md).
+    /// `REIMS_VGPU_LOG=info` logs the answers, the choice and SDL's driver
+    #[test]
+    #[ignore = "opens a window on the host's desktop"]
+    fn on_vulkan_a_window_shows_on_the_desktop() {
+        let showed = on_the_desktop(WindowConfig::default(), (1280, 720), |_| {
+            // Up for a few seconds more, for a look at the desktop.
+            std::thread::sleep(Duration::from_secs(4));
+        });
+        assert!(showed, "the window presented no frame in 20 s");
+    }
+
+    /// On the host's desktop, the reims-graphics display's window keeping 16:9 shows, and stays
+    /// up while the test's standard input stays open, ten minutes at most, a new frame each
+    /// 50 ms: the window the shape lock's legs on X11 and Wayland drag, reading its size from the
+    /// window system after each move and after the release (`reims-vgpu-window`'s
+    /// `features.md`, "A shape kept"). It prints `SHAPED WINDOW SHOWN` once it shows. Ignored,
+    /// as it opens a window on the desktop; run as the test above is, with the window system's
+    /// `WAYLAND_DISPLAY` or `DISPLAY`
+    #[test]
+    #[ignore = "opens a window on the host's desktop"]
+    fn on_vulkan_a_shaped_window_stays_up_for_a_drag() {
+        use std::io::Read as _;
+        use std::sync::mpsc;
+
+        let config = WindowConfig {
+            keeps_its_size: true,
+            shape: Some(reims_vgpu_window::geometry::Shape::new(16, 9).expect("16:9")),
+            ..WindowConfig::default()
+        };
+        let showed = on_the_desktop(config, (1920, 1080), |window| {
+            println!("SHAPED WINDOW SHOWN");
+            let (closed, input) = mpsc::channel();
+            std::thread::Builder::new()
+                .name("drag-stdin".into())
+                .spawn(move || {
+                    let _ = std::io::stdin().read_to_end(&mut Vec::new());
+                    let _ = closed.send(());
+                })
+                .expect("the thread reading standard input");
+            for _ in 0..12_000 {
+                if input.try_recv().is_ok() {
+                    break;
+                }
+                window.new_frame();
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        });
+        assert!(showed, "the window presented no frame in 20 s");
+    }
+
+    /// Opens a display's window with `config` on rt's device, offering `mode`, and waits up to
+    /// 20 s for it to show, a new frame each 50 ms; where it shows, `held` has it, and it then
+    /// closes. Whether it showed.
+    fn on_the_desktop(config: WindowConfig, mode: (u16, u16), held: impl FnOnce(&Window)) -> bool {
+        reims_vgpu_vulkan::core::logging::init();
+        let platform = crate::rt_test_end::platform();
+        let region = Arc::new(Region::new(reims_vgpu_graphics::REGION_SIZE as usize).unwrap());
+        // Black with no scanout, as a display the guest does not drive draws (`sink`'s module
+        // doc), so the window has a frame to present.
+        let shown = Arc::new(Shown {
+            black_undriven: true,
+            ..Shown::default()
+        });
+        let presented = Arc::new(Presented::<RtPlatform>::default());
+        let window = Window::new(config, 0, reims_vgpu_window::handle::title(0));
+        window.offered_mode(mode.0, mode.1);
+        let made = entry::run(|_| sink(Arc::clone(&platform), &region, &shown, &presented));
+        window.attach(made.expect("a sink on rt's device"));
+        for _ in 0..400 {
+            if window.shown() {
+                break;
+            }
+            window.new_frame();
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let showed = window.shown();
+        if showed {
+            held(&window);
+        }
+        entry::run(|_| window.close());
+        showed
+    }
+}

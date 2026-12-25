@@ -1,0 +1,40 @@
+# Build outputs and firmware. work/ holds files of Apple. Never commit them.
+build/
+work/
+
+# Firmware and system files of Apple, wherever they are
+*.ipsw
+*.dmg
+*.aea
+*.pkg
+*.part
+dyld_shared_cache_*
+
+# Tool outputs
+__pycache__/
+*.pyc
+compile_commands.json
+CMakeUserPresets.json
+tools/fwprep/fwprep
+
+# Editors, desktop and local agent files
+.vscode/
+.idea/
+*.swp
+*~
+.DS_Store
+.directory
+.claude/
+CLAUDE.local.md
+
+# The work plan stays local
+PLAN.md
+
+/local/
+
+/graphics/build-rust/
+/graphics/bin/
+/graphics/lib/
+/graphics/linux-host/build/
+/graphics/linux-host/bin/
+/graphics/linux-host/lib/

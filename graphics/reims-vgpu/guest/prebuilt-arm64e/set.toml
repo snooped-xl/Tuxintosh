@@ -1,0 +1,37 @@
+# The kexts an arm64 macOS guest's Ambrosia config places for the reims-graphics
+# device: one [[kext]] per Kernel > Add entry, in order, each the bundle
+# beside this file named by BundlePath. Written by `make -C guest prebuilt-arm64e`; do not edit.
+# The keys are OpenCore's, but sha256, the SHA-256 of the entry's executable.
+format = 1
+MinKernel = "23.0.0"
+MaxKernel = ""
+
+[[kext]]
+BundlePath = "Graft-arm64e.kext"
+ExecutablePath = "Contents/MacOS/Graft"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "23.0.0"
+MaxKernel = ""
+Comment = "Binds and routes the owned guest kexts"
+sha256 = "2f405e84ddd1414b6ac32e813a4369a6d4681d9c6e7331b933bb719761b1a31a"
+
+[[kext]]
+BundlePath = "ReimsGraphics.kext"
+ExecutablePath = "Contents/MacOS/ReimsGraphics"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "23.0.0"
+MaxKernel = ""
+Comment = "The reims-graphics display and accelerator"
+sha256 = "cdd42d9f5802dc05646769cfbec50ba3edcd15bc2bea5735d0fba139f545f526"
+
+[[kext]]
+BundlePath = "RgfxGate.kext"
+ExecutablePath = "Contents/MacOS/RgfxGate"
+PlistPath = "Contents/Info.plist"
+Arch = "arm64e"
+MinKernel = "23.0.0"
+MaxKernel = ""
+Comment = "Installs the reims-graphics Metal bundle and admits it"
+sha256 = "1a8aff2dd5d3da4d1a00888febaf7dd858d84dcc1f2812b07e17c3c5be43aebb"

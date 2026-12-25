@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// Mach memory entries (named memory objects) shared between processes: each is a backing
+// file in /.ikernel-shm/mem-<id> whose metadata sits in the shared arena.
+//
+// Mutable entries (MAP_MEM_VM_SHARE / NAMED_CREATE) are mapped MAP_SHARED so writes are
+// visible across processes. Immutable CoW snapshot entries (MAP_MEM_VM_COPY / large
+// mach_vm_copy) are always mapped MAP_PRIVATE, and write-protected in the local process
+// until a write occurs (on_write_fault / prepare_write), allowing repeated mach_vm_copy +
+// make_entry(VM_COPY) handoffs (e.g. lsd's 11.5 MiB CSStore) to run zero-copy.
+#pragma once
+#include <cstdint>
+
+namespace idroid::memobj {
+
+// Creates the shared table (first process, before any fork).
+void init();
+
+// mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
+// send right name in *name.
+int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t parent, uint32_t* name);
+
+// Whose ledger an entry's pages may be given to (mach_memory_entry_ownership): an object of
+// its own made with MAP_MEM_NAMED_CREATE and MAP_MEM_LEDGER_TAGGED or MAP_MEM_PURGABLE, not
+// a copy or the pages of a region of no such object. An entry of part of such an object (a
+// sub-entry, a region over part of its mapping) is the object's own entry here, so it can
+// give them as XNU's cannot (tests/abi/deviations.txt).
+enum class Ledger : uint8_t { kNone, kTagged, kPurgeable };
+Ledger ledger_of(uint64_t index);
+
+// A port naming entry `index` is gone (its last send right was released).
+void port_gone(uint64_t index);
+
+// Apfelkern: what the port of a memory entry carries (its kernel object data). The low bits
+// are the index of the entry. kEntryNoWrite is set if the entry was made without
+// VM_PROT_WRITE: XNU keeps a protection for each named entry, and mach_vm_map with a current
+// or maximum protection that the entry does not have returns KERN_INVALID_RIGHT. Chromium
+// tests a read-only shared memory handle this way and stops the process if the map works.
+inline constexpr uint64_t kEntryNoWrite = 1ull << 32;
+inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffull; }
+inline bool entry_no_write(uint64_t data) { return (data & kEntryNoWrite) != 0; }
+
+// Apfelkern: a direct MIG call borrows the named entry until it has installed
+// a mapping or acquired a reference of its own. A pinned view keeps its root.
+class PortPin {
+ public:
+  PortPin() = default;
+  PortPin(const PortPin&) = delete;
+  PortPin& operator=(const PortPin&) = delete;
+  ~PortPin() { if (data_) port_gone(data_); }
+  uint64_t data() const { return data_; }
+  // Only while the IPC lock protects a live memory-entry send right.
+  bool pin_under_ipc_lock(uint64_t data);
+
+ private:
+  uint64_t data_ = 0;
+};
+
+// mach_vm_map of a memory entry (by its index, the kobject data). Returns a kern_return_t.
+int map_entry(uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
+              uint64_t offset, bool copy, int cur_prot);
+// Cross-task mach_vm_map / mach_vm_remap into another guest task (mapped lazily on first access).
+int map_entry_remote(int target_task, uint64_t index, uint64_t* addr, uint64_t size, uint64_t mask,
+                     uint32_t flags, uint64_t offset, bool copy, int cur_prot);
+int remap_remote(int target_task, uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags,
+                 uint64_t src, bool copy, int* cur, int* max);
+// Async-signal-safe SIGSEGV hook for lazily realizing cross-task mappings.
+bool on_remote_fault(uint64_t addr);
+// Releases any pending cross-task mappings owned by a dying task.
+void task_gone(int task);
+
+// mach_vm_remap within this task: maps the pages at src again at *addr (file-backed
+// ranges map the same file; others are copied). Returns a kern_return_t.
+int remap(uint64_t* addr, uint64_t size, uint64_t mask, uint32_t flags, uint64_t src, bool copy,
+          int* cur, int* max);
+
+// mach_vm_copy within this task: large aligned, non-overlapping copies use CoW for one
+// private destination mapping and stage the source before copying across writable mappings.
+int vm_copy(uint64_t src, uint64_t size, uint64_t dst);
+
+// madvise(MADV_ZERO) within this task: the whole guest pages [addr, addr + size) read as zeroes
+// after. Whatever the memory is, ikernel does not fault on it. It ends at a page that XNU does
+// not zero, with the reason (a kern_return_t): one that cannot be written (1 if nothing is
+// mapped there, else 2), one of a file (2 if shared, 8 if private), or of a copy not written to
+// yet (8). The pages before it are zeroed, it and those after it are left as they were.
+int zero(uint64_t addr, uint64_t size);
+
+// Async-signal-safe SIGSEGV (SEGV_ACCERR) handler hook: if `addr` lies in a write-protected
+// CoW snapshot range whose logical protection includes PROT_WRITE, restores writable
+// protection (letting Linux MAP_PRIVATE CoW duplicate only touched pages) and returns true.
+bool on_write_fault(uint64_t addr);
+
+// Unprotects any write-protected CoW snapshot range overlapping [addr, addr + len) before
+// host kernel syscalls (read/pread/recv/madvise) write into it. Returns true if any range
+// was unprotected.
+bool prepare_write(uint64_t addr, uint64_t len);
+
+// What mach_vm_region answers: the first region of the guest's that ends above `at`, with its
+// logical protection. False: nothing above.
+struct Region {
+  uint64_t lo, hi, offset;
+  int prot;
+  bool shared;
+};
+bool region(uint64_t at, Region* out);
+
+// Keeps the per-process VMA cache in sync with unmaps, overwrites, mprotect, fork, and exec.
+void on_unmap(uint64_t addr, uint64_t len);
+// [addr, addr + len) is private anonymous memory ikernel has just made for the guest, readable and
+// writable (region_notes.h).
+void note_region(uint64_t addr, uint64_t len);
+// Its mapping becomes another, with the same bytes at the same place (vm::make_shareable).
+void forget_region(uint64_t addr, uint64_t len);
+void on_protect(uint64_t addr, uint64_t len, int new_prot);
+void reset_local();
+void reset_lock_after_fork();
+
+// Returns the logical guest protection for `addr` (restoring PROT_WRITE if `addr` is
+// temporarily write-protected for CoW). O(1) fast exit when no CoW mappings exist.
+int logical_prot(uint64_t addr, int host_prot);
+
+}  // namespace idroid::memobj

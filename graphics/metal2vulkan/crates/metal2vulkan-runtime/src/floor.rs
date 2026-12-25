@@ -1,0 +1,2524 @@
+//! The floor: the Vulkan version, extensions, features, limits, queue family and memory types the
+//! runtime requires of every device, the optional features it uses only where a device reports
+//! them, each choosing one of two forms, and those it enables where reported with no second form.
+//!
+//! [`PhysicalDevice::check`](crate::PhysicalDevice::check) queries a physical device and decides;
+//! the decision is a pure function of what it read, so a test can hand it any set of answers.
+//! Which memory types a buffer can use Vulkan answers only for a created device, so
+//! [`Device::new`](crate::Device::new) makes that last choice on the device.
+
+use ash::vk;
+use metal2vulkan::device::{EnableSet, VkExtension, VkFeature, KERNEL_BUFFER_BINDINGS};
+use std::ffi::{CStr, CString};
+use std::fmt;
+
+/// No Metal counterpart: the Vulkan version the runtime requires of the instance and of every
+/// device.
+pub const VERSION: u32 = vk::API_VERSION_1_3;
+
+/// No Metal counterpart: the instance extensions the runtime requires: presenting goes through a
+/// swapchain on the runtime's own device.
+pub const INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::surface::NAME];
+
+/// No Metal counterpart: the instance extensions instance creation enables where the loader offers
+/// them: the listing of portability devices, which the floor then checks as it checks any device.
+pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr] = &[ash::khr::portability_enumeration::NAME];
+
+/// The device extensions the runtime requires and device creation enables: presenting and lines drawn
+/// by Bresenham's rule, Metal's (`VK_EXT_line_rasterization`'s `bresenhamLines`).
+pub const DEVICE_EXTENSIONS: &[&CStr] = &[
+    ash::khr::swapchain::NAME,
+    ash::ext::line_rasterization::NAME,
+];
+
+/// No Metal counterpart: the time domains a device with clock calibration reads together, by
+/// which a device's calibration extension qualifies: its own clock, and the host clock of
+/// [`host_time`](crate::host_time) ([`HOST_DOMAIN`](crate::HOST_DOMAIN)).
+pub const TIME_DOMAINS: [vk::TimeDomainKHR; 2] =
+    [vk::TimeDomainKHR::DEVICE, crate::times::HOST_DOMAIN];
+
+/// The clock calibration extensions, in the order the floor takes them: device creation enables
+/// the first the device lists whose own time-domain query holds both of [`TIME_DOMAINS`], the KHR
+/// before the EXT it was promoted from, whose commands and structures are the same. A device with
+/// neither places GPU times by its completions (`times::Calibration`).
+pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
+    ash::khr::calibrated_timestamps::NAME,
+    ash::ext::calibrated_timestamps::NAME,
+];
+
+/// The device extensions device creation enables where the device lists them: the SIMD groups'
+/// reconvergence modes, each for the optional features of its own, quad control and the fragment
+/// shader interlock, for `shaderQuadControl` and `fragmentShaderPixelInterlock` where the device
+/// reports them, the shader stencil export, through which a fragment function's `[[stencil]]`
+/// output is the fragment's stencil reference (`FragStencilRefEXT`), the portability subset, which
+/// Vulkan requires enabled where a device lists it, with the portability features the floor asks
+/// of such a device and those of the others the translator names that it states, the vertex attribute divisor's two extensions, for the step-rate feature
+/// of their own: the KHR, and the EXT it was promoted from, whose feature and pipeline structures
+/// are the same and which a device may list alone, the imports' three: host memory by its
+/// address ([`Device::import_host_memory`](crate::Device::import_host_memory)), and a dma-buf
+/// (`Device::import_dma_buf`, on Unix) through the fd's, and the
+/// exports' ([`Device::new_exported_block`](crate::Device::new_exported_block)): the fd's and
+/// the dma-buf's again, an NT handle's, and the foreign queue family a dma-buf's ownership
+/// transfers name, the semaphore fd's, through which a submission waits for a surface's release
+/// point, a Linux sync file (`Surface::wait_for_release`, on Linux), and the DRM format
+/// modifier, through which a dma-buf's surface lies in place
+/// ([`Device::new_exported_surface`](crate::Device::new_exported_surface)), and
+/// `VK_NV_linear_color_attachment`, with its `linearColorAttachment` feature where the device
+/// reports it, through which an opaque handle's surface plane whose `LINEAR` tiling renders only
+/// as a linear colour attachment lies in place, `VK_EXT_device_fault`, with its `deviceFault`
+/// feature, which Vulkan requires of a device that lists it, through which a lost device's fault
+/// report is read once, at its first loss ([`DeviceLoss::fault`](crate::DeviceLoss::fault)),
+/// `VK_EXT_pipeline_robustness`, with its `pipelineRobustness` feature where the device reports it,
+/// through which a kernel's pipeline contains its buffer arguments' storage buffers by robust
+/// buffer access 2, `VK_KHR_maintenance8` ([`MAINTENANCE8`]), for the
+/// optional feature of its own, `VK_EXT_extended_dynamic_state`, with its `extendedDynamicState`
+/// feature where the device reports it, which adds no form and no state of the runtime's, and
+/// `VK_EXT_sample_locations`, which has no feature, through which
+/// a render pass rasterizes at the sample positions its descriptor sets, where its properties
+/// hold them ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
+pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
+    ash::ext::robustness2::NAME,
+    ash::khr::shader_maximal_reconvergence::NAME,
+    ash::khr::shader_subgroup_uniform_control_flow::NAME,
+    ash::khr::shader_quad_control::NAME,
+    ash::ext::fragment_shader_interlock::NAME,
+    ash::ext::shader_stencil_export::NAME,
+    ash::khr::portability_subset::NAME,
+    ash::khr::vertex_attribute_divisor::NAME,
+    ash::ext::vertex_attribute_divisor::NAME,
+    ash::ext::external_memory_host::NAME,
+    ash::khr::external_memory_fd::NAME,
+    ash::khr::external_fence_fd::NAME,
+    ash::ext::external_memory_dma_buf::NAME,
+    ash::khr::external_memory_win32::NAME,
+    ash::ext::queue_family_foreign::NAME,
+    ash::khr::external_semaphore_fd::NAME,
+    ash::ext::image_drm_format_modifier::NAME,
+    ash::nv::linear_color_attachment::NAME,
+    ash::ext::device_fault::NAME,
+    ash::ext::pipeline_robustness::NAME,
+    MAINTENANCE8,
+    ash::ext::extended_dynamic_state::NAME,
+    ash::ext::sample_locations::NAME,
+];
+
+/// No Metal counterpart: `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of
+/// [`OPTIONAL_EXTENSIONS`], for its feature `maintenance8` ([`Maintenance8Features`]), through
+/// which a sample at a texel offset the shader computes takes the offset as its own `Offset`
+/// operand.
+pub const MAINTENANCE8: &CStr = c"VK_KHR_maintenance8";
+
+/// No Metal counterpart: `VkPhysicalDeviceMaintenance8FeaturesKHR`, of `VK_KHR_maintenance8`,
+/// which ash 0.38 does not declare, laid out as the registry defines it (`sType`, `pNext`,
+/// `maintenance8`), as the floor reads and enables it ([`Features`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct Maintenance8Features {
+    s_type: vk::StructureType,
+    pub(crate) p_next: *mut std::ffi::c_void,
+    /// `maintenance8`.
+    pub maintenance8: vk::Bool32,
+}
+
+// SAFETY: plain data; the chain pointer is cleared once the structure is read, as ash's
+// structures' are.
+unsafe impl Send for Maintenance8Features {}
+// SAFETY: as above.
+unsafe impl Sync for Maintenance8Features {}
+// SAFETY: it starts with `sType` and `pNext`, as the chain requires, and the registry lists both
+// structures in its `structextends`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for Maintenance8Features {}
+// SAFETY: as above.
+unsafe impl vk::ExtendsDeviceCreateInfo for Maintenance8Features {}
+
+impl Default for Maintenance8Features {
+    fn default() -> Maintenance8Features {
+        Maintenance8Features {
+            // `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_8_FEATURES_KHR`: extension number
+            // 575, offset 0.
+            s_type: vk::StructureType::from_raw(1_000_574_000),
+            p_next: std::ptr::null_mut(),
+            maintenance8: vk::FALSE,
+        }
+    }
+}
+
+/// The structure's size and members' offsets, as the registry's C declaration lays them out on a
+/// 64-bit target: a wrong declaration fails the build, not a driver call.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<Maintenance8Features>() == 24);
+    assert!(offset_of!(Maintenance8Features, p_next) == 8);
+    assert!(offset_of!(Maintenance8Features, maintenance8) == 16);
+};
+
+/// The device extensions of the attachment feedback loop, through which a draw reads, through a
+/// texture, an attachment its own pass renders (Metal's texture read of a render target):
+/// `VK_EXT_attachment_feedback_loop_layout`, its layout and its image usage,
+/// `VK_EXT_attachment_feedback_loop_dynamic_state`, its enable as dynamic state, which every render
+/// pipeline takes and each draw sets: the colour aspect for a draw that reads an attachment
+/// through the loop, none for any other, and `VK_KHR_dynamic_rendering_local_read`, through which
+/// a by-region barrier inside the rendering orders a read through the loop at the fragment's own
+/// pixel after the draws before it. Device creation enables the three, with their features, where
+/// the device lists the three and reports the three features, and none of them otherwise. A
+/// device without them, one with the loop's two alone included, reads attachments through a copy
+/// of the image, and renders every pass through a render pass object
+/// (`Capabilities::feedback_loop`).
+pub const ATTACHMENT_READ_EXTENSIONS: &[&CStr] = &[
+    ash::ext::attachment_feedback_loop_layout::NAME,
+    ash::ext::attachment_feedback_loop_dynamic_state::NAME,
+    ash::khr::dynamic_rendering_local_read::NAME,
+];
+
+/// The device extension of a colour attachment's tile image (`VK_EXT_shader_tile_image`), through
+/// which a fragment function's `[[color(n)]]` read (Metal's programmable blending) reads the
+/// attachment at its own pixel, coherent, in rasterization order, as Metal orders it, with no
+/// barrier and no end of the rendering. Device creation enables it, with its colour read feature
+/// (`shaderTileImageColorReadAccess`), where the device has the attachment feedback loop
+/// (`Capabilities::feedback_loop`), lists it, reports that feature and reports
+/// `shaderTileImageCoherentReadAccelerated`, and not otherwise
+/// (`Capabilities::tile_image_color_read`). A device without it reads through the feedback loop,
+/// ordered between draws alone, or without that through a render pass object's input attachments,
+/// ordered within a draw too where [`RASTER_ORDER_EXTENSIONS`] is enabled
+/// (`Capabilities::raster_order`) and between draws alone elsewhere. A read through it is
+/// undefined in a helper invocation where the device's
+/// `shaderTileImageReadFromHelperInvocation` is false (`PrecisionNote::UndefinedFetchInHelpers`,
+/// on every such read).
+pub const TILE_IMAGE_EXTENSIONS: &[&CStr] = &[ash::ext::shader_tile_image::NAME];
+
+/// No Metal counterpart: the device extension of unified image layouts
+/// (`VK_KHR_unified_image_layouts`, which ash 0.38 does not bind), through which the general
+/// layout serves every use of an image as well as each use's own layout does. Device creation
+/// enables it, with its feature `unifiedImageLayouts` ([`UnifiedImageLayoutsFeatures`]) and not
+/// `unifiedImageLayoutsVideo`, where the device lists it and reports that feature, and not
+/// otherwise (`Capabilities::unified_layouts`). On such a device every image of the runtime's
+/// keeps the general layout as its home, and a pass, blit, copy or staging write moves no image
+/// out of it; the feedback layout of a read through the attachment feedback loop, a drawable's
+/// present layout and an image's first use from the undefined layout stay as they are on every
+/// device. A device without it keeps each image in its use's own layout, with the moves between
+/// them.
+pub const UNIFIED_LAYOUT_EXTENSIONS: &[&CStr] = &[c"VK_KHR_unified_image_layouts"];
+
+/// No Metal counterpart: `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR`, of
+/// `VK_KHR_unified_image_layouts` ([`UNIFIED_LAYOUT_EXTENSIONS`]), which ash 0.38 does not declare,
+/// laid out as the registry defines it (`sType`, `pNext`, `unifiedImageLayouts`,
+/// `unifiedImageLayoutsVideo`), as the floor reads and enables it ([`Features`]).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct UnifiedImageLayoutsFeatures {
+    s_type: vk::StructureType,
+    pub(crate) p_next: *mut std::ffi::c_void,
+    /// `unifiedImageLayouts`.
+    pub unified_image_layouts: vk::Bool32,
+    /// `unifiedImageLayoutsVideo`: read, never enabled; the runtime makes no video image.
+    pub unified_image_layouts_video: vk::Bool32,
+}
+
+// SAFETY: plain data; the chain pointer is cleared once the structure is read, as ash's
+// structures' are.
+unsafe impl Send for UnifiedImageLayoutsFeatures {}
+// SAFETY: as above.
+unsafe impl Sync for UnifiedImageLayoutsFeatures {}
+// SAFETY: it starts with `sType` and `pNext`, as the chain requires, and the registry lists both
+// structures in its `structextends`.
+unsafe impl vk::ExtendsPhysicalDeviceFeatures2 for UnifiedImageLayoutsFeatures {}
+// SAFETY: as above.
+unsafe impl vk::ExtendsDeviceCreateInfo for UnifiedImageLayoutsFeatures {}
+
+impl Default for UnifiedImageLayoutsFeatures {
+    fn default() -> UnifiedImageLayoutsFeatures {
+        UnifiedImageLayoutsFeatures {
+            // `VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_UNIFIED_IMAGE_LAYOUTS_FEATURES_KHR`: extension
+            // number 528, offset 0.
+            s_type: vk::StructureType::from_raw(1_000_527_000),
+            p_next: std::ptr::null_mut(),
+            unified_image_layouts: vk::FALSE,
+            unified_image_layouts_video: vk::FALSE,
+        }
+    }
+}
+
+/// The structure's size and members' offsets, as the registry's C declaration lays them out on a
+/// 64-bit target: a wrong declaration fails the build, not a driver call.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use std::mem::{offset_of, size_of};
+    assert!(size_of::<UnifiedImageLayoutsFeatures>() == 24);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, p_next) == 8);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, unified_image_layouts) == 16);
+    assert!(offset_of!(UnifiedImageLayoutsFeatures, unified_image_layouts_video) == 20);
+};
+
+/// The device extension of rasterization-order attachment access
+/// (`VK_EXT_rasterization_order_attachment_access`), through which a fragment function's
+/// `[[color(n)]]` read (Metal's programmable blending) in place through an input attachment sees
+/// the colour writes of earlier primitives of its own draw at its pixel, as Metal orders it.
+/// Device creation enables it, with its colour feature (`rasterizationOrderColorAttachmentAccess`)
+/// and never its depth and stencil ones, where the device lacks the attachment feedback loop
+/// (`Capabilities::feedback_loop`), lists it and reports that feature, and not otherwise
+/// (`Capabilities::raster_order`): the own inputs subpass of a render pass object, which reads a
+/// pass's colours as its input attachments, takes its colour flag, and so do that subpass's
+/// pipelines that read input attachments, and no other pipeline. A device without it orders such
+/// a read after earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`, on every such
+/// read).
+pub const RASTER_ORDER_EXTENSIONS: &[&CStr] =
+    &[ash::ext::rasterization_order_attachment_access::NAME];
+
+/// The device extension of a sampler's border colour through a view's component mapping
+/// (`VK_EXT_border_color_swizzle`), after `VK_EXT_custom_border_color`, which it requires and of
+/// which no feature is enabled: device creation enables both, with the border swizzle's two
+/// features (`borderColorSwizzle` and `borderColorSwizzleFromImage`), where the device lists them
+/// and reports `borderColorSwizzleFromImage`, and none otherwise. No form differs: no sampler's
+/// create info chains
+/// `VkSamplerBorderColorComponentMappingCreateInfoEXT` on any device, since a sampler in the arrays
+/// meets every view, and the structure names one mapping. Where the feature is enabled, an
+/// opaque-black border sampled through a view whose mapping is not the identity reads through the
+/// view's mapping, as Metal's border does through the swizzle; elsewhere Vulkan leaves that texel
+/// undefined, and the sampler state's static note says so on every device
+/// ([`SamplerState::precision_note`](crate::SamplerState::precision_note)).
+pub const BORDER_SWIZZLE_EXTENSIONS: &[&CStr] = &[
+    ash::ext::custom_border_color::NAME,
+    ash::ext::border_color_swizzle::NAME,
+];
+
+/// The device extension of a fragment function's `[[barycentric_coord]]`
+/// (`VK_KHR_fragment_shader_barycentric`): device creation enables it, with its feature
+/// `fragmentShaderBarycentric`, where the device lists it and reports the feature, and neither
+/// otherwise, so [`Device::extensions`](crate::Device::extensions) names it only with its feature.
+pub const BARYCENTRIC_EXTENSIONS: &[&CStr] = &[ash::khr::fragment_shader_barycentric::NAME];
+
+/// The device extension of Metal's object and mesh functions (`VK_EXT_mesh_shader`): device
+/// creation enables it, with three features (`taskShader`, `meshShader` and `multiDrawIndirect`),
+/// where the device lists it and reports all three, and none of them otherwise, so
+/// [`Device::extensions`](crate::Device::extensions) names it only with its stages. A device
+/// without them refuses every mesh render pipeline state (the translator's
+/// `Unsupported{MeshShading}`, naming what the device lacks).
+pub const MESH_EXTENSIONS: &[&CStr] = &[ash::ext::mesh_shader::NAME];
+
+/// The device extensions of graphics pipeline libraries (`VK_KHR_pipeline_library`, and
+/// `VK_EXT_graphics_pipeline_library`, which requires it): device creation enables both, with
+/// `graphicsPipelineLibrary`, where the device lists both, reports the feature and answers
+/// `graphicsPipelineLibraryFastLinking` and
+/// `graphicsPipelineLibraryIndependentInterpolationDecoration`
+/// (`VkPhysicalDeviceGraphicsPipelineLibraryPropertiesEXT`), on a driver without
+/// [`DriverBug::PipelineLibraries`], and neither otherwise
+/// ([`Capabilities::pipeline_libraries`]). With them every render content's `VkPipeline` is a fast
+/// link of the content's libraries; without them it is one whole `VkPipeline`, as each is made
+/// there.
+pub const PIPELINE_LIBRARY_EXTENSIONS: &[&CStr] = &[
+    ash::khr::pipeline_library::NAME,
+    ash::ext::graphics_pipeline_library::NAME,
+];
+
+/// The device extensions of Metal's indirect command buffers of draws
+/// (`VK_EXT_device_generated_commands`) and of the one structure its preprocess memory takes
+/// beside it (`VkBufferUsageFlags2CreateInfoKHR`, for `VK_BUFFER_USAGE_2_PREPROCESS_BUFFER_BIT_EXT`),
+/// `VK_KHR_maintenance5`. Device creation enables both, with `deviceGeneratedCommands` and
+/// `maintenance5`, where the device lists both, reports both features and offers what
+/// [`IndirectCommandLimits`] needs at least; and neither otherwise, where an indirect command
+/// buffer is refused (`IndirectCommandsKind::Extension`). No other path reads either, so no form
+/// differs. Of what `maintenance5` changes, a core entry point past the asked Vulkan 1.3 answers
+/// null, and the runtime loads none.
+pub const INDIRECT_COMMANDS: &[&CStr] = &[crate::dgc::NAME, ash::khr::maintenance5::NAME];
+
+pub use crate::dgc::DgcFeatures;
+
+/// No Metal counterpart: what a device with [`INDIRECT_COMMANDS`] offers an indirect command
+/// buffer's execution: the most commands one execution runs, tokens a command takes, bytes into a
+/// command a token reads, and bytes of a command
+/// (`VkPhysicalDeviceDeviceGeneratedCommandsPropertiesEXT`'s `maxIndirectSequenceCount`,
+/// `maxIndirectCommandsTokenCount`, `maxIndirectCommandsTokenOffset` and
+/// `maxIndirectCommandsIndirectStride`), and whether its executions run the tessellation stages
+/// (its `supportedIndirectCommandsShaderStages`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct IndirectCommandLimits {
+    /// `maxIndirectSequenceCount`.
+    pub sequences: u32,
+    /// `maxIndirectCommandsTokenCount`.
+    pub tokens: u32,
+    /// `maxIndirectCommandsTokenOffset`.
+    pub token_offset: u32,
+    /// `maxIndirectCommandsIndirectStride`.
+    pub stride: u32,
+    /// `supportedIndirectCommandsShaderStages` holds the tessellation control and evaluation
+    /// stages, which an execution of patch draws of either kind runs: a buffer of them is refused
+    /// without
+    /// (`IndirectCommandsKind::TessellationStages`).
+    pub tessellation_stages: bool,
+}
+
+/// The translator's name for an extension device creation enables, where the translator names it.
+pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
+    if name == ash::khr::shader_maximal_reconvergence::NAME {
+        Some(VkExtension::KhrShaderMaximalReconvergence)
+    } else if name == ash::khr::shader_subgroup_uniform_control_flow::NAME {
+        Some(VkExtension::KhrShaderSubgroupUniformControlFlow)
+    } else if name == ash::khr::shader_quad_control::NAME {
+        Some(VkExtension::KhrShaderQuadControl)
+    } else if name == ash::ext::fragment_shader_interlock::NAME {
+        Some(VkExtension::ExtFragmentShaderInterlock)
+    } else if name == ash::khr::fragment_shader_barycentric::NAME {
+        Some(VkExtension::KhrFragmentShaderBarycentric)
+    } else if name == ash::ext::shader_stencil_export::NAME {
+        Some(VkExtension::ExtShaderStencilExport)
+    } else if name == ash::ext::robustness2::NAME {
+        Some(VkExtension::ExtRobustness2)
+    } else if name == ash::khr::portability_subset::NAME {
+        Some(VkExtension::KhrPortabilitySubset)
+    } else if name == ash::khr::vertex_attribute_divisor::NAME {
+        Some(VkExtension::KhrVertexAttributeDivisor)
+    } else if name == ash::ext::vertex_attribute_divisor::NAME {
+        Some(VkExtension::ExtVertexAttributeDivisor)
+    } else if name == MAINTENANCE8 {
+        Some(VkExtension::KhrMaintenance8)
+    } else if name == ash::ext::line_rasterization::NAME {
+        Some(VkExtension::ExtLineRasterization)
+    } else if name == ash::ext::rasterization_order_attachment_access::NAME {
+        Some(VkExtension::ExtRasterizationOrderAttachmentAccess)
+    } else if name == ash::ext::attachment_feedback_loop_layout::NAME {
+        Some(VkExtension::ExtAttachmentFeedbackLoopLayout)
+    } else if name == ash::khr::dynamic_rendering_local_read::NAME {
+        Some(VkExtension::KhrDynamicRenderingLocalRead)
+    } else if name == ash::ext::border_color_swizzle::NAME {
+        Some(VkExtension::ExtBorderColorSwizzle)
+    } else if name == ash::ext::custom_border_color::NAME {
+        Some(VkExtension::ExtCustomBorderColor)
+    } else if name == ash::ext::external_memory_host::NAME {
+        Some(VkExtension::ExtExternalMemoryHost)
+    } else if name == ash::ext::pipeline_robustness::NAME {
+        Some(VkExtension::ExtPipelineRobustness)
+    } else if name == ash::ext::extended_dynamic_state::NAME {
+        Some(VkExtension::ExtExtendedDynamicState)
+    } else if name == ash::ext::sample_locations::NAME {
+        Some(VkExtension::ExtSampleLocations)
+    } else if name == ash::ext::mesh_shader::NAME {
+        Some(VkExtension::ExtMeshShader)
+    } else if name == ash::ext::shader_tile_image::NAME {
+        Some(VkExtension::ExtShaderTileImage)
+    } else {
+        None
+    }
+}
+
+/// Slots in each texture array, the sampled and the storage, and in each texel-buffer array, the
+/// uniform and the storage: the most textures alive at once, each at its index in all four. A
+/// uniform texel buffer counts as a sampled image and a storage one as a storage image against the
+/// update-after-bind limits, whose least, per stage and per set, is 500,000 on a device that
+/// supports `descriptorIndexing`.
+pub(crate) const TEXTURES: u32 = 65_536;
+
+/// The elements past [`TEXTURES`] in the storage-texture array: runs of single-level storage views,
+/// each run a texture's levels, which a function written or read at a level other than the
+/// constant 0 indexes (`crate::arrays`), at indices no grant and no resource ID reaches. They count
+/// against the storage-image limits beside the arrays a resource ID reaches.
+pub(crate) const LEVEL_ELEMENTS: u32 = 65_536;
+
+/// The elements of one run of [`LEVEL_ELEMENTS`]: a texture's levels, at most 16 of a texture of
+/// 32,768 texels a side, past any texture Metal makes (16,384, 15 levels); so 4,096 runs.
+pub(crate) const LEVEL_RUN: u32 = 16;
+
+/// Optional tail elements past `2 * TEXTURES` in set 1 for unswizzled `[[color(n)]]` fetches.
+pub(crate) const FETCH_ELEMENTS: u32 = 4096;
+
+/// The indices of each sampler array a resource ID reaches: 0, nil, and the consumer's grants, 1
+/// to 3,999. 4000 is Vulkan's minimum `maxSamplerAllocationCount`, so every device can hold a
+/// sampler at every index.
+pub(crate) const SAMPLERS: u32 = 4000;
+
+/// The elements past [`SAMPLERS`] in each sampler array: the variants of sampler states bound with
+/// LOD clamps of their own (`crate::sampler`), at most this many live at once, at indices no grant
+/// and no resource ID reaches.
+pub(crate) const SAMPLER_VARIANTS: u32 = 4000;
+
+/// The elements of each sampler array: the indices resource IDs reach, then the variants'.
+pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
+
+/// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture).
+pub(crate) const SAMPLER_ARRAYS: u32 = 3;
+
+/// The sampler descriptors of set 1: each array's [`SAMPLER_ELEMENTS`] (`crate::arrays`).
+pub(crate) const SAMPLER_DESCRIPTORS: u32 = SAMPLER_ARRAYS * SAMPLER_ELEMENTS;
+
+/// The sampled images of set 1 against the descriptor limits: the sampled-texture array's
+/// textures and second elements (`crate::arrays::SAMPLED_ELEMENTS`), and the uniform texel
+/// buffers, which count as sampled images.
+const SAMPLED_IMAGES: u32 = crate::arrays::SAMPLED_ELEMENTS + TEXTURES;
+
+/// Threads in one compute workgroup: Metal's most threads per threadgroup.
+pub(crate) const WORKGROUP_INVOCATIONS: u32 = 1024;
+
+/// A compute workgroup's largest extent in each dimension. Metal allows 1024 threads along any
+/// axis; 64 along the third is the least a lab GPU offers.
+pub(crate) const WORKGROUP_SIZE: [u32; 3] = [1024, 1024, 64];
+
+/// The least `timestampValidBits` Vulkan allows a queue family that has timestamps.
+pub(crate) const TIMESTAMP_BITS: u32 = 36;
+
+/// No Metal counterpart: the usage every buffer the runtime makes is created with: each buffer
+/// usage Vulkan 1.3 defines, and device addresses. A memory type that holds a buffer of these
+/// usages holds a buffer of any subset of them.
+pub const BUFFER_USAGE: vk::BufferUsageFlags = vk::BufferUsageFlags::from_raw(
+    vk::BufferUsageFlags::TRANSFER_SRC.as_raw()
+        | vk::BufferUsageFlags::TRANSFER_DST.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw()
+        | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw()
+        | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw()
+        | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw()
+        | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw(),
+);
+
+/// The flags of the memory type Private storage lives in: memory the GPU reads at its own speed.
+/// Vulkan guarantees a buffer one such type.
+pub(crate) const PRIVATE_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::DEVICE_LOCAL;
+
+/// The flags of the memory type Shared storage lives in: memory the host maps and reads at the
+/// speed of its own memory. Of the types with them, the first that is host-coherent too, else the
+/// first ([`choose`]); where the type chosen is not host-coherent, the runtime flushes and
+/// invalidates what commands reach of it (`crate::coherence`).
+pub(crate) const SHARED_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw() | vk::MemoryPropertyFlags::HOST_CACHED.as_raw(),
+);
+
+/// The flags of the memory type the parameter ring lives in: memory the GPU reads at its own speed
+/// and the host writes without a flush.
+pub(crate) const RING_MEMORY: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
+    vk::MemoryPropertyFlags::DEVICE_LOCAL.as_raw()
+        | vk::MemoryPropertyFlags::HOST_VISIBLE.as_raw()
+        | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
+);
+
+/// The Vulkan names of the memory property flags: those the floor asks for, then the rest Vulkan
+/// 1.3 and its extensions define, which a device's own types may carry.
+pub(crate) const MEMORY_FLAG_NAMES: [(vk::MemoryPropertyFlags, &str); 9] = [
+    (
+        vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        "VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::HOST_VISIBLE,
+        "VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::HOST_COHERENT,
+        "VK_MEMORY_PROPERTY_HOST_COHERENT_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::HOST_CACHED,
+        "VK_MEMORY_PROPERTY_HOST_CACHED_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::LAZILY_ALLOCATED,
+        "VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::PROTECTED,
+        "VK_MEMORY_PROPERTY_PROTECTED_BIT",
+    ),
+    (
+        vk::MemoryPropertyFlags::DEVICE_COHERENT_AMD,
+        "VK_MEMORY_PROPERTY_DEVICE_COHERENT_BIT_AMD",
+    ),
+    (
+        vk::MemoryPropertyFlags::DEVICE_UNCACHED_AMD,
+        "VK_MEMORY_PROPERTY_DEVICE_UNCACHED_BIT_AMD",
+    ),
+    (
+        vk::MemoryPropertyFlags::RDMA_CAPABLE_NV,
+        "VK_MEMORY_PROPERTY_RDMA_CAPABLE_BIT_NV",
+    ),
+];
+
+/// No Metal counterpart: the feature structures of Vulkan 1.3 that the floor reads and device
+/// creation enables, each without its `p_next` link.
+#[derive(Clone, Copy, Default)]
+pub struct Features {
+    /// `VkPhysicalDeviceFeatures`.
+    pub core: vk::PhysicalDeviceFeatures,
+    /// `VkPhysicalDeviceVulkan11Features`.
+    pub vulkan11: vk::PhysicalDeviceVulkan11Features<'static>,
+    /// `VkPhysicalDeviceVulkan12Features`.
+    pub vulkan12: vk::PhysicalDeviceVulkan12Features<'static>,
+    /// `VkPhysicalDeviceVulkan13Features`.
+    pub vulkan13: vk::PhysicalDeviceVulkan13Features<'static>,
+    /// `VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR`, of
+    /// `VK_KHR_shader_maximal_reconvergence`: read and enabled only where the device lists it.
+    pub maximal_reconvergence: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR`, of
+    /// `VK_KHR_shader_subgroup_uniform_control_flow`: read and enabled only where the device lists
+    /// it.
+    pub subgroup_uniform_control_flow:
+        vk::PhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceShaderQuadControlFeaturesKHR`, of `VK_KHR_shader_quad_control`: read and
+    /// enabled only where the device lists it.
+    pub quad_control: vk::PhysicalDeviceShaderQuadControlFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT`, of
+    /// `VK_EXT_fragment_shader_interlock`: read only where the device lists it, and then only
+    /// `fragmentShaderPixelInterlock` enabled.
+    pub interlock: vk::PhysicalDeviceFragmentShaderInterlockFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR`, of
+    /// `VK_KHR_fragment_shader_barycentric`: read where the device lists it, and enabled where it
+    /// reports `fragmentShaderBarycentric` ([`BARYCENTRIC_EXTENSIONS`]).
+    pub barycentric: vk::PhysicalDeviceFragmentShaderBarycentricFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceRobustness2FeaturesEXT`, of `VK_EXT_robustness2`: `nullDescriptor` and
+    /// `robustImageAccess2` are enabled independently where reported.
+    pub robustness2: vk::PhysicalDeviceRobustness2FeaturesEXT<'static>,
+    /// `VkPhysicalDevicePortabilitySubsetFeaturesKHR`, of `VK_KHR_portability_subset`: read and
+    /// enabled only where the device lists it, and then only the portability features the floor asks
+    /// of such a device.
+    pub portability: vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT`, of
+    /// `VK_EXT_attachment_feedback_loop_layout`: read where the device lists it, and enabled where
+    /// the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
+    pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT`, of
+    /// `VK_EXT_attachment_feedback_loop_dynamic_state`: read where the device lists it, and enabled
+    /// where the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
+    pub feedback_loop_dynamic:
+        vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR`, of
+    /// `VK_KHR_dynamic_rendering_local_read`: read where the device lists it, and enabled where
+    /// the device reads attachments through the feedback loop alone
+    /// ([`Capabilities::feedback_loop`]).
+    pub local_read: vk::PhysicalDeviceDynamicRenderingLocalReadFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR`, of `VK_KHR_vertex_attribute_divisor`
+    /// and `VK_EXT_vertex_attribute_divisor` (the same structure): read and enabled only where the
+    /// device lists one of them, and then only the step-rate feature.
+    pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>,
+    /// `VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT`, of
+    /// [`RASTER_ORDER_EXTENSIONS`] (Metal has no counterpart; Metal orders a `[[color(n)]]` read
+    /// within a draw on every device): read where the device lists the extension, and enabled,
+    /// its colour feature alone, where [`Capabilities::raster_order`] holds.
+    pub raster_order: vk::PhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, of `VK_EXT_border_color_swizzle`: read
+    /// where the device lists it, and enabled, both features, where it reports
+    /// `borderColorSwizzleFromImage` ([`BORDER_SWIZZLE_EXTENSIONS`]).
+    pub border_swizzle: vk::PhysicalDeviceBorderColorSwizzleFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceLinearColorAttachmentFeaturesNV`, of `VK_NV_linear_color_attachment`:
+    /// read and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
+    pub linear_attachment: vk::PhysicalDeviceLinearColorAttachmentFeaturesNV<'static>,
+    /// `VkPhysicalDeviceFaultFeaturesEXT`, of `VK_EXT_device_fault`: read and enabled only where
+    /// the device lists it ([`OPTIONAL_EXTENSIONS`]), and then only `deviceFault`.
+    pub fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceLineRasterizationFeaturesEXT`, of `VK_EXT_line_rasterization`:
+    /// `bresenhamLines` is enabled, and none of the other line modes beside it.
+    pub line_rasterization: vk::PhysicalDeviceLineRasterizationFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT`, of
+    /// `VK_EXT_device_generated_commands`: read where the device lists it, and
+    /// `deviceGeneratedCommands` enabled with [`INDIRECT_COMMANDS`] alone.
+    pub generated_commands: DgcFeatures,
+    /// `VkPhysicalDeviceMaintenance5FeaturesKHR`, of `VK_KHR_maintenance5`: read where the device
+    /// lists it, and `maintenance5` enabled with [`INDIRECT_COMMANDS`] alone.
+    pub maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>,
+    /// `VkPhysicalDeviceMaintenance8FeaturesKHR`, of `VK_KHR_maintenance8` ([`MAINTENANCE8`]):
+    /// read and enabled only where the device lists it, and then only `maintenance8`.
+    pub maintenance8: Maintenance8Features,
+    /// `VkPhysicalDevicePipelineRobustnessFeaturesEXT`, of `VK_EXT_pipeline_robustness`: read and
+    /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
+    pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceExtendedDynamicStateFeaturesEXT`, of `VK_EXT_extended_dynamic_state`: read
+    /// and enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
+    pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceMeshShaderFeaturesEXT`, of `VK_EXT_mesh_shader`: read where the device
+    /// lists it, and `taskShader` and `meshShader` enabled with `multiDrawIndirect`
+    /// ([`MESH_EXTENSIONS`]); none of its other features.
+    pub mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceShaderTileImageFeaturesEXT`, of `VK_EXT_shader_tile_image`
+    /// ([`TILE_IMAGE_EXTENSIONS`]): read where the device lists it, and
+    /// `shaderTileImageColorReadAccess` enabled where
+    /// [`Capabilities::tile_image_color_read`] holds; none of its other features.
+    pub tile_image: vk::PhysicalDeviceShaderTileImageFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR`, of `VK_KHR_unified_image_layouts`
+    /// ([`UNIFIED_LAYOUT_EXTENSIONS`]): read where the device lists it, and `unifiedImageLayouts`
+    /// enabled where [`Capabilities::unified_layouts`] holds; never `unifiedImageLayoutsVideo`.
+    pub unified_layouts: UnifiedImageLayoutsFeatures,
+    /// `VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT`, of
+    /// `VK_EXT_graphics_pipeline_library`: read where the device lists it, and
+    /// `graphicsPipelineLibrary` enabled with [`PIPELINE_LIBRARY_EXTENSIONS`] alone.
+    pub graphics_pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryFeaturesEXT<'static>,
+}
+
+/// One feature: the Vulkan structure that reports it, its member as ash spells it, the member, and
+/// the translator's name for it where the translator's shaders may use it.
+pub(crate) struct Feature {
+    pub(crate) structure: &'static str,
+    pub(crate) member: &'static str,
+    pub(crate) field: fn(&mut Features) -> &mut vk::Bool32,
+    pub(crate) translator: Option<VkFeature>,
+}
+
+macro_rules! feature {
+    (@structure core) => {
+        "VkPhysicalDeviceFeatures"
+    };
+    (@structure vulkan11) => {
+        "VkPhysicalDeviceVulkan11Features"
+    };
+    (@structure vulkan12) => {
+        "VkPhysicalDeviceVulkan12Features"
+    };
+    (@structure vulkan13) => {
+        "VkPhysicalDeviceVulkan13Features"
+    };
+    (@structure maximal_reconvergence) => {
+        "VkPhysicalDeviceShaderMaximalReconvergenceFeaturesKHR"
+    };
+    (@structure subgroup_uniform_control_flow) => {
+        "VkPhysicalDeviceShaderSubgroupUniformControlFlowFeaturesKHR"
+    };
+    (@structure quad_control) => {
+        "VkPhysicalDeviceShaderQuadControlFeaturesKHR"
+    };
+    (@structure interlock) => {
+        "VkPhysicalDeviceFragmentShaderInterlockFeaturesEXT"
+    };
+    (@structure barycentric) => {
+        "VkPhysicalDeviceFragmentShaderBarycentricFeaturesKHR"
+    };
+    (@structure robustness2) => {
+        "VkPhysicalDeviceRobustness2FeaturesEXT"
+    };
+    (@structure portability) => {
+        "VkPhysicalDevicePortabilitySubsetFeaturesKHR"
+    };
+    (@structure feedback_loop) => {
+        "VkPhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT"
+    };
+    (@structure feedback_loop_dynamic) => {
+        "VkPhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT"
+    };
+    (@structure local_read) => {
+        "VkPhysicalDeviceDynamicRenderingLocalReadFeaturesKHR"
+    };
+    (@structure divisor) => {
+        "VkPhysicalDeviceVertexAttributeDivisorFeaturesKHR"
+    };
+    (@structure raster_order) => {
+        "VkPhysicalDeviceRasterizationOrderAttachmentAccessFeaturesEXT"
+    };
+    (@structure border_swizzle) => {
+        "VkPhysicalDeviceBorderColorSwizzleFeaturesEXT"
+    };
+    (@structure linear_attachment) => {
+        "VkPhysicalDeviceLinearColorAttachmentFeaturesNV"
+    };
+    (@structure fault) => {
+        "VkPhysicalDeviceFaultFeaturesEXT"
+    };
+    (@structure line_rasterization) => {
+        "VkPhysicalDeviceLineRasterizationFeaturesEXT"
+    };
+    (@structure maintenance8) => {
+        "VkPhysicalDeviceMaintenance8FeaturesKHR"
+    };
+    (@structure generated_commands) => {
+        "VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT"
+    };
+    (@structure maintenance5) => {
+        "VkPhysicalDeviceMaintenance5FeaturesKHR"
+    };
+    (@structure pipeline_robustness) => {
+        "VkPhysicalDevicePipelineRobustnessFeaturesEXT"
+    };
+    (@structure extended_dynamic_state) => {
+        "VkPhysicalDeviceExtendedDynamicStateFeaturesEXT"
+    };
+    (@structure mesh) => {
+        "VkPhysicalDeviceMeshShaderFeaturesEXT"
+    };
+    (@structure tile_image) => {
+        "VkPhysicalDeviceShaderTileImageFeaturesEXT"
+    };
+    (@structure unified_layouts) => {
+        "VkPhysicalDeviceUnifiedImageLayoutsFeaturesKHR"
+    };
+    (@structure graphics_pipeline_library) => {
+        "VkPhysicalDeviceGraphicsPipelineLibraryFeaturesEXT"
+    };
+    (@translator) => {
+        None
+    };
+    (@translator $name:ident) => {
+        Some(VkFeature::$name)
+    };
+    ($part:ident . $member:ident $(=> $name:ident)?) => {
+        Feature {
+            structure: feature!(@structure $part),
+            member: stringify!($member),
+            field: |features| &mut features.$part.$member,
+            translator: feature!(@translator $($name)?),
+        }
+    };
+}
+
+/// The features the runtime requires.
+pub(crate) const REQUIRED: &[Feature] = &[
+    // A buffer's address is its device address, used directly by shaders.
+    feature!(vulkan12.buffer_device_address => BufferDeviceAddress),
+    feature!(core.shader_int64 => ShaderInt64),
+    // One descriptor array per image class, indexed by a resource ID read at run time.
+    feature!(vulkan12.runtime_descriptor_array => RuntimeDescriptorArray),
+    feature!(vulkan12.descriptor_binding_partially_bound => DescriptorBindingPartiallyBound),
+    feature!(vulkan12.descriptor_binding_update_unused_while_pending => DescriptorBindingUpdateUnusedWhilePending),
+    feature!(vulkan12.descriptor_binding_sampled_image_update_after_bind => DescriptorBindingSampledImageUpdateAfterBind),
+    feature!(vulkan12.descriptor_binding_storage_image_update_after_bind => DescriptorBindingStorageImageUpdateAfterBind),
+    feature!(core.shader_sampled_image_array_dynamic_indexing => ShaderSampledImageArrayDynamicIndexing),
+    feature!(core.shader_storage_image_array_dynamic_indexing => ShaderStorageImageArrayDynamicIndexing),
+    feature!(vulkan12.shader_sampled_image_array_non_uniform_indexing => ShaderSampledImageArrayNonUniformIndexing),
+    feature!(vulkan12.shader_storage_image_array_non_uniform_indexing => ShaderStorageImageArrayNonUniformIndexing),
+    // One texel-buffer array per use of a texture buffer, read and written, indexed by its
+    // `gpuResourceID` as the texture arrays are. Every recorded device reports the six.
+    feature!(vulkan12.descriptor_binding_uniform_texel_buffer_update_after_bind => DescriptorBindingUniformTexelBufferUpdateAfterBind),
+    feature!(vulkan12.descriptor_binding_storage_texel_buffer_update_after_bind => DescriptorBindingStorageTexelBufferUpdateAfterBind),
+    feature!(vulkan12.shader_uniform_texel_buffer_array_dynamic_indexing => ShaderUniformTexelBufferArrayDynamicIndexing),
+    feature!(vulkan12.shader_storage_texel_buffer_array_dynamic_indexing => ShaderStorageTexelBufferArrayDynamicIndexing),
+    feature!(vulkan12.shader_uniform_texel_buffer_array_non_uniform_indexing => ShaderUniformTexelBufferArrayNonUniformIndexing),
+    feature!(vulkan12.shader_storage_texel_buffer_array_non_uniform_indexing => ShaderStorageTexelBufferArrayNonUniformIndexing),
+    feature!(core.shader_storage_image_write_without_format => ShaderStorageImageWriteWithoutFormat),
+    // A read-write texture of a format Vulkan lists among the storage image extended formats
+    // (`RG16Float`, `RG11B10Float`, `R8Unorm` and the rest), declared with its format where a
+    // shader reads it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+    feature!(core.shader_storage_image_extended_formats => ShaderStorageImageExtendedFormats),
+    // A sampler state's anisotropy is the device's own filter.
+    feature!(core.sampler_anisotropy => SamplerAnisotropy),
+    // A sampler state's `MTLSamplerAddressModeMirrorClampToEdge`, the device's own address mode.
+    // Vulkan 1.4 and Roadmap 2022 require it of every device.
+    feature!(vulkan12.sampler_mirror_clamp_to_edge => SamplerMirrorClampToEdge),
+    // A gather at an offset the shader computes, as Metal's `gather` takes one. Vulkan 1.4
+    // requires it of every device.
+    feature!(core.shader_image_gather_extended => ShaderImageGatherExtended),
+    // The translator's shaders: 8-, 16- and 64-bit integers, 16-bit values in buffers,
+    // scalar and std430 layout of buffer, uniform and push-constant blocks, and the Vulkan memory
+    // model with device scope for atomics and barriers. Threadgroup memory is implicitly laid
+    // out (plain arrays and scalars), which needs no feature.
+    feature!(core.shader_int16 => ShaderInt16),
+    feature!(vulkan12.shader_int8 => ShaderInt8),
+    feature!(vulkan11.storage_buffer16_bit_access => StorageBuffer16BitAccess),
+    feature!(vulkan12.scalar_block_layout => ScalarBlockLayout),
+    feature!(vulkan12.uniform_buffer_standard_layout => UniformBufferStandardLayout),
+    feature!(vulkan12.vulkan_memory_model => VulkanMemoryModel),
+    feature!(vulkan12.vulkan_memory_model_device_scope => VulkanMemoryModelDeviceScope),
+    // SIMD groups at Metal's width of 32: a kernel's subgroup size pinned where the device lists
+    // compute in `requiredSubgroupSizeStages`, and its subgroups required full. Both are Vulkan
+    // 1.3's.
+    feature!(vulkan13.subgroup_size_control => SubgroupSizeControl),
+    feature!(vulkan13.compute_full_subgroups => ComputeFullSubgroups),
+    // An image access out of range: a write or an atomic is dropped and a read answers zero, as
+    // Metal's, with no guard in the shader. Vulkan 1.3's.
+    feature!(vulkan13.robust_image_access => RobustImageAccess),
+    // A render pipeline's color attachments blend each by its own state, as Metal's do, and a
+    // fragment function writes and atomically updates device memory, as Metal's may. Vulkan 1.4
+    // requires both of every graphics device.
+    feature!(core.independent_blend => IndependentBlend),
+    feature!(core.fragment_stores_and_atomics => FragmentStoresAndAtomics),
+    // A line drawn by Bresenham's rule, which is Metal's: the pixels whose diamond the line exits.
+    // Vulkan's default rule is the device's own, the rectangle of the line's width on a device
+    // whose `strictLines` is set (lavapipe, NVIDIA's driver). Vulkan 1.4 requires it of every
+    // device.
+    feature!(line_rasterization.bresenham_lines => BresenhamLines),
+    // An indexed draw's 32-bit indices past `2^24 - 1`, which Metal draws. Vulkan 1.4 and
+    // Roadmap 2022 require it of every device.
+    feature!(core.full_draw_index_uint32 => FullDrawIndexUint32),
+    // A cube array texture (`MTLTextureTypeCubeArray`) and a view as one, whose image view is
+    // `VK_IMAGE_VIEW_TYPE_CUBE_ARRAY`, sampled and read by the translator's shaders. Vulkan 1.4 and
+    // Roadmap 2022 require it of every device.
+    feature!(core.image_cube_array => ImageCubeArray),
+    // A depth bias's clamp (`setDepthBias:slopeScale:clamp:`), the device's own, set as dynamic
+    // state. Vulkan 1.4 and Roadmap 2022 require it of every device.
+    feature!(core.depth_bias_clamp => DepthBiasClamp),
+    // An indirect draw's base instance, which the GPU reads from Metal's arguments as Vulkan's
+    // `firstInstance`; without it Vulkan takes 0 alone there. Vulkan 1.4 requires it of every
+    // device.
+    feature!(core.draw_indirect_first_instance => DrawIndirectFirstInstance),
+    // The depth clip mode `Clamp` (`setDepthClipMode:`), a pipeline's depth clamp, the device's
+    // own. Vulkan 1.4 and Roadmap 2022 require it of every device.
+    feature!(core.depth_clamp => DepthClamp),
+    // A render pipeline of a post-tessellation vertex function draws its patches through the
+    // device's tessellator: a synthesized control stage reads each patch's factors through their
+    // address, and the function is the evaluation stage. A device without it is below the floor.
+    feature!(core.tessellation_shader => TessellationShader),
+    // A vertex function's `[[render_target_array_index]]` in a layered pass: one form, its `Layer`
+    // output (written 0 for an index at or past the pass's length), in every pass. Every venue's
+    // driver reports it.
+    feature!(vulkan12.shader_output_layer => ShaderOutputLayer),
+    // A vertex function's `[[viewport_array_index]]` needs `shaderOutputViewportIndex`: VIEWPORT_INDEX.
+    // A point drawn at the size its vertex function writes, up to the device's `pointSizeRange`:
+    // without it a device draws only points of size 1.0. Vulkan 1.4 and Roadmap 2022 require it
+    // of every device.
+    feature!(core.large_points),
+    // A fragment function that reads its `[[sample_id]]`, or an interpolant at a sample, runs once
+    // per covered sample, as Metal runs it. Vulkan 1.4 and Roadmap 2022 require it of every device.
+    feature!(core.sample_rate_shading => SampleRateShading),
+    // A `Counting` visibility result is the count of samples that passed: a precise occlusion
+    // query's, which `Boolean` takes too. Roadmap 2022 requires it of every device, and every
+    // venue's driver reports it.
+    feature!(core.occlusion_query_precise => OcclusionQueryPrecise),
+    // What Vulkan 1.1 to 1.3 require of every device and the translator's shaders use where they
+    // are enabled: multiview, subgroup operations on 8-, 16- and 64-bit values, a fragment's
+    // demotion to a helper and its termination, and workgroup memory zeroed at its declaration.
+    feature!(vulkan11.multiview => Multiview),
+    // A vertex function's `[[base_vertex]]` and `[[base_instance]]` are SPIR-V's `BaseVertex` and
+    // `BaseInstance`, the draw's own, so no draw pushes its bases. Vulkan 1.1 requires it of a
+    // device that lists `VK_KHR_shader_draw_parameters`, and Roadmap 2024 of every device.
+    feature!(vulkan11.shader_draw_parameters => ShaderDrawParameters),
+    feature!(vulkan12.shader_subgroup_extended_types => ShaderSubgroupExtendedTypes),
+    feature!(vulkan13.shader_demote_to_helper_invocation => ShaderDemoteToHelperInvocation),
+    feature!(vulkan13.shader_terminate_invocation => ShaderTerminateInvocation),
+    feature!(vulkan13.shader_zero_initialize_workgroup_memory => ShaderZeroInitializeWorkgroupMemory),
+    // Submission, barriers and render passes.
+    feature!(vulkan12.timeline_semaphore),
+    // GPU times and visibility results: a command buffer's timestamp and occlusion queries reset
+    // on the host as it retires, so no command buffer the GPU runs resets a query. Vulkan 1.2
+    // requires it.
+    feature!(vulkan12.host_query_reset),
+    feature!(vulkan13.synchronization2 => Synchronization2),
+    // Vulkan 1.3 requires it of every device. The translator's profile takes it as enabled: its
+    // modules are valid under it (`spirv-val --allow-localsizeid`).
+    feature!(vulkan13.maintenance4 => Maintenance4),
+    feature!(vulkan13.dynamic_rendering),
+    // A kernel past the stage bound is created only from its helper's cache data, with
+    // `VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT`, so the process never compiles
+    // it (`crate::stage`). Vulkan 1.3 requires it.
+    feature!(vulkan13.pipeline_creation_cache_control),
+];
+
+/// The features of the portability subset the runtime requires of a device that lists
+/// `VK_KHR_portability_subset`. A device that does not list it offers each of them by Vulkan's
+/// definition, so it is not asked.
+pub(crate) const PORTABILITY: &[Feature] = &[
+    // A texture's view maps its format's components and Metal's swizzle.
+    feature!(portability.image_view_format_swizzle => ImageViewFormatSwizzle),
+    // The comparison sampler array takes each sampler state's sampler as it is made.
+    feature!(portability.mutable_comparison_samplers => MutableComparisonSamplers),
+    // `MTLTextureType2DMultisampleArray`.
+    feature!(portability.multisample_array_image => MultisampleArrayImage),
+    // A 3D texture's depth plane as a render pass attachment: a 2D view of a 3D image, made
+    // 2D-array-compatible (`VUID-VkImageCreateInfo-imageView2DOn3DImage-04459`).
+    feature!(portability.image_view2_d_on3_d_image => ImageView2DOn3DImage),
+];
+
+/// The other portability features the translator names, enabled where a device that lists
+/// `VK_KHR_portability_subset` states them. The floor asks for none of them: on a device that
+/// lists the extension and does not state one, the translator takes its form without it. A device
+/// that does not list the extension offers each by Vulkan's definition.
+pub(crate) const PORTABILITY_STATED: &[Feature] = &[
+    feature!(portability.constant_alpha_color_blend_factors => ConstantAlphaColorBlendFactors),
+    feature!(
+        portability.vertex_attribute_access_beyond_stride => VertexAttributeAccessBeyondStride
+    ),
+    feature!(portability.sampler_mip_lod_bias => SamplerMipLodBias),
+    feature!(
+        portability.shader_sample_rate_interpolation_functions
+            => ShaderSampleRateInterpolationFunctions
+    ),
+    feature!(portability.separate_stencil_mask_ref => SeparateStencilMaskRef),
+    feature!(portability.point_polygons => PointPolygons),
+];
+
+/// The features the runtime uses only where the device reports them. Each answer chooses one of
+/// two forms; no other feature does.
+pub(crate) const OPTIONAL: &[Feature] = &[
+    feature!(vulkan12.shader_float16 => ShaderFloat16),
+    feature!(core.shader_storage_image_read_without_format => ShaderStorageImageReadWithoutFormat),
+    feature!(vulkan12.shader_buffer_int64_atomics => ShaderBufferInt64Atomics),
+    feature!(vulkan12.shader_shared_int64_atomics => ShaderSharedInt64Atomics),
+    feature!(core.shader_float64 => ShaderFloat64),
+    // The SIMD groups' reconvergence: maximal where the device offers it, else subgroup-uniform
+    // control flow where it offers that.
+    feature!(maximal_reconvergence.shader_maximal_reconvergence => ShaderMaximalReconvergence),
+    feature!(subgroup_uniform_control_flow.shader_subgroup_uniform_control_flow => ShaderSubgroupUniformControlFlow),
+    // A sample at a texel offset the shader computes: the instruction's own `Offset` operand where
+    // the device offers it, else a branch over the offset's values, each with its value as
+    // `ConstOffset` (Vulkan 1.0's).
+    feature!(maintenance8.maintenance8 => Maintenance8),
+    // An image read out of range answers Metal's texel exactly, alpha 1 for a format without
+    // alpha, a fetch past the view's levels included, so a read takes no check in the shader where
+    // reported; elsewhere the translator emits an in-shader bounds check.
+    feature!(robustness2.robust_image_access2 => RobustImageAccess2),
+    feature!(robustness2.null_descriptor => NullDescriptor),
+    // 8-bit values in storage buffers and device addresses: narrow 8-bit loads and stores where
+    // reported; elsewhere the translator lowers 8-bit buffer accesses to 32-bit word loads and
+    // masked atomic stores (Adreno 6xx under Turnip).
+    feature!(vulkan12.storage_buffer8_bit_access => StorageBuffer8BitAccess),
+];
+
+/// The feature device creation enables where the device reports it, for a render pipeline's logic
+/// operation (private render state), the device's own `logicOp`. On a device without it the
+/// translator takes `Copy` and `NoOp`, which need no operation, and refuses a pipeline of any
+/// other operation (`pipeline::private_state`). No answer chooses a second form.
+pub(crate) const LOGIC_OPS: &[Feature] = &[feature!(core.logic_op => LogicOp)];
+
+/// The feature device creation enables where the device reports it, for a fragment function's
+/// second output for a colour attachment (`[[color(0), index(1)]]`) blended with its first, as
+/// Metal's dual-source blending does. On a device without it the translator refuses a pipeline
+/// whose blend reads the second source, and lowers in the fragment function the extended-range
+/// blends that would take it. No answer chooses a second form.
+pub(crate) const DUAL_SOURCE_BLENDS: &[Feature] = &[feature!(core.dual_src_blend => DualSrcBlend)];
+
+/// The features of the attachment feedback loop ([`ATTACHMENT_READ_EXTENSIONS`]): its layout, its
+/// enable as dynamic state, and local reads inside a dynamic rendering, whose by-region barrier
+/// orders a read through the loop at the fragment's own pixel, enabled where the device lists the
+/// three extensions and reports the three, and none of them otherwise; a device without them reads
+/// attachments through a copy of the image.
+pub(crate) const ATTACHMENT_READS: &[Feature] = &[
+    feature!(feedback_loop.attachment_feedback_loop_layout => AttachmentFeedbackLoopLayout),
+    feature!(feedback_loop_dynamic.attachment_feedback_loop_dynamic_state),
+    feature!(local_read.dynamic_rendering_local_read => DynamicRenderingLocalRead),
+];
+
+/// The features device creation enables where the device reports them, for Metal's per-instance
+/// step at a rate above 1, which the translator builds in one form, a binding's divisor, and
+/// refuses on a device without them (`Feature::VertexStepRate`). No answer chooses a second form.
+pub(crate) const STEP_RATES: &[Feature] = &[feature!(
+    divisor.vertex_attribute_instance_rate_divisor => VertexAttributeInstanceRateDivisor
+)];
+
+/// The feature device creation enables where the device reports it, for a sample's
+/// `min_lod_clamp` other than 0, which the translator builds in one form, SPIR-V's `MinLod` image
+/// operand, and refuses on a device without it (`Feature::MinLodClamp`). No answer chooses a
+/// second form.
+pub(crate) const MIN_LOD_CLAMPS: &[Feature] =
+    &[feature!(core.shader_resource_min_lod => ShaderResourceMinLod)];
+
+/// The feature device creation enables where the device reports it, for the triangle fill mode
+/// `Lines` (`setTriangleFillMode:`), a pipeline's `polygonMode` `LINE`, which the render encoder
+/// refuses on a device without it (`DrawKind::FillMode`). No answer chooses a second form.
+pub(crate) const FILL_MODES: &[Feature] = &[feature!(core.fill_mode_non_solid => FillModeNonSolid)];
+
+/// The feature device creation enables where the device reports it, for a render pipeline's
+/// `alphaToOneEnabled`, which the translator builds in one form, the device's own
+/// `alphaToOneEnable` (each sample's alpha 1 after the coverage is taken), and refuses on a device
+/// without it (`Feature::AlphaToOne`). No answer chooses a second form.
+pub(crate) const ALPHA_TO_ONE: &[Feature] = &[feature!(core.alpha_to_one => AlphaToOne)];
+
+/// The small floor: what a host asks for (`M2V_SMALL_FLOOR` set in its environment) whose
+/// guest is a small system, a watch's, which draws with far less of Metal than a phone's. It
+/// takes a device the floor refuses for two things alone, as ARM's Mali-G78 is:
+/// `shaderOutputLayer` unreported ([`SMALL_WITHOUT`]: left off there, and a function that
+/// writes `Layer` is then refused by the translator), and compute workgroups of
+/// [`SMALL_WORKGROUP`] threads, not Metal's 1024 (the translator caps a kernel's threadgroup by
+/// the device's limit, and a dispatch of more is refused). A phone's system needs more of such
+/// a device than these (it blends into `R32Float`, which the G78 does not), so the floor
+/// itself stays where it is: [`REQUIRED`] and the limits are what they were. A host of the
+/// small floor also takes a fragment function's raster order groups unordered where the device
+/// has no fragment interlock (the description's `unordered_raster_order_groups`; the G78 has
+/// none): Core Animation's in-place copies, which a window server composites with, then build,
+/// noted `UnorderedRasterOrderGroup`.
+pub(crate) fn small() -> bool {
+    static SMALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+}
+
+/// A compute workgroup's threads, in all and along each of the first two axes, under the
+/// small floor ([`small`]).
+pub(crate) const SMALL_WORKGROUP: u32 = 512;
+
+/// The one feature of [`REQUIRED`] that the small floor ([`small`]) does without, by its
+/// Vulkan name: enabled where the device reports it, as ever.
+pub(crate) const SMALL_WITHOUT: &str = "shaderOutputLayer";
+
+/// The feature device creation enables where the device reports it, for a vertex or
+/// post-tessellation vertex function's `[[clip_distance]]` and the render encoder's depth-range
+/// folding twin; the translator refuses clip distances on a device without it and the encoder
+/// refuses out-of-range viewport depths (`DrawKind::Viewport`). No answer chooses a second form.
+pub(crate) const CLIP_DISTANCES: &[Feature] =
+    &[feature!(core.shader_clip_distance => ShaderClipDistance)];
+
+/// The optional Vulkan tessellation point-size feature device creation enables where the device
+/// reports it. Because the tessellator emits triangles, the translator drops any `[[point_size]]`
+/// output from a post-tessellation vertex function and still compiles it without this feature. No
+/// answer chooses a second form.
+pub(crate) const TESS_POINT_SIZES: &[Feature] = &[feature!(
+    core.shader_tessellation_and_geometry_point_size => ShaderTessellationAndGeometryPointSize
+)];
+
+/// The feature device creation enables where the device reports it, for setting more than one
+/// viewport or scissor rectangle (`setViewports:count:`, `setScissorRects:count:`), which the
+/// render encoder refuses on a device without it (`DrawKind::Viewports`). No answer chooses a
+/// second form.
+pub(crate) const MULTI_VIEWPORTS: &[Feature] = &[feature!(core.multi_viewport => MultiViewport)];
+
+/// The feature device creation enables where the device reports it, for a vertex function's
+/// `[[viewport_array_index]]`, which the translator builds in one form, its `ViewportIndex` output
+/// (written 0 for an index at or past the encoder's viewport count). Without it, a device with
+/// `multiViewport` refuses the function (`Feature::ShaderOutputViewportIndex`), and one without
+/// stores no index, its one viewport drawn. No answer chooses a second form. Optional in Vulkan
+/// 1.2, and not reported by PowerVR's C-Series driver (iDroid).
+pub(crate) const VIEWPORT_INDEX: &[Feature] =
+    &[feature!(vulkan12.shader_output_viewport_index => ShaderOutputViewportIndex)];
+
+/// The feature device creation enables where the device reports it, for a vertex or
+/// post-tessellation vertex function's writes and atomics on device memory, which the translator
+/// refuses on a device without it (`Feature::StageStoresAndAtomics`). No answer chooses a second
+/// form.
+pub(crate) const VERTEX_STORES: &[Feature] =
+    &[feature!(core.vertex_pipeline_stores_and_atomics => VertexPipelineStoresAndAtomics)];
+
+/// The feature of `VK_KHR_shader_quad_control` (one of [`OPTIONAL_EXTENSIONS`]), which device
+/// creation enables where the device lists the extension and reports it: a fragment function whose
+/// group operations read, combine or count other lanes runs its quads whole
+/// (`RequireFullQuadsKHR`), helpers included, as Metal runs them, the one form the translator
+/// builds; on a device without it the translator refuses the function (`SubgroupOperations`). No
+/// answer chooses a second form.
+pub(crate) const QUAD_CONTROL: &[Feature] =
+    &[feature!(quad_control.shader_quad_control => ShaderQuadControl)];
+
+/// The feature of `VK_EXT_fragment_shader_interlock` (one of [`OPTIONAL_EXTENSIONS`]), which
+/// device creation enables where the device lists the extension and reports it: a fragment
+/// function's raster order group on memory the function reads and writes runs inside the ordered
+/// pixel interlock, the one form the translator builds; on a device without it the translator
+/// refuses the group (`RasterOrderGroups`). Under the identity domains the interlock chooses no
+/// other form: a framebuffer fetch, a stencil output and a blend the function computes take the
+/// forms they take without it. No answer chooses a second form, and no other feature of the
+/// extension is enabled.
+pub(crate) const PIXEL_INTERLOCK: &[Feature] =
+    &[feature!(interlock.fragment_shader_pixel_interlock => FragmentShaderPixelInterlock)];
+
+/// The feature of `VK_KHR_fragment_shader_barycentric` ([`BARYCENTRIC_EXTENSIONS`]): enabled with
+/// the extension where the device lists it and reports the feature, and neither otherwise. A
+/// fragment function that reads `[[barycentric_coord]]` reads `BaryCoordKHR` or
+/// `BaryCoordNoPerspKHR`, the one form the translator builds on the floor; on a device without
+/// the feature the translator refuses the function (`Barycentrics`). No answer chooses a second
+/// form.
+pub(crate) const BARYCENTRICS: &[Feature] =
+    &[feature!(barycentric.fragment_shader_barycentric => FragmentShaderBarycentric)];
+
+/// The colour read feature of `VK_EXT_shader_tile_image` ([`TILE_IMAGE_EXTENSIONS`]): enabled
+/// where the device lists the extension, reports it and accelerates coherent reads, on a device
+/// with the feedback loop.
+pub(crate) const TILE_IMAGE: &[Feature] = &[feature!(
+    tile_image.shader_tile_image_color_read_access => ShaderTileImageColorReadAccess
+)];
+
+/// The feature of `VK_KHR_unified_image_layouts` ([`UNIFIED_LAYOUT_EXTENSIONS`]): enabled with the
+/// extension where the device lists it and reports the feature, and neither otherwise
+/// ([`Capabilities::unified_layouts`]). Its answer chooses the images' homes: the general layout
+/// where it is enabled, each use's own layout elsewhere. The translator does not name it.
+pub(crate) const UNIFIED_LAYOUTS: &[Feature] = &[feature!(unified_layouts.unified_image_layouts)];
+
+/// The colour feature enabled with [`RASTER_ORDER_EXTENSIONS`].
+pub(crate) const RASTER_ORDER: &[Feature] = &[feature!(
+    raster_order.rasterization_order_color_attachment_access
+        => RasterizationOrderColorAttachmentAccess
+)];
+
+/// The features of `VK_EXT_border_color_swizzle` ([`BORDER_SWIZZLE_EXTENSIONS`]): enabled together
+/// where the device lists the extensions and reports `borderColorSwizzleFromImage` (Vulkan requires
+/// `borderColorSwizzle` of a device that lists it), and neither otherwise. No answer chooses a
+/// second form. The translator's description states both where they are enabled; the runtime's
+/// samplers chain no border mapping.
+pub(crate) const BORDER_SWIZZLE: &[Feature] = &[
+    feature!(border_swizzle.border_color_swizzle => BorderColorSwizzle),
+    feature!(border_swizzle.border_color_swizzle_from_image => BorderColorSwizzleFromImage),
+];
+
+/// The feature of `VK_NV_linear_color_attachment` (one of [`OPTIONAL_EXTENSIONS`]), which Vulkan
+/// requires of a device that lists it: enabled where the device lists the extension and reports
+/// it. An exported surface's plane takes one of the surface's two forms by the device's queries,
+/// and with it a `LINEAR` image whose format renders through
+/// `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone holds the plane in place, marked.
+/// The format query then chooses the second form of a pass over such a plane: Vulkan renders one
+/// only where every colour attachment of the pass is `LINEAR`, so a pass of such planes alone
+/// renders it in place, and a pass that mixes it with another attachment renders it through its
+/// stand-in, an optimal image of the runtime's, with counted copies (`crate::pass::StandIn`). The
+/// translator does not name it.
+pub(crate) const LINEAR_ATTACHMENTS: &[Feature] =
+    &[feature!(linear_attachment.linear_color_attachment)];
+
+/// The feature of `VK_EXT_device_fault` (one of [`OPTIONAL_EXTENSIONS`]), which Vulkan requires of
+/// a device that lists it: enabled where the device lists the extension and reports it. It adds no
+/// form: a lost device's report is read once, at its first loss, and nothing is read beside the
+/// work ([`DeviceLoss::fault`](crate::DeviceLoss::fault)). The translator does not name it.
+pub(crate) const FAULT_REPORTS: &[Feature] = &[feature!(fault.device_fault)];
+
+/// The feature of `VK_EXT_pipeline_robustness` (one of [`OPTIONAL_EXTENSIONS`]): enabled where the
+/// device lists the extension and reports it, and its per-stage update-after-bind resources hold
+/// set 0's kernel storage buffers beside set 1 ([`kernel_buffers_fit`]). With it, where the translator's profile binds a
+/// kernel's buffer arguments (`DeviceProfile::binds_kernel_buffers`: robust buffer access 2
+/// supported, though never enabled for the device, and its other terms), a kernel reaches each
+/// buffer argument through a storage buffer of set 0 that its pipeline's robust buffer access 2
+/// contains (`VkPipelineRobustnessCreateInfo`), in place of its checked device address: the
+/// twelfth form a query chooses.
+pub(crate) const PIPELINE_ROBUSTNESS: &[Feature] =
+    &[feature!(pipeline_robustness.pipeline_robustness => PipelineRobustness)];
+
+/// The feature of `VK_EXT_extended_dynamic_state` (one of [`OPTIONAL_EXTENSIONS`]): enabled where
+/// the device lists the extension and reports it. It adds no form and no state: the dynamic state
+/// every render pipeline takes is Vulkan 1.3's, which needs no feature, and the translator, told of
+/// both, answers at Vulkan 1.3 as it does untold. A driver may key work of its own on it: RADV in
+/// Mesa 26.3.1 creates its cache of fragment epilogs only on a device that enables this feature,
+/// graphics pipeline libraries, shader objects or one of five extended dynamic state 3 features,
+/// and draws a fragment function's depth or stencil output through such an epilog under the
+/// dynamic depth or stencil test enable every render pipeline takes; with no cache, that draw's
+/// epilog lookup calls through a null pointer.
+pub(crate) const EXTENDED_DYNAMIC_STATE: &[Feature] =
+    &[feature!(extended_dynamic_state.extended_dynamic_state => ExtendedDynamicState)];
+/// The features of Metal's object and mesh functions ([`MESH_EXTENSIONS`]): enabled together where
+/// the device lists `VK_EXT_mesh_shader` and reports all three, and none otherwise. An object
+/// function is a task shader and a mesh function a mesh shader, and an object grid past the task
+/// limits runs in pieces of one multi-draw (`multiDrawIndirect`), so a device that lacks any one
+/// of them takes no mesh render pipeline state. No answer chooses a second form.
+pub(crate) const MESH_STAGES: &[Feature] = &[
+    feature!(mesh.task_shader => TaskShader),
+    feature!(mesh.mesh_shader => MeshShader),
+    feature!(core.multi_draw_indirect => MultiDrawIndirect),
+];
+
+/// The feature of graphics pipeline libraries ([`PIPELINE_LIBRARY_EXTENSIONS`]): enabled with
+/// both extensions where the device lists them, reports it and answers both properties
+/// [`Capabilities::pipeline_libraries`] reads, on a driver without
+/// [`DriverBug::PipelineLibraries`], and neither otherwise. That answer chooses the
+/// form of every render content's `VkPipeline`s. The translator does not name it.
+pub(crate) const PIPELINE_LIBRARIES: &[Feature] = &[feature!(
+    graphics_pipeline_library.graphics_pipeline_library
+)];
+
+/// The features of [`INDIRECT_COMMANDS`]: enabled together where the device offers indirect
+/// command buffers ([`IndirectCommandLimits`]), and neither otherwise. The translator is told of
+/// neither `maintenance5` nor `VK_KHR_maintenance5`: told, it would hold `A8Unorm` in `A8_UNORM`
+/// on a device with indirect command buffers and in `R8_UNORM` on one without, a second form
+/// chosen by a query. The README's `Enabled, not stated` table records both.
+pub(crate) const INDIRECT_COMMAND_FEATURES: &[Feature] = &[
+    feature!(generated_commands.device_generated_commands),
+    feature!(maintenance5.maintenance5),
+];
+
+/// Every table of features device creation enables, each where its own rule says: the floor's,
+/// the portability subset's, and the optional ones. [`shader_enables`] reads the translator's
+/// names from all of them, so a feature creation enables reaches the translator wherever the
+/// translator names it.
+pub(crate) const ENABLED: &[&[Feature]] = &[
+    REQUIRED,
+    PORTABILITY,
+    PORTABILITY_STATED,
+    OPTIONAL,
+    LOGIC_OPS,
+    DUAL_SOURCE_BLENDS,
+    ATTACHMENT_READS,
+    RASTER_ORDER,
+    STEP_RATES,
+    MIN_LOD_CLAMPS,
+    FILL_MODES,
+    ALPHA_TO_ONE,
+    CLIP_DISTANCES,
+    TESS_POINT_SIZES,
+    MULTI_VIEWPORTS,
+    VIEWPORT_INDEX,
+    VERTEX_STORES,
+    QUAD_CONTROL,
+    PIXEL_INTERLOCK,
+    BARYCENTRICS,
+    BORDER_SWIZZLE,
+    LINEAR_ATTACHMENTS,
+    FAULT_REPORTS,
+    PIPELINE_ROBUSTNESS,
+    EXTENDED_DYNAMIC_STATE,
+    INDIRECT_COMMAND_FEATURES,
+    MESH_STAGES,
+    TILE_IMAGE,
+    UNIFIED_LAYOUTS,
+    PIPELINE_LIBRARIES,
+];
+
+/// Each feature of a table device creation enables ([`ENABLED`]) that the translator names, with
+/// its name.
+fn named_features() -> impl Iterator<Item = (&'static Feature, VkFeature)> {
+    (ENABLED.iter().copied().flatten())
+        .filter_map(|feature| feature.translator.map(|name| (feature, name)))
+}
+
+/// Every extension device creation may enable, each where its own rule says.
+pub(crate) fn creation_extensions() -> impl Iterator<Item = &'static CStr> {
+    (DEVICE_EXTENSIONS.iter())
+        .chain(OPTIONAL_EXTENSIONS)
+        .chain(ATTACHMENT_READ_EXTENSIONS)
+        .chain(RASTER_ORDER_EXTENSIONS)
+        .chain(BORDER_SWIZZLE_EXTENSIONS)
+        .chain(BARYCENTRIC_EXTENSIONS)
+        .chain(INDIRECT_COMMANDS)
+        .chain(MESH_EXTENSIONS)
+        .chain(TILE_IMAGE_EXTENSIONS)
+        .chain(UNIFIED_LAYOUT_EXTENSIONS)
+        .chain(PIPELINE_LIBRARY_EXTENSIONS)
+        .copied()
+}
+
+/// What the translator's description of the device states as enabled: each feature of
+/// `capabilities` device creation enables ([`ENABLED`]) that the translator names, and each
+/// enabled extension it names.
+pub(crate) fn shader_enables(capabilities: &Capabilities) -> EnableSet {
+    let mut features = capabilities.features;
+    let mut enables = EnableSet::new();
+    for (feature, name) in named_features() {
+        if *(feature.field)(&mut features) == vk::TRUE {
+            enables.features.insert(name);
+        }
+    }
+    enables.extensions.extend(
+        capabilities
+            .extensions
+            .iter()
+            .filter_map(|&name| shader_extension(name)),
+    );
+    enables
+}
+
+/// Every feature and extension of the translator's vocabulary that device creation enables on
+/// some device: each feature of a table creation enables that the translator names, and each
+/// extension creation may enable that the translator names. It is the union of what the
+/// translator's description of any device the runtime makes states as enabled, so a description
+/// restricted to it states nothing creation never enables; on one device creation enables the part
+/// of it the device reports, by the floor's rules.
+///
+/// Metal has no counterpart.
+pub fn enable_set() -> EnableSet {
+    let mut enables = EnableSet::new();
+    enables
+        .features
+        .extend(named_features().map(|(_, name)| name));
+    enables
+        .extensions
+        .extend(creation_extensions().filter_map(shader_extension));
+    enables
+}
+
+/// The floor's description of a feature the consumer names: its structure, member and field.
+pub(crate) fn consumer_feature(feature: crate::ConsumerFeature) -> Feature {
+    match feature {
+        crate::ConsumerFeature::SamplerYcbcrConversion => {
+            feature!(vulkan11.sampler_ycbcr_conversion)
+        }
+    }
+}
+
+/// What [`check`] reads from a physical device.
+pub(crate) struct Queried {
+    /// `VkPhysicalDeviceProperties::apiVersion`.
+    pub(crate) version: u32,
+    pub(crate) limits: vk::PhysicalDeviceLimits,
+    pub(crate) vulkan12: vk::PhysicalDeviceVulkan12Properties<'static>,
+    pub(crate) features: Features,
+    pub(crate) extensions: Vec<CString>,
+    pub(crate) families: Vec<vk::QueueFamilyProperties>,
+    pub(crate) memory: vk::PhysicalDeviceMemoryProperties,
+    /// The time domains each of [`CALIBRATED_TIMESTAMP_EXTENSIONS`] reports by its own query, in
+    /// that order, read where the device lists it.
+    pub(crate) time_domains: [Vec<vk::TimeDomainKHR>; 2],
+    /// The generated commands' properties, read where the device lists
+    /// `VK_EXT_device_generated_commands`.
+    pub(crate) generated_commands: crate::dgc::DgcProperties,
+    /// `VkPhysicalDeviceShaderTileImagePropertiesEXT`, read where the device lists
+    /// `VK_EXT_shader_tile_image`.
+    pub(crate) tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT<'static>,
+    /// The graphics pipeline libraries' properties, read where the device lists
+    /// `VK_EXT_graphics_pipeline_library`.
+    pub(crate) pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT<'static>,
+    /// The driver bugs of the driver-bug table's rows that apply to the device's driver
+    /// (`driver_bugs::applying`).
+    pub(crate) driver_bugs: Vec<DriverBug>,
+}
+
+/// No Metal counterpart: a driver bug the runtime works around on the drivers that have it, a row
+/// of its driver-bug table, the one place it keys on a driver's identity
+/// ([`Capabilities::driver_bugs`]). A row names the driver's ID and the range of its versions
+/// with the bug, and the bug's minimal repro.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum DriverBug {
+    /// AMD's open-source driver (AMDVLK, `VK_DRIVER_ID_AMD_OPEN_SOURCE`), every version: a
+    /// `VkPipeline` linked from graphics pipeline libraries writes the colour of fragments its
+    /// fragment shader demoted where the shader needs the quad, and a library's creation can end
+    /// the process. The device makes every render pipeline whole there:
+    /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
+    /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
+    PipelineLibraries,
+    /// Single-sample 2D colour `OPTIMAL` images compressed with AFBC produce persistent 16×16
+    /// black tiles on composited/translucent surfaces. Image creation probes `MUTABLE_FORMAT |
+    /// EXTENDED_USAGE | STORAGE` via `ImageQuery` for formats that natively support
+    /// `STORAGE_IMAGE` to keep those images uncompressed without violating view usage rules.
+    OptimalColorAfbc,
+    /// Runtime-allocated non-coherent Shared heaps declared via `use_heap` require full cache
+    /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
+    /// declaration tracking unchanged.
+    DeclaredSharedHeapCoherence,
+}
+
+/// No Metal counterpart: one item of the floor that a device lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Missing {
+    /// The device's Vulkan version (`apiVersion`) is below 1.3. The other items are read from
+    /// structures Vulkan 1.3 defines, so such a device is named by its version alone.
+    Version(u32),
+    /// A device extension.
+    Extension(&'static CStr),
+    /// A feature: the Vulkan structure that reports it, and its member's Vulkan name.
+    Feature {
+        /// The structure, such as `VkPhysicalDeviceVulkan12Features`.
+        structure: &'static str,
+        /// The member, such as `bufferDeviceAddress`.
+        member: String,
+    },
+    /// A limit below what the runtime uses. A Boolean limit reads as 0 or 1, and the queue
+    /// family's `timestampValidBits` is one of these.
+    Limit {
+        /// The limit's Vulkan name.
+        name: &'static str,
+        /// The device's value.
+        device: u32,
+        /// The least value the runtime uses.
+        needed: u32,
+    },
+    /// A queue family with both `VK_QUEUE_GRAPHICS_BIT` and `VK_QUEUE_COMPUTE_BIT`.
+    QueueFamily,
+    /// A memory type with these property flags, as Vulkan names them, for buffers of every usage
+    /// the runtime gives them. [`BUFFER_USAGE`] is that usage. It names the types the device
+    /// offers such buffers too.
+    MemoryType {
+        /// The flags, joined by ` | `.
+        flags: String,
+        /// The memory types the device offers such a buffer, each as `type <index> with <flags>`
+        /// (a bit Vulkan does not name as its hexadecimal value, a type of none as `no flags`),
+        /// joined by `, `, or `no type`. From `PhysicalDevice::check`, every type the device
+        /// lists: Vulkan answers which types a buffer can use only for a created device.
+        offered: String,
+    },
+    /// The layout of one of the runtime's descriptor sets, `set` 0 (empty) or 1 (the texture and
+    /// sampler arrays), which `vkGetDescriptorSetLayoutSupport` reports unsupported. Vulkan
+    /// answers it only for a created device, so `Device::new` asks it, and
+    /// `PhysicalDevice::check` cannot.
+    SetLayout {
+        /// The set.
+        set: u32,
+    },
+}
+
+impl fmt::Display for Missing {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Missing::Version(version) => write!(
+                f,
+                "Vulkan {}.{}.{}, below 1.3",
+                vk::api_version_major(*version),
+                vk::api_version_minor(*version),
+                vk::api_version_patch(*version)
+            ),
+            Missing::Extension(name) => write!(f, "{}", name.to_string_lossy()),
+            Missing::Feature { structure, member } => write!(f, "{structure}.{member}"),
+            Missing::Limit {
+                name,
+                device,
+                needed,
+            } => write!(f, "{name} {device}, below {needed}"),
+            Missing::QueueFamily => f.write_str("a queue family with graphics and compute"),
+            Missing::MemoryType { flags, offered } => write!(
+                f,
+                "a memory type with {flags} for buffers (the device offers buffers: {offered})"
+            ),
+            Missing::SetLayout { set } => write!(
+                f,
+                "support for descriptor set {set}'s layout (vkGetDescriptorSetLayoutSupport)"
+            ),
+        }
+    }
+}
+
+/// A device below the runtime's floor, with every item it lacks.
+///
+/// Metal has no counterpart: every Metal device runs every Metal program its family supports. The
+/// runtime refuses a Vulkan device below its floor at creation, instead of refusing work later.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BelowFloor {
+    /// Each item the device lacks, in the floor's order: the version, extensions, features,
+    /// limits, the queue family, memory types, then time domains; or, from `Device::new`, a set
+    /// layout.
+    pub missing: Vec<Missing>,
+}
+
+impl fmt::Display for BelowFloor {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the device is below the runtime's floor: it lacks ")?;
+        for (index, item) in self.missing.iter().enumerate() {
+            if index > 0 {
+                f.write_str("; ")?;
+            }
+            write!(f, "{item}")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for BelowFloor {}
+
+/// What a device above the floor offers: the answers that choose between two forms, and what
+/// device creation enables.
+///
+/// Metal's counterparts are per-family capabilities (`supportsFamily`), and for storage reads
+/// `readWriteTextureSupport`; here each is one Vulkan feature. The SIMD groups' other answers
+/// (subgroup sizes, stages and operations) are properties the translator reads itself. Its
+/// `Debug` prints the answers, the extensions and the queue family, and leaves out the feature
+/// structures and the memory properties.
+pub struct Capabilities {
+    /// `shaderFloat16`: `half` arithmetic in 16 bits.
+    pub float16: bool,
+    /// `shaderStorageImageReadWithoutFormat`: storage-image reads without a declared format, on
+    /// every format. Where it is false, a format's `VK_FORMAT_FEATURE_2_STORAGE_READ_WITHOUT_FORMAT_BIT`
+    /// (`VkFormatProperties3`) answers for that format.
+    pub storage_read_without_format: bool,
+    /// `shaderBufferInt64Atomics`: 64-bit integer atomics on buffers.
+    pub buffer_int64_atomics: bool,
+    /// `shaderSharedInt64Atomics`: 64-bit integer atomics on threadgroup memory.
+    pub shared_int64_atomics: bool,
+    /// `shaderFloat64`: 64-bit floats.
+    pub float64: bool,
+    /// `shaderMaximalReconvergence`: SIMD groups reconverge maximally, as Metal's do.
+    pub maximal_reconvergence: bool,
+    /// `shaderSubgroupUniformControlFlow`: SIMD groups reconverge where control flow is uniform,
+    /// the mode where maximal reconvergence is not offered.
+    pub subgroup_uniform_control_flow: bool,
+    /// `maintenance8` (`VK_KHR_maintenance8`): a sample at a texel offset the shader computes
+    /// takes the offset as its own `Offset` operand. Where it is false, the sample branches over
+    /// the offset's values, each branch with its value as `ConstOffset`.
+    pub texel_offset_operand: bool,
+    /// `robustImageAccess2` (`VK_EXT_robustness2`): an out-of-bounds image read returns Metal's
+    /// texel with no in-shader check; where it is false, the translator emits the bounds check.
+    pub robust_image_access2: bool,
+    /// Always true: the floor's descriptor limits hold the sampled-texture array's second
+    /// elements, so a draw may read, through a texture, an attachment its own pass renders on
+    /// every device, as Metal reads a render target. It reads through the attachment feedback loop
+    /// where [`feedback_loop`](Self::feedback_loop) holds. Otherwise a matching read at the
+    /// fragment's pixel can use an input attachment and other reads use a copy of the image.
+    /// Kept for the consumers that report it; the runtime reads it nowhere.
+    pub attachment_reads: bool,
+    /// The device lists the three of [`ATTACHMENT_READ_EXTENSIONS`] and reports their three
+    /// features (`attachmentFeedbackLoopLayout`, `attachmentFeedbackLoopDynamicState` and
+    /// `dynamicRenderingLocalRead`), which device creation then enables: a draw may read an
+    /// attachment through the attachment feedback loop, the feedback layout its image moves to,
+    /// and sets the loop's enable, which every render pipeline takes as dynamic state, to the
+    /// colour aspect where it reads an attachment through the loop and to none elsewhere; a read
+    /// at its fragments' own pixels after draws Metal orders before it waits on one by-region
+    /// barrier inside the rendering, which local reads allow. When
+    /// [`render_pass_inputs`](Self::render_pass_inputs) also holds (because
+    /// [`raster_order`](Self::raster_order) holds without
+    /// [`tile_image_color_read`](Self::tile_image_color_read)), passes use ordered subpass input
+    /// attachments while keeping the feedback loop enabled as a fallback for reads whose planes
+    /// cannot use input attachments. Without all three, every pass renders through a render pass
+    /// object and draws can read through input attachments or a copy of the image.
+    pub feedback_loop: bool,
+    /// [`feedback_loop`](Self::feedback_loop) holds and the device lists
+    /// [`TILE_IMAGE_EXTENSIONS`], reports `shaderTileImageColorReadAccess` and reports
+    /// `shaderTileImageCoherentReadAccelerated`: a fragment function's `[[color(n)]]` read of a
+    /// single-plane colour attachment below 4 whose image holds its format, or its alpha in red,
+    /// reads it through its tile image, coherent, so a fetching draw neither ends the rendering
+    /// nor records a barrier. Where it does not hold, such a read goes through the feedback loop,
+    /// one by-region barrier recorded inside the rendering before each fetching draw after an
+    /// earlier draw of the pass (in a layered or multisampled pass, the rendering ended, one
+    /// barrier recorded and the rendering begun again).
+    pub tile_image_color_read: bool,
+    /// The device lists [`UNIFIED_LAYOUT_EXTENSIONS`] and reports `unifiedImageLayouts`, which
+    /// device creation then enables: every image's home is the general layout, and a pass, blit,
+    /// copy or staging write uses an image in it, with no move out and back (Metal has no image
+    /// layouts; its moves are this runtime's). Where it does not hold, each image's home is its
+    /// use's own layout, and a use in another layout moves the image there and back. On both, a
+    /// read through the attachment feedback loop moves the image to the feedback layout, a
+    /// drawable moves to the present layout, and an image's first use moves it from the undefined
+    /// layout.
+    pub unified_layouts: bool,
+    /// The device lists [`PIPELINE_LIBRARY_EXTENSIONS`], reports `graphicsPipelineLibrary`, and
+    /// answers `graphicsPipelineLibraryFastLinking` and
+    /// `graphicsPipelineLibraryIndependentInterpolationDecoration`, and its driver is not one of
+    /// [`DriverBug::PipelineLibraries`]: device creation enables both extensions and the
+    /// feature, and every render content is made as graphics pipeline libraries, each of its
+    /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
+    /// content's `VkPipeline`s is made whole.
+    pub pipeline_libraries: bool,
+    /// The device lacks coherent tile-image reads, lists [`RASTER_ORDER_EXTENSIONS`] and reports
+    /// `rasterizationOrderColorAttachmentAccess`, which device creation then enables: a fragment
+    /// function's `[[color(n)]]` read in place through an input attachment sees the colour writes
+    /// of earlier primitives of its own draw at its pixel, as Metal orders it. Used whenever
+    /// [`render_pass_inputs`](Self::render_pass_inputs) holds. Where it does not hold, such a read
+    /// sees earlier draws alone (`PrecisionNote::UnorderedFetchWithinDraw`).
+    pub raster_order: bool,
+    /// The driver bugs the runtime works around on this device's driver, each a row of its
+    /// driver-bug table that applies to the driver's ID and version; empty on most devices.
+    pub driver_bugs: Vec<DriverBug>,
+    /// The features device creation enables: every one the floor requires, each of the optional,
+    /// step-rate, min-LOD, fill-mode, alpha-to-one, quad-control, pixel-interlock, linear-attachment
+    /// and fault-report ones the device reports, the attachment-read ones where
+    /// [`feedback_loop`](Self::feedback_loop) holds, the colour ordering feature where
+    /// [`raster_order`](Self::raster_order) holds, the border-swizzle ones where the device reports
+    /// both, the barycentric one where the device lists its extension and reports it, the
+    /// mesh stages' three where the device lists `VK_EXT_mesh_shader` and reports all three,
+    /// the tile image's colour read where [`tile_image_color_read`](Self::tile_image_color_read)
+    /// holds, unified image layouts where [`unified_layouts`](Self::unified_layouts) holds, and
+    /// the pipeline-library one where [`pipeline_libraries`](Self::pipeline_libraries) holds.
+    pub features: Features,
+    /// The device extensions device creation enables: [`DEVICE_EXTENSIONS`], then each of
+    /// [`OPTIONAL_EXTENSIONS`] the device lists, then [`ATTACHMENT_READ_EXTENSIONS`] where
+    /// [`feedback_loop`](Self::feedback_loop) holds or [`RASTER_ORDER_EXTENSIONS`] where
+    /// [`raster_order`](Self::raster_order) holds, then [`BORDER_SWIZZLE_EXTENSIONS`] where the
+    /// device lists them and reports both the border swizzle's features, then
+    /// [`BARYCENTRIC_EXTENSIONS`] where the device lists it and reports its feature, then
+    /// [`INDIRECT_COMMANDS`] where the device lists both and reports their features
+    /// ([`indirect_commands`](Self::indirect_commands)), then [`MESH_EXTENSIONS`] where the device
+    /// lists it and reports its three features (`taskShader`, `meshShader` and
+    /// `multiDrawIndirect`), then [`TILE_IMAGE_EXTENSIONS`] where
+    /// [`tile_image_color_read`](Self::tile_image_color_read) holds, then
+    /// [`UNIFIED_LAYOUT_EXTENSIONS`] where [`unified_layouts`](Self::unified_layouts) holds, then
+    /// [`PIPELINE_LIBRARY_EXTENSIONS`] where [`pipeline_libraries`](Self::pipeline_libraries)
+    /// holds.
+    pub extensions: Vec<&'static CStr>,
+    /// The first queue family with graphics and compute, whose timestamps the floor checked.
+    pub queue_family: u32,
+    /// The device's memory types and heaps, for device creation to choose from.
+    pub memory: vk::PhysicalDeviceMemoryProperties,
+    /// What an indirect command buffer's execution may take, where device creation enables
+    /// [`INDIRECT_COMMANDS`]; `None` on a device without them.
+    pub indirect_commands: Option<IndirectCommandLimits>,
+    /// `maxPerStageUpdateAfterBindResources` holds set 1's arrays with set 0's storage buffers and
+    /// as many uniform buffers past them: where it does and the translator's profile binds
+    /// constant-space arguments as uniform buffers (`DeviceProfile::binds_constant_buffers`), a
+    /// kernel the runtime lowers reads each such argument through a uniform buffer of set 0, and
+    /// through its storage buffer elsewhere.
+    pub constant_views: bool,
+    pub(crate) second_planes: bool,
+    pub(crate) fetch_elements: u32,
+}
+
+impl Capabilities {
+    /// Whether the runtime renders through core `VkRenderPass` objects with own-inputs subpasses
+    /// rather than dynamic rendering: always when [`feedback_loop`](Self::feedback_loop) is false,
+    /// and also when [`raster_order`](Self::raster_order) holds without
+    /// [`tile_image_color_read`](Self::tile_image_color_read) (e.g. Mesa Turnip), so in-place
+    /// fetches and shader-emulated extended-range blends stay on chip in primitive order while
+    /// preserving `feedback_loop` as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    /// cannot take input usage.
+    pub(crate) fn render_pass_inputs(&self) -> bool {
+        !self.feedback_loop || (self.raster_order && !self.tile_image_color_read)
+    }
+}
+
+impl std::fmt::Debug for Capabilities {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Capabilities")
+            .field("float16", &self.float16)
+            .field(
+                "storage_read_without_format",
+                &self.storage_read_without_format,
+            )
+            .field("buffer_int64_atomics", &self.buffer_int64_atomics)
+            .field("shared_int64_atomics", &self.shared_int64_atomics)
+            .field("float64", &self.float64)
+            .field("maximal_reconvergence", &self.maximal_reconvergence)
+            .field(
+                "subgroup_uniform_control_flow",
+                &self.subgroup_uniform_control_flow,
+            )
+            .field("texel_offset_operand", &self.texel_offset_operand)
+            .field("robust_image_access2", &self.robust_image_access2)
+            .field("attachment_reads", &self.attachment_reads)
+            .field("feedback_loop", &self.feedback_loop)
+            .field("unified_layouts", &self.unified_layouts)
+            .field("pipeline_libraries", &self.pipeline_libraries)
+            .field("raster_order", &self.raster_order)
+            .field("driver_bugs", &self.driver_bugs)
+            .field("extensions", &self.extensions)
+            .field("queue_family", &self.queue_family)
+            .field("indirect_commands", &self.indirect_commands)
+            .field("constant_views", &self.constant_views)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The memory types the runtime allocates its buffers from, each the first memory type with its
+/// flags that a buffer of [`BUFFER_USAGE`] can use; Shared storage's a host-coherent one first.
+///
+/// Metal's counterparts are storage modes: `MTLStorageModePrivate` and `MTLStorageModeShared`
+/// memory, and the memory `setBytes:length:atIndex:` copies into.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryTypes {
+    /// Device-local: Private storage.
+    pub private: u32,
+    /// Host-visible and host-cached, the first that is host-coherent too where one is: Shared
+    /// storage.
+    pub shared: u32,
+    /// Device-local, host-visible and host-coherent: the parameter ring.
+    pub ring: u32,
+}
+
+/// Checks a physical device against the floor.
+///
+/// Returns what the device offers above the floor, or every item of the floor it lacks. For memory
+/// it checks only that a type with each set of flags exists; [`memory_types`] finishes the check
+/// on the created device.
+///
+/// Metal has no counterpart; see [`BelowFloor`].
+///
+/// # Safety
+///
+/// `physical` is a physical device `instance` enumerated, and `instance` was created with an
+/// `apiVersion` of [`VERSION`] or later.
+pub(crate) unsafe fn check(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Result<Capabilities, BelowFloor> {
+    // SAFETY: the caller's contract.
+    decide(&unsafe { query(entry, instance, physical) })
+}
+
+/// [`check`], for the device tests: the answer of the device as one that lists none of `without`
+/// would have it (`DeviceOptions::without`), every decision that reads a listing made without
+/// them.
+///
+/// # Safety
+///
+/// As [`check`].
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+pub(crate) unsafe fn check_without(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+    without: &[&CStr],
+) -> Result<Capabilities, BelowFloor> {
+    // SAFETY: the caller's contract.
+    let mut queried = unsafe { query(entry, instance, physical) };
+    (queried.extensions).retain(|name| !without.contains(&name.as_c_str()));
+    decide(&queried)
+}
+
+/// Reads what [`decide`] needs. A device below Vulkan 1.3 gets its version read alone.
+///
+/// # Safety
+///
+/// As [`check`].
+unsafe fn query(
+    entry: &ash::Entry,
+    instance: &ash::Instance,
+    physical: vk::PhysicalDevice,
+) -> Queried {
+    // SAFETY: the caller's contract; each structure below is one Vulkan 1.3 defines, read only
+    // from a device of Vulkan 1.3 or later, or one of an extension the device lists.
+    unsafe {
+        let version = instance
+            .get_physical_device_properties(physical)
+            .api_version;
+        let mut queried = Queried {
+            version,
+            limits: vk::PhysicalDeviceLimits::default(),
+            vulkan12: vk::PhysicalDeviceVulkan12Properties::default(),
+            features: Features::default(),
+            extensions: Vec::new(),
+            families: Vec::new(),
+            memory: vk::PhysicalDeviceMemoryProperties::default(),
+            time_domains: Default::default(),
+            generated_commands: crate::dgc::DgcProperties::default(),
+            tile_image: vk::PhysicalDeviceShaderTileImagePropertiesEXT::default(),
+            pipeline_library: vk::PhysicalDeviceGraphicsPipelineLibraryPropertiesEXT::default(),
+            driver_bugs: Vec::new(),
+        };
+        if version < VERSION {
+            return queried;
+        }
+        // A device whose extensions cannot be listed offers none the floor can rely on.
+        queried.extensions = instance
+            .enumerate_device_extension_properties(physical)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|extension| extension.extension_name_as_c_str().ok())
+            .map(CStr::to_owned)
+            .collect();
+        let generated_listed =
+            (queried.extensions.iter()).any(|name| name.as_c_str() == crate::dgc::NAME);
+        let tile_image_listed = (queried.extensions.iter())
+            .any(|name| name.as_c_str() == ash::ext::shader_tile_image::NAME);
+        let library_listed = (queried.extensions.iter())
+            .any(|name| name.as_c_str() == ash::ext::graphics_pipeline_library::NAME);
+        let mut properties =
+            vk::PhysicalDeviceProperties2::default().push_next(&mut queried.vulkan12);
+        if generated_listed {
+            properties = properties.push_next(&mut queried.generated_commands);
+        }
+        if tile_image_listed {
+            properties = properties.push_next(&mut queried.tile_image);
+        }
+        if library_listed {
+            properties = properties.push_next(&mut queried.pipeline_library);
+        }
+        instance.get_physical_device_properties2(physical, &mut properties);
+        let read = properties.properties;
+        queried.limits = read.limits;
+        queried.vulkan12.p_next = std::ptr::null_mut();
+        queried.driver_bugs = crate::driver_bugs::applying(&read, &queried.vulkan12);
+        queried.generated_commands.p_next = std::ptr::null_mut();
+        queried.tile_image.p_next = std::ptr::null_mut();
+        queried.pipeline_library.p_next = std::ptr::null_mut();
+        // An extension's feature structure may be read only from a device that lists the
+        // extension; on another, its features stay false.
+        let listed = |extension: &CStr| {
+            queried
+                .extensions
+                .iter()
+                .any(|name| name.as_c_str() == extension)
+        };
+        let maximal_reconvergence_listed = listed(ash::khr::shader_maximal_reconvergence::NAME);
+        let uniform_control_flow_listed =
+            listed(ash::khr::shader_subgroup_uniform_control_flow::NAME);
+        let quad_control_listed = listed(ash::khr::shader_quad_control::NAME);
+        let interlock_listed = listed(ash::ext::fragment_shader_interlock::NAME);
+        let barycentric_listed = listed(ash::khr::fragment_shader_barycentric::NAME);
+        let robustness2_listed = listed(ash::ext::robustness2::NAME);
+        let portability_listed = listed(ash::khr::portability_subset::NAME);
+        let feedback_loop_listed = listed(ash::ext::attachment_feedback_loop_layout::NAME);
+        let feedback_loop_dynamic_listed =
+            listed(ash::ext::attachment_feedback_loop_dynamic_state::NAME);
+        let local_read_listed = listed(ash::khr::dynamic_rendering_local_read::NAME);
+        let divisor_listed = listed(ash::khr::vertex_attribute_divisor::NAME)
+            || listed(ash::ext::vertex_attribute_divisor::NAME);
+        let raster_order_listed = listed(ash::ext::rasterization_order_attachment_access::NAME);
+        let border_swizzle_listed = listed(ash::ext::border_color_swizzle::NAME);
+        let linear_attachment_listed = listed(ash::nv::linear_color_attachment::NAME);
+        let fault_listed = listed(ash::ext::device_fault::NAME);
+        let line_rasterization_listed = listed(ash::ext::line_rasterization::NAME);
+        let maintenance5_listed = listed(ash::khr::maintenance5::NAME);
+        let maintenance8_listed = listed(MAINTENANCE8);
+        let pipeline_robustness_listed = listed(ash::ext::pipeline_robustness::NAME);
+        let extended_dynamic_state_listed = listed(ash::ext::extended_dynamic_state::NAME);
+        let mesh_listed = listed(ash::ext::mesh_shader::NAME);
+        let unified_layouts_listed = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name));
+
+        let Features {
+            core,
+            vulkan11,
+            vulkan12,
+            vulkan13,
+            maximal_reconvergence,
+            subgroup_uniform_control_flow,
+            quad_control,
+            interlock,
+            barycentric,
+            robustness2,
+            portability,
+            feedback_loop,
+            feedback_loop_dynamic,
+            local_read,
+            divisor,
+            raster_order,
+            border_swizzle,
+            linear_attachment,
+            fault,
+            line_rasterization,
+            generated_commands,
+            maintenance5,
+            maintenance8,
+            pipeline_robustness,
+            extended_dynamic_state,
+            mesh,
+            tile_image,
+            unified_layouts,
+            graphics_pipeline_library,
+        } = &mut queried.features;
+        let mut features = vk::PhysicalDeviceFeatures2::default()
+            .push_next(&mut *vulkan11)
+            .push_next(&mut *vulkan12)
+            .push_next(&mut *vulkan13);
+        if maximal_reconvergence_listed {
+            features = features.push_next(&mut *maximal_reconvergence);
+        }
+        if uniform_control_flow_listed {
+            features = features.push_next(&mut *subgroup_uniform_control_flow);
+        }
+        if quad_control_listed {
+            features = features.push_next(&mut *quad_control);
+        }
+        if interlock_listed {
+            features = features.push_next(&mut *interlock);
+        }
+        if barycentric_listed {
+            features = features.push_next(&mut *barycentric);
+        }
+        if robustness2_listed {
+            features = features.push_next(&mut *robustness2);
+        }
+        if portability_listed {
+            features = features.push_next(&mut *portability);
+        }
+        if feedback_loop_listed {
+            features = features.push_next(&mut *feedback_loop);
+        }
+        if feedback_loop_dynamic_listed {
+            features = features.push_next(&mut *feedback_loop_dynamic);
+        }
+        if local_read_listed {
+            features = features.push_next(&mut *local_read);
+        }
+        if divisor_listed {
+            features = features.push_next(&mut *divisor);
+        }
+        if raster_order_listed {
+            features = features.push_next(&mut *raster_order);
+        }
+        if border_swizzle_listed {
+            features = features.push_next(&mut *border_swizzle);
+        }
+        if linear_attachment_listed {
+            features = features.push_next(&mut *linear_attachment);
+        }
+        if fault_listed {
+            features = features.push_next(&mut *fault);
+        }
+        if line_rasterization_listed {
+            features = features.push_next(&mut *line_rasterization);
+        }
+        if generated_listed {
+            features = features.push_next(&mut *generated_commands);
+        }
+        if maintenance5_listed {
+            features = features.push_next(&mut *maintenance5);
+        }
+        if maintenance8_listed {
+            features = features.push_next(&mut *maintenance8);
+        }
+        if pipeline_robustness_listed {
+            features = features.push_next(&mut *pipeline_robustness);
+        }
+        if extended_dynamic_state_listed {
+            features = features.push_next(&mut *extended_dynamic_state);
+        }
+        if mesh_listed {
+            features = features.push_next(&mut *mesh);
+        }
+        if tile_image_listed {
+            features = features.push_next(&mut *tile_image);
+        }
+        if unified_layouts_listed {
+            features = features.push_next(&mut *unified_layouts);
+        }
+        if library_listed {
+            features = features.push_next(&mut *graphics_pipeline_library);
+        }
+        instance.get_physical_device_features2(physical, &mut features);
+        *core = features.features;
+        vulkan11.p_next = std::ptr::null_mut();
+        vulkan12.p_next = std::ptr::null_mut();
+        vulkan13.p_next = std::ptr::null_mut();
+        maximal_reconvergence.p_next = std::ptr::null_mut();
+        subgroup_uniform_control_flow.p_next = std::ptr::null_mut();
+        quad_control.p_next = std::ptr::null_mut();
+        interlock.p_next = std::ptr::null_mut();
+        barycentric.p_next = std::ptr::null_mut();
+        robustness2.p_next = std::ptr::null_mut();
+        portability.p_next = std::ptr::null_mut();
+        feedback_loop.p_next = std::ptr::null_mut();
+        feedback_loop_dynamic.p_next = std::ptr::null_mut();
+        local_read.p_next = std::ptr::null_mut();
+        divisor.p_next = std::ptr::null_mut();
+        raster_order.p_next = std::ptr::null_mut();
+        border_swizzle.p_next = std::ptr::null_mut();
+        linear_attachment.p_next = std::ptr::null_mut();
+        fault.p_next = std::ptr::null_mut();
+        line_rasterization.p_next = std::ptr::null_mut();
+        generated_commands.p_next = std::ptr::null_mut();
+        maintenance5.p_next = std::ptr::null_mut();
+        maintenance8.p_next = std::ptr::null_mut();
+        pipeline_robustness.p_next = std::ptr::null_mut();
+        extended_dynamic_state.p_next = std::ptr::null_mut();
+        mesh.p_next = std::ptr::null_mut();
+        tile_image.p_next = std::ptr::null_mut();
+        unified_layouts.p_next = std::ptr::null_mut();
+        graphics_pipeline_library.p_next = std::ptr::null_mut();
+
+        queried.families = instance.get_physical_device_queue_family_properties(physical);
+        queried.memory = instance.get_physical_device_memory_properties(physical);
+        // Each calibration extension's own query, where the device lists it (Vulkan resolves a
+        // listed device extension's instance commands); a device whose domains cannot be listed
+        // calibrates none.
+        if listed(ash::khr::calibrated_timestamps::NAME) {
+            queried.time_domains[0] =
+                ash::khr::calibrated_timestamps::Instance::new(entry, instance)
+                    .get_physical_device_calibrateable_time_domains(physical)
+                    .unwrap_or_default();
+        }
+        if listed(ash::ext::calibrated_timestamps::NAME) {
+            queried.time_domains[1] =
+                ash::ext::calibrated_timestamps::Instance::new(entry, instance)
+                    .get_physical_device_calibrateable_time_domains(physical)
+                    .unwrap_or_default();
+        }
+        queried
+    }
+}
+
+/// Decides from what [`query`] read.
+pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
+    decide_under(device, small())
+}
+
+/// [`decide`] under the floor (`small` false) or the small floor ([`small`]).
+pub(crate) fn decide_under(device: &Queried, small: bool) -> Result<Capabilities, BelowFloor> {
+    if device.version < VERSION {
+        return Err(BelowFloor {
+            missing: vec![Missing::Version(device.version)],
+        });
+    }
+    let mut missing = Vec::new();
+    for &extension in DEVICE_EXTENSIONS {
+        if !device
+            .extensions
+            .iter()
+            .any(|name| name.as_c_str() == extension)
+        {
+            missing.push(Missing::Extension(extension));
+        }
+    }
+    let mut reported = device.features;
+    let mut features = Features::default();
+    let portability = device
+        .extensions
+        .iter()
+        .any(|name| name.as_c_str() == ash::khr::portability_subset::NAME);
+    let portability: &[Feature] = if portability { PORTABILITY } else { &[] };
+    for feature in REQUIRED.iter().chain(portability) {
+        if *(feature.field)(&mut reported) == vk::TRUE {
+            *(feature.field)(&mut features) = vk::TRUE;
+        } else if !(small && vulkan_name(feature.member) == SMALL_WITHOUT) {
+            missing.push(Missing::Feature {
+                structure: feature.structure,
+                member: vulkan_name(feature.member),
+            });
+        }
+    }
+    for (name, value, needed) in limits(device) {
+        let needed = if small && name.starts_with("maxComputeWorkGroup") {
+            needed.min(SMALL_WORKGROUP)
+        } else {
+            needed
+        };
+        if value < needed {
+            missing.push(Missing::Limit {
+                name,
+                device: value,
+                needed,
+            });
+        }
+    }
+    let family = (0u32..).zip(&device.families).find(|(_, family)| {
+        family
+            .queue_flags
+            .contains(vk::QueueFlags::GRAPHICS | vk::QueueFlags::COMPUTE)
+    });
+    match family {
+        None => missing.push(Missing::QueueFamily),
+        Some((_, family)) if family.timestamp_valid_bits < TIMESTAMP_BITS => {
+            missing.push(Missing::Limit {
+                name: "timestampValidBits",
+                device: family.timestamp_valid_bits,
+                needed: TIMESTAMP_BITS,
+            })
+        }
+        Some(_) => {}
+    }
+    // Every memory type counts as one a buffer can use until the device answers.
+    if let Err(lacking) = choose(&device.memory, u32::MAX) {
+        missing.extend(lacking);
+    }
+    let Some((queue_family, _)) = family.filter(|_| missing.is_empty()) else {
+        return Err(BelowFloor { missing });
+    };
+    for feature in (OPTIONAL.iter().chain(PORTABILITY_STATED))
+        .chain(LOGIC_OPS)
+        .chain(DUAL_SOURCE_BLENDS)
+        .chain(STEP_RATES)
+        .chain(MIN_LOD_CLAMPS)
+        .chain(FILL_MODES)
+        .chain(ALPHA_TO_ONE)
+        .chain(CLIP_DISTANCES)
+        .chain(TESS_POINT_SIZES)
+        .chain(MULTI_VIEWPORTS)
+        .chain(VIEWPORT_INDEX)
+        .chain(VERTEX_STORES)
+        .chain(QUAD_CONTROL)
+        .chain(PIXEL_INTERLOCK)
+    {
+        *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+    }
+    let listed =
+        |extension: &CStr| (device.extensions.iter()).any(|name| name.as_c_str() == extension);
+    // The floor's limits hold the sampled-texture array's second elements
+    // (`arrays::SAMPLED_ELEMENTS`): every device that meets it reads attachments.
+    let attachment_reads = true;
+    let feedback_loop = ATTACHMENT_READ_EXTENSIONS.iter().all(|&name| listed(name))
+        && (ATTACHMENT_READS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if feedback_loop {
+        for feature in ATTACHMENT_READS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let tile_image_color_read = feedback_loop
+        && TILE_IMAGE_EXTENSIONS.iter().all(|&name| listed(name))
+        && (TILE_IMAGE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+        && device
+            .tile_image
+            .shader_tile_image_coherent_read_accelerated
+            == vk::TRUE;
+    if tile_image_color_read {
+        for feature in TILE_IMAGE {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let unified_layouts = UNIFIED_LAYOUT_EXTENSIONS.iter().all(|&name| listed(name))
+        && (UNIFIED_LAYOUTS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if unified_layouts {
+        for feature in UNIFIED_LAYOUTS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    // Without coherent tile-image reads, prefer ordered subpass input attachments over bare
+    // feedback-loop dynamic rendering (`Capabilities::render_pass_inputs`) while keeping
+    // `feedback_loop` enabled as a fallback when a pass's planes exceed `IN_PLACE_COLORS` or
+    // cannot take input usage.
+    let raster_order = !tile_image_color_read
+        && RASTER_ORDER_EXTENSIONS.iter().all(|&name| listed(name))
+        && (RASTER_ORDER.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if raster_order {
+        for feature in RASTER_ORDER {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let border_swizzle = BORDER_SWIZZLE_EXTENSIONS.iter().all(|&name| listed(name))
+        && (BORDER_SWIZZLE.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if border_swizzle {
+        for feature in BORDER_SWIZZLE {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let barycentric = BARYCENTRIC_EXTENSIONS.iter().all(|&name| listed(name))
+        && (BARYCENTRICS.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if barycentric {
+        for feature in BARYCENTRICS {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    if listed(ash::nv::linear_color_attachment::NAME) {
+        for feature in LINEAR_ATTACHMENTS {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    if listed(ash::ext::device_fault::NAME) {
+        for feature in FAULT_REPORTS {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    if listed(ash::ext::pipeline_robustness::NAME)
+        && kernel_buffers_fit(device, KERNEL_BUFFER_BINDINGS)
+    {
+        for feature in PIPELINE_ROBUSTNESS {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    if listed(ash::ext::extended_dynamic_state::NAME) {
+        for feature in EXTENDED_DYNAMIC_STATE {
+            *(feature.field)(&mut features) = *(feature.field)(&mut reported);
+        }
+    }
+    let indirect_commands = indirect_commands(device, &mut features);
+    let mesh = MESH_EXTENSIONS.iter().all(|&name| listed(name))
+        && (MESH_STAGES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE);
+    if mesh {
+        for feature in MESH_STAGES {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let library = &device.pipeline_library;
+    let pipeline_libraries = PIPELINE_LIBRARY_EXTENSIONS.iter().all(|&name| listed(name))
+        && (PIPELINE_LIBRARIES.iter()).all(|feature| *(feature.field)(&mut reported) == vk::TRUE)
+        && library.graphics_pipeline_library_fast_linking == vk::TRUE
+        && library.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE
+        && !device.driver_bugs.contains(&DriverBug::PipelineLibraries);
+    if pipeline_libraries {
+        for feature in PIPELINE_LIBRARIES {
+            *(feature.field)(&mut features) = vk::TRUE;
+        }
+    }
+    let colors = device.limits.max_color_attachments;
+    let second_planes = sampled_budget_fits(device, 4 * TEXTURES, colors);
+    let constant_views = kernel_buffers_fit(device, 2 * KERNEL_BUFFER_BINDINGS);
+    let fetch_elements = fetch_elements(device, &features, second_planes, constant_views);
+    Ok(Capabilities {
+        float16: features.vulkan12.shader_float16 == vk::TRUE,
+        storage_read_without_format: features.core.shader_storage_image_read_without_format
+            == vk::TRUE,
+        buffer_int64_atomics: features.vulkan12.shader_buffer_int64_atomics == vk::TRUE,
+        shared_int64_atomics: features.vulkan12.shader_shared_int64_atomics == vk::TRUE,
+        float64: features.core.shader_float64 == vk::TRUE,
+        maximal_reconvergence: features.maximal_reconvergence.shader_maximal_reconvergence
+            == vk::TRUE,
+        subgroup_uniform_control_flow: features
+            .subgroup_uniform_control_flow
+            .shader_subgroup_uniform_control_flow
+            == vk::TRUE,
+        texel_offset_operand: features.maintenance8.maintenance8 == vk::TRUE,
+        robust_image_access2: features.robustness2.robust_image_access2 == vk::TRUE,
+        attachment_reads,
+        feedback_loop,
+        tile_image_color_read,
+        unified_layouts,
+        pipeline_libraries,
+        raster_order,
+        driver_bugs: device.driver_bugs.clone(),
+        features,
+        extensions: DEVICE_EXTENSIONS
+            .iter()
+            .chain(
+                OPTIONAL_EXTENSIONS
+                    .iter()
+                    .filter(|&&extension| listed(extension)),
+            )
+            .chain(ATTACHMENT_READ_EXTENSIONS.iter().filter(|_| feedback_loop))
+            .chain(RASTER_ORDER_EXTENSIONS.iter().filter(|_| raster_order))
+            .chain(BORDER_SWIZZLE_EXTENSIONS.iter().filter(|_| border_swizzle))
+            .chain(BARYCENTRIC_EXTENSIONS.iter().filter(|_| barycentric))
+            .chain(
+                INDIRECT_COMMANDS
+                    .iter()
+                    .filter(|_| indirect_commands.is_some()),
+            )
+            .chain(MESH_EXTENSIONS.iter().filter(|_| mesh))
+            .chain(
+                TILE_IMAGE_EXTENSIONS
+                    .iter()
+                    .filter(|_| tile_image_color_read),
+            )
+            .chain(UNIFIED_LAYOUT_EXTENSIONS.iter().filter(|_| unified_layouts))
+            .chain(
+                PIPELINE_LIBRARY_EXTENSIONS
+                    .iter()
+                    .filter(|_| pipeline_libraries),
+            )
+            .copied()
+            .chain(
+                CALIBRATED_TIMESTAMP_EXTENSIONS
+                    .into_iter()
+                    .zip(&device.time_domains)
+                    .find(|(extension, domains)| {
+                        listed(extension)
+                            && TIME_DOMAINS.iter().all(|domain| domains.contains(domain))
+                    })
+                    .map(|(extension, _)| extension),
+            )
+            .collect(),
+        queue_family,
+        memory: device.memory,
+        indirect_commands,
+        constant_views,
+        second_planes,
+        fetch_elements,
+    })
+}
+
+/// The indirect commands' limits ([`INDIRECT_COMMANDS`]), their features set in `features`, where
+/// the device offers them: both extensions and their features, the Vulkan index buffer token's
+/// input mode, the vertex and fragment stages, and a command of the runtime's largest layout
+/// (`IndirectDrawLayout`'s stride of 560 bytes, and a token at most that far in).
+fn indirect_commands(device: &Queried, features: &mut Features) -> Option<IndirectCommandLimits> {
+    let listed = |name: &CStr| (device.extensions.iter()).any(|listed| listed.as_c_str() == name);
+    let reported = &device.features;
+    let p = &device.generated_commands;
+    let most = metal2vulkan::pipeline::IndirectDrawLayout::MAX_SLOTS;
+    let largest = metal2vulkan::pipeline::IndirectDrawLayout::new(most, most)
+        .map_or(u32::MAX, |layout| layout.stride());
+    let offered = INDIRECT_COMMANDS.iter().all(|&name| listed(name))
+        && reported.generated_commands.device_generated_commands == vk::TRUE
+        && reported.maintenance5.maintenance5 == vk::TRUE
+        && p.supported_input_modes & crate::dgc::INPUT_MODE_VULKAN != 0
+        && p.supported_shader_stages.contains(crate::dgc::STAGES)
+        && p.max_indirect_commands_indirect_stride >= largest
+        && p.max_indirect_commands_token_offset >= largest;
+    if !offered {
+        return None;
+    }
+    for feature in INDIRECT_COMMAND_FEATURES {
+        *(feature.field)(features) = vk::TRUE;
+    }
+    Some(IndirectCommandLimits {
+        sequences: p.max_indirect_sequence_count,
+        tokens: p.max_indirect_commands_token_count,
+        token_offset: p.max_indirect_commands_token_offset,
+        stride: p.max_indirect_commands_indirect_stride,
+        tessellation_stages: p.supported_shader_stages.contains(crate::dgc::PATCH_STAGES),
+    })
+}
+
+/// Chooses the memory types on a device created from `capabilities`.
+///
+/// Vulkan answers which memory types a buffer can use only for a created device, so this is the
+/// floor's last step: it asks once for a buffer of [`BUFFER_USAGE`] and takes, for each of
+/// [`MemoryTypes`], the first memory type with its flags that such a buffer can use. A device whose
+/// buffers can use none of the types [`check`] found is below the floor.
+///
+/// Metal has no counterpart; see [`BelowFloor`].
+///
+/// # Safety
+///
+/// `device` was created from the physical device `capabilities` came from, with
+/// `capabilities.features` enabled.
+pub(crate) unsafe fn memory_types(
+    device: &ash::Device,
+    capabilities: &Capabilities,
+) -> Result<MemoryTypes, BelowFloor> {
+    // SAFETY: the caller's contract.
+    let usable = unsafe { buffer_memory_bits(device) };
+    choose(&capabilities.memory, usable).map_err(|missing| BelowFloor { missing })
+}
+
+/// The memory types a buffer of [`BUFFER_USAGE`] can use on `device`, as its `memoryTypeBits`.
+///
+/// # Safety
+///
+/// `device` was created with the floor's features.
+pub(crate) unsafe fn buffer_memory_bits(device: &ash::Device) -> u32 {
+    let buffer = vk::BufferCreateInfo::default()
+        .size(65_536)
+        .usage(BUFFER_USAGE)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    let question = vk::DeviceBufferMemoryRequirements::default().create_info(&buffer);
+    let mut answer = vk::MemoryRequirements2::default();
+    // SAFETY: the caller's contract; `BUFFER_USAGE`'s device addresses need
+    // `bufferDeviceAddress`, which the floor requires.
+    unsafe { device.get_device_buffer_memory_requirements(&question, &mut answer) };
+    answer.memory_requirements.memory_type_bits
+}
+
+/// For each of [`MemoryTypes`], the first memory type with its flags whose bit is set in `usable`,
+/// Shared storage's the first of them that is host-coherent too where one is, or a
+/// [`Missing::MemoryType`] for each that has none.
+pub(crate) fn choose(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    usable: u32,
+) -> Result<MemoryTypes, Vec<Missing>> {
+    let first = |flags: vk::MemoryPropertyFlags| {
+        (0u32..)
+            .zip(memory.memory_types_as_slice())
+            .find(|(index, kind)| usable & (1 << index) != 0 && kind.property_flags.contains(flags))
+            .map(|(index, _)| index)
+    };
+    match (
+        first(PRIVATE_MEMORY),
+        first(SHARED_MEMORY | vk::MemoryPropertyFlags::HOST_COHERENT).or(first(SHARED_MEMORY)),
+        first(RING_MEMORY),
+    ) {
+        (Some(private), Some(shared), Some(ring)) => Ok(MemoryTypes {
+            private,
+            shared,
+            ring,
+        }),
+        // Vulkan guarantees the device-local type, so only a device that breaks that rule is
+        // refused for it.
+        (private, shared, ring) => Err([
+            (private, PRIVATE_MEMORY),
+            (shared, SHARED_MEMORY),
+            (ring, RING_MEMORY),
+        ]
+        .into_iter()
+        .filter(|(index, _)| index.is_none())
+        .map(|(_, flags)| Missing::MemoryType {
+            flags: flag_names(flags),
+            offered: offered(memory, usable),
+        })
+        .collect()),
+    }
+}
+
+/// The memory types of `memory` whose bit is set in `usable`, as [`Missing::MemoryType`]'s
+/// `offered` gives them.
+fn offered(memory: &vk::PhysicalDeviceMemoryProperties, usable: u32) -> String {
+    let types: Vec<String> = (0u32..)
+        .zip(memory.memory_types_as_slice())
+        .filter(|(index, _)| usable & (1 << index) != 0)
+        .map(|(index, kind)| match kind.property_flags.is_empty() {
+            true => format!("type {index} with no flags"),
+            false => format!("type {index} with {}", flag_names(kind.property_flags)),
+        })
+        .collect();
+    match types.is_empty() {
+        true => "no type".to_owned(),
+        false => types.join(", "),
+    }
+}
+
+/// The Vulkan names of `flags`, joined by ` | `, and the bits Vulkan does not name after them as
+/// one hexadecimal value.
+pub(crate) fn flag_names(flags: vk::MemoryPropertyFlags) -> String {
+    let named = (MEMORY_FLAG_NAMES.iter()).fold(0, |named, (flag, _)| named | flag.as_raw());
+    let unnamed = flags.as_raw() & !named;
+    MEMORY_FLAG_NAMES
+        .iter()
+        .filter(|(flag, _)| flags.contains(*flag))
+        .map(|(_, name)| (*name).to_owned())
+        .chain((unnamed != 0).then(|| format!("{unnamed:#x}")))
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
+// Binding 7 holds the occupancy bits only on the guarded path.
+fn occupancy_descriptors(device: &Queried) -> u32 {
+    u32::from(device.features.robustness2.null_descriptor != vk::TRUE)
+}
+
+/// Whether `maxPerStageUpdateAfterBindResources` holds the compute stage's descriptors with set 0's
+/// kernel storage buffers (`crate::arrays::buffer_bindings`): set 1's arrays (a uniform texel
+/// buffer counting as a sampled image, a storage one as a storage image), and
+/// `bindings` of set 0. It is the one limit of that layout the translator's queries
+/// (`DeviceProfile::binds_kernel_buffers`, `DeviceProfile::binds_constant_buffers`) cannot count,
+/// as set 1 is the runtime's: [`PIPELINE_ROBUSTNESS`] is enabled only where it holds for
+/// [`KERNEL_BUFFER_BINDINGS`], and [`Capabilities::constant_views`] answers it for twice that.
+fn kernel_buffers_fit(device: &Queried, bindings: u32) -> bool {
+    let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
+    device.vulkan12.max_per_stage_update_after_bind_resources
+        >= SAMPLED_IMAGES + storage + occupancy_descriptors(device) + bindings
+}
+
+/// Whether all four update-after-bind limits fit `sampled` images plus `extra` per-stage slots.
+fn sampled_budget_fits(device: &Queried, sampled: u32, extra: u32) -> bool {
+    let arrays = sampled + 2 * TEXTURES + LEVEL_ELEMENTS + occupancy_descriptors(device);
+    let d = &device.vulkan12;
+    d.max_per_stage_descriptor_update_after_bind_sampled_images >= sampled
+        && d.max_descriptor_set_update_after_bind_sampled_images >= sampled
+        && d.max_per_stage_update_after_bind_resources >= arrays.saturating_add(extra)
+        && d.max_update_after_bind_descriptors_in_all_pools >= arrays + SAMPLER_DESCRIPTORS
+}
+
+/// Optional [`FETCH_ELEMENTS`] tail when all four limits fit past the floor, set 2, and set 0.
+fn fetch_elements(device: &Queried, f: &Features, second_planes: bool, consts: bool) -> u32 {
+    let sampled = SAMPLED_IMAGES + u32::from(second_planes) * TEXTURES + FETCH_ELEMENTS;
+    let rob = f.pipeline_robustness.pipeline_robustness & f.robustness2.null_descriptor;
+    let bufs = u32::from(rob == vk::TRUE) * KERNEL_BUFFER_BINDINGS * (1 + u32::from(consts));
+    let extra = device.limits.max_color_attachments.max(bufs);
+    u32::from(sampled_budget_fits(device, sampled, extra)) * FETCH_ELEMENTS
+}
+
+/// Each limit the floor sets: its Vulkan name, the device's value, and the least value the runtime
+/// uses.
+pub(crate) fn limits(device: &Queried) -> [(&'static str, u32, u32); 17] {
+    let limits = &device.limits;
+    let descriptors = &device.vulkan12;
+    let occupancy = occupancy_descriptors(device);
+    // A uniform texel buffer counts as a sampled image, and a storage one as a storage image; the
+    // storage-texture array holds its level elements past its textures.
+    let storage = 2 * TEXTURES + LEVEL_ELEMENTS;
+    [
+        (
+            "maxPerStageDescriptorUpdateAfterBindSampledImages",
+            descriptors.max_per_stage_descriptor_update_after_bind_sampled_images,
+            SAMPLED_IMAGES,
+        ),
+        (
+            "maxDescriptorSetUpdateAfterBindSampledImages",
+            descriptors.max_descriptor_set_update_after_bind_sampled_images,
+            SAMPLED_IMAGES,
+        ),
+        (
+            "maxPerStageDescriptorUpdateAfterBindStorageImages",
+            descriptors.max_per_stage_descriptor_update_after_bind_storage_images,
+            storage,
+        ),
+        (
+            "maxDescriptorSetUpdateAfterBindStorageImages",
+            descriptors.max_descriptor_set_update_after_bind_storage_images,
+            storage,
+        ),
+        (
+            "maxPerStageDescriptorUpdateAfterBindSamplers",
+            descriptors.max_per_stage_descriptor_update_after_bind_samplers,
+            SAMPLER_DESCRIPTORS,
+        ),
+        (
+            "maxDescriptorSetUpdateAfterBindSamplers",
+            descriptors.max_descriptor_set_update_after_bind_samplers,
+            SAMPLER_DESCRIPTORS,
+        ),
+        (
+            "maxSamplerAllocationCount",
+            limits.max_sampler_allocation_count,
+            SAMPLERS,
+        ),
+        // Samplers do not count against it; a fragment stage's colour attachments do.
+        (
+            "maxPerStageUpdateAfterBindResources",
+            descriptors.max_per_stage_update_after_bind_resources,
+            SAMPLED_IMAGES + storage + occupancy + limits.max_color_attachments,
+        ),
+        (
+            "maxUpdateAfterBindDescriptorsInAllPools",
+            descriptors.max_update_after_bind_descriptors_in_all_pools,
+            SAMPLED_IMAGES + storage + occupancy + SAMPLER_DESCRIPTORS,
+        ),
+        (
+            "maxComputeWorkGroupInvocations",
+            limits.max_compute_work_group_invocations,
+            WORKGROUP_INVOCATIONS,
+        ),
+        (
+            "maxComputeWorkGroupSize[0]",
+            limits.max_compute_work_group_size[0],
+            WORKGROUP_SIZE[0],
+        ),
+        (
+            "maxComputeWorkGroupSize[1]",
+            limits.max_compute_work_group_size[1],
+            WORKGROUP_SIZE[1],
+        ),
+        (
+            "maxComputeWorkGroupSize[2]",
+            limits.max_compute_work_group_size[2],
+            WORKGROUP_SIZE[2],
+        ),
+        (
+            "timestampComputeAndGraphics",
+            limits.timestamp_compute_and_graphics,
+            vk::TRUE,
+        ),
+        // Metal's sample positions of 1, 2, 4 and 8 samples are Vulkan's standard locations.
+        (
+            "standardSampleLocations",
+            limits.standard_sample_locations,
+            vk::TRUE,
+        ),
+        // Every slot of a render pass descriptor (`MTLRenderPassDescriptor.colorAttachments`),
+        // so a pass of any slots draws.
+        (
+            "maxColorAttachments",
+            limits.max_color_attachments,
+            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
+        ),
+        // A fragment function's output to each of them (Metal's `[[color(0)]]` to `[[color(7)]]`),
+        // so a pipeline drawing to every slot links.
+        (
+            "maxFragmentOutputAttachments",
+            limits.max_fragment_output_attachments,
+            crate::pass::MAX_COLOR_ATTACHMENTS as u32,
+        ),
+    ]
+}
+
+/// A member's Vulkan name from ash's spelling: `buffer_device_address` is `bufferDeviceAddress`.
+pub(crate) fn vulkan_name(member: &str) -> String {
+    let mut name = String::with_capacity(member.len());
+    let mut upper = false;
+    for c in member.chars() {
+        if c == '_' {
+            upper = true;
+        } else if upper {
+            name.push(c.to_ascii_uppercase());
+            upper = false;
+        } else {
+            name.push(c);
+        }
+    }
+    name
+}

@@ -1,0 +1,315 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Apfelkern with a private Reims Vulkan service for the Intel Metal driver."""
+import argparse
+import ctypes as c
+import re
+import fcntl
+import os
+from pathlib import Path
+import secrets
+import contextlib
+import runpy
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HERE = Path(__file__).resolve().parent.parent / "build" / "metal"
+APP = HERE.parent / "runtime" / "bin" / "apfelkern"
+KERNEL = HERE / "kernel" / "ikernel"
+DEFAULT_ROOT = Path.home() / ".local/share/Apfelkern/root"
+BUNDLE = "reims-graphics.bundle"
+ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
+STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
+SCRATCH = STATE / "boot"
+# The shared Vulkan device faulted during ChatGPT startup after login.
+# Keep the desktop, ChatGPT's native window and Brave accelerated. This
+# build can use either the generic Aperitif helper or a dedicated GPU one.
+GPU_EXCLUDE = ("WallpaperAgent", "Codex (Aperitif)", "Codex (Aperitif GPU)",
+               "Codex (GPU)", "Codex (Service)")
+SURFACE_MB = 1024
+
+def note(msg):
+    print("Apfelkern:", msg, file=sys.stderr, flush=True)
+
+def log_host(pipe, ready, path, addr):
+    # Keep app names and driver diagnostics private, and bound disk usage even on errors.
+    with pipe, path.open("wb", buffering=0) as f:
+        for line in pipe:
+            if f.tell() + len(line) > 4194304:
+                f.seek(0)
+                f.truncate()
+            f.write(line)
+            if b"listening on " + addr.encode() in line:
+                ready.set()
+
+def stop(proc):
+    if proc is not None and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=6)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait()
+
+class SpeakerClient:
+    """Keep the private speaker connection available until guest shutdown."""
+    def __init__(self, player, endpoint):
+        self.command = [player, endpoint]
+        self.done = threading.Event()
+        self.process = None
+        self.watcher = threading.Thread(target=self._watch, daemon=True)
+        self.watcher.start()
+
+    def _watch(self):
+        retry = 1
+        while not self.done.is_set():
+            start = time.monotonic()
+            try:
+                self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
+                while not self.done.wait(1):
+                    if self.process.poll() is not None:
+                        note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
+                        break
+            except OSError as exc:
+                note(f"Speaker player unavailable ({exc}). Retrying.")
+            finally:
+                stop(self.process)
+            if time.monotonic() - start >= 15:
+                retry = 1
+            if self.done.wait(retry):
+                break
+            retry = min(8, retry * 2)
+
+    def close(self):
+        self.done.set()
+        self.watcher.join()
+
+
+def begin_gpu(addr, verbose):
+    home = STATE / "driver"
+    home.mkdir(exist_ok=True, mode=0o700)
+    env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
+               VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD, REIMS_VGPU_LOG="info")
+    for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT"):
+        env.pop(name, None)
+    cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
+    log = STATE / "gpu.log"
+    if log.is_file():
+        log.replace(STATE / "previous.log")
+    proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT, env=env, cwd=home)
+    ready = threading.Event()
+    threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr), daemon=True).start()
+    try:
+        for _ in range(300):
+            if proc.poll() is not None:
+                break
+            if ready.wait(0.1):
+                return proc
+        raise RuntimeError(f"GPU initialization failed. See {log}")
+    except BaseException:
+        stop(proc)
+        raise
+
+def monitor_at(geometry, x, y):
+    # One line per active RandR monitor, including signed desktop origins.
+    for row in geometry.splitlines():
+        match = re.search(r"(\d+)(?:/\d+)?x(\d+)(?:/\d+)?([+-]\d+)([+-]\d+)\s+(\S+)", row)
+        if match:
+            w, h, left, top = map(int, match.groups()[:4])
+            if left <= x < left + w and top <= y < top + h:
+                return match[5]
+    return None
+
+def launch_monitor():
+    # Snapshot the click before GPU startup. RandR and XQueryPointer use
+    # the same pixel coordinates even if Qt applies a per-screen scale.
+    try:
+        x11 = c.CDLL("libX11.so.6")
+        x11.XOpenDisplay.restype = c.c_void_p
+        x11.XDefaultRootWindow.restype = c.c_ulong
+        display = c.c_void_p(x11.XOpenDisplay(None))
+        if not display:
+            return None
+        try:
+            root = c.c_ulong(x11.XDefaultRootWindow(display))
+            win, child = c.c_ulong(), c.c_ulong()
+            x, y, local_x, local_y, mask = c.c_int(), c.c_int(), c.c_int(), c.c_int(), c.c_uint()
+            if not x11.XQueryPointer(display, root, *map(c.byref, (win, child, x, y, local_x, local_y, mask))):
+                return None
+        finally:
+            x11.XCloseDisplay(display)
+        rows = subprocess.check_output(["/usr/bin/xrandr", "--listactivemonitors"], text=True,
+                                       timeout=1, stderr=subprocess.DEVNULL)
+        return monitor_at(rows, x.value, y.value)
+    except (OSError, subprocess.SubprocessError, AttributeError, UnicodeError):
+        return None  # Qt can still choose the screen at map time.
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--display-only", action="store_true", help="use the original kernel with NVIDIA display scaling")
+    mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
+    parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
+    parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
+    parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=72)
+    parser.add_argument("--unpaced", "--uncapped", action="store_true", help="skip display and transport waits for benchmarks, keeping --rate as the virtual clock")
+    parser.add_argument("--size", default="1920x1080", choices=["1920x1080","1600x900","1280x720"])
+    args = parser.parse_args()
+    monitor = launch_monitor()
+    STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
+    lock = (STATE / "desktop.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        note("The desktop is already running.")
+        return 1
+    # The custom and original kernels have different paths. Never let them use one root together.
+    executables = {str(APP), str(KERNEL), str(APP.parent.parent / "kernel/ikernel")}
+    for item in Path("/proc").iterdir():
+        if not item.name.isdecimal():
+            continue
+        try:
+            if os.readlink(item / "exe") in executables:
+                note("Close the existing Apfelkern session before changing graphics mode.")
+                return 1
+        except OSError:
+            pass
+    env = dict(os.environ, QT_QPA_PLATFORM="xcb")
+    if args.software:
+        env["APFELKERN_SOFTWARE"] = "1"
+    else:
+        env.pop("APFELKERN_SOFTWARE", None)
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+    cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
+           "--panel", args.size, "--refresh", str(args.rate)]
+    cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
+    host = window = audio = radio = disks = speaker_dir = None
+    resources = contextlib.ExitStack()
+    boot_directory = pc = None
+    def request_close(sig, frame):
+        if window is not None:
+            window.terminate()
+        else:
+            raise SystemExit(128 + sig)
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, request_close)
+    try:
+        if not (args.display_only or args.software):
+            addr = "@apfelkern-" + secrets.token_hex(16)
+            try:
+                if not Path(ICD).is_file():
+                    raise RuntimeError("NVIDIA Vulkan driver unavailable")
+                if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
+                    raise RuntimeError("Metal driver missing from the Mac")
+                host = begin_gpu(addr, args.diagnostic)
+            except (OSError, RuntimeError) as exc:
+                note(f"{exc}. Using the original display mode.")
+            else:
+                cmd.extend(["--root", DEFAULT_ROOT, "--kernel", KERNEL, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
+                try:
+                    # Apfelkern: keep the Intel compatibility identifier intact.
+                    # Supply the native inventory to the matching Metal kernel.
+                    pc = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
+                    cmd.extend(["--kernel-arg=--pc-hardware", "--kernel-arg=" + pc["hardware_data"](monitor)])
+                    panel = pc["panel_identity"](monitor)
+                    if panel:
+                        cmd.extend(["--kernel-arg=--pc-monitor", "--kernel-arg=" + panel])
+                    card = pc["video_device"]()
+                    if card:
+                        cmd.extend(["--kernel-arg=--pc-vram", f"--kernel-arg={card[1]},{card[0]}"])
+                    SCRATCH.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    # MainWindow removes and remakes the boot directory.
+                    # Hold the old inode so it cannot be reused during startup.
+                    boot_directory = os.open(SCRATCH, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+                    resources.callback(os.close, boot_directory)
+                except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                    note(f"PC inventory partially unavailable: {exc}")
+                if args.diagnostic:
+                    cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
+                if args.unpaced:
+                    cmd.append("--unpaced")
+                    env["__GL_SYNC_TO_VBLANK"] = "0"
+                if args.apps_only:
+                    cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=WindowServer"])
+                else:
+                    cmd.append("--kernel-arg=--gpu-glass")
+                for name in GPU_EXCLUDE:
+                    cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
+                note("Metal via Reims and NVIDIA Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
+        player = HERE / "bin/apfelkern-audio"
+        if player.is_file() and host is not None:
+            try:
+                # Both ends share a fresh private directory, never a network port.
+                base = os.environ.get("XDG_RUNTIME_DIR")
+                if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
+                    base = "/tmp"
+                speaker_dir = tempfile.TemporaryDirectory(prefix="apfelkern-", dir=base)
+                socket_path = os.path.join(speaker_dir.name, "speaker")
+                cmd.extend(["--kernel-arg=--speaker-socket", "--kernel-arg=" + socket_path])
+                audio = SpeakerClient(player, socket_path)
+            except OSError as exc:
+                note(f"Audio output unavailable: {exc}")
+        links = HERE / "bin/host-connectivity.py"
+        if links.is_file() and host is not None:
+            try:
+                radio = subprocess.Popen(["/usr/bin/python3", "-I", links,
+                                          "--state-dir", DEFAULT_ROOT / "Library/Application Support/Apfelkern",
+                                          "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
+            except OSError as exc:
+                note(f"Linux connection tracking unavailable: {exc}")
+        reader = HERE / "bin/disk-images.py"
+        if reader.is_file() and DEFAULT_ROOT.is_dir():
+            try:
+                # Use the image-volume ABI only with the matching kernel and helpers.
+                # The opener can still use Finder extraction when FUSE is absent.
+                volumes = (host is not None and
+                           os.access(DEFAULT_ROOT / "usr/libexec/apfelkern-disk", os.X_OK) and
+                           os.access(reader.with_name("fwprep"), os.X_OK) and
+                           os.access("/usr/bin/fusermount3", os.X_OK) and
+                           os.access("/dev/fuse", os.R_OK | os.W_OK))
+                disks = subprocess.Popen(["/usr/bin/python3", "-I", reader,
+                                          "--root", DEFAULT_ROOT, "--state", STATE,
+                                          "--watch-pid", str(os.getpid())] +
+                                         (["--volumes"] if volumes else []), stdin=subprocess.DEVNULL)
+                if volumes:
+                    cmd.append("--kernel-arg=--image-volumes")
+                    note("Read-only disk images enabled.")
+            except OSError as exc:
+                note(f"Disk image support unavailable: {exc}")
+        window = subprocess.Popen(cmd, env=env)
+        if boot_directory is not None:
+            try:
+                deadline = time.monotonic() + 20
+                while window.poll() is None and time.monotonic() < deadline:
+                    if os.fstat(boot_directory).st_nlink == 0 and (SCRATCH / ".ikernel-shm").is_dir():
+                        if SCRATCH.is_symlink() or SCRATCH.stat().st_uid != os.getuid():
+                            raise ValueError("unexpected owner or symlink at boot directory")
+                        SCRATCH.chmod(0o700)
+                        resources.enter_context(pc["display_table"](DEFAULT_ROOT, SCRATCH, cpu=True))
+                        note("PC model and processor lookup ready for About.")
+                        break
+                    time.sleep(0.04)
+                else:
+                    note("PC inventory could not attach to the new boot directory.")
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                note(f"Optional About model lookup unavailable: {exc}")
+        return window.wait()
+    finally:
+        stop(window)
+        stop(host)
+        if audio is not None:
+            audio.close()
+        stop(radio)
+        stop(disks)
+        if speaker_dir is not None:
+            speaker_dir.cleanup()
+        resources.close()
+        lock.close()
+
+if __name__ == "__main__":
+    sys.exit(main())

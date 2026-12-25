@@ -1,0 +1,77 @@
+[package]
+name = "reims-vgpu-c"
+description = "The C API (rvg_*) of the reims-graphics device over reims-vgpu; adds no behaviour"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+license.workspace = true
+
+[lib]
+# cdylib: the dist tree's lib/libreims_vgpu.dylib (@rpath/libreims_vgpu.dylib), which the C
+# harness links (built as @rpath/libreims_vgpu_c.dylib on macOS, build.rs); staticlib:
+# lib/libreims_vgpu.a, which QEMU links; rlib so Rust tests link it.
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[features]
+default = ["macos-sdl"]
+# SDL3's window on macOS (`reims-vgpu`'s `macos-sdl`), on by default: `--no-default-features`
+# builds the macOS library without SDL, its windows AppKit's alone.
+macos-sdl = ["reims-vgpu/macos-sdl"]
+# Kept for the builds that name it (`--features vulkan`): every handle is made on `RtPlatform`
+# with or without it (`Plat`, `lib.rs`).
+vulkan = ["reims-vgpu/vulkan"]
+
+[dependencies]
+reims-vgpu.workspace = true
+# The graphics device's wire constants, which the C API's PCI constants are checked against.
+reims-vgpu-graphics.workspace = true
+# The death of a NULL handle, and the mark of the library's threads (the unit tests' testkit
+# platform stands where RtPlatform stands in the product).
+reims-vgpu-vulkan.workspace = true
+# A refusal of a memory map's files.
+log.workspace = true
+
+# On Linux and macOS, `fstat` and the host's page size, for the files behind a memory map's
+# ranges (Windows's sections take `windows-sys`, below).
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[target.'cfg(any(all(target_os = "linux", target_arch = "x86_64"), all(target_os = "macos", target_arch = "aarch64")))'.dependencies]
+# The library's global allocator on the targets that ship (lib.rs).
+tikv-jemallocator.workspace = true
+
+[target.'cfg(all(target_os = "android", any(target_arch = "x86_64", target_arch = "aarch64")))'.dependencies]
+# Android loads libreims_vgpu.so dynamically; avoid initial-exec TLS slots.
+tikv-jemallocator = { workspace = true, features = ["disable_initial_exec_tls"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+# `exception::catch` around every call of a host function (`ffi::host_call`, `ffi/catch/macos.rs`).
+objc2.workspace = true
+
+# On Windows, the sections behind a memory map's ranges: the host's page size, a view that checks
+# a section's size, and the duplicate of its handle (`memory/windows.rs`).
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+
+# On Windows, the tests: the sections they make (`CreateFileMappingW`).
+[target.'cfg(windows)'.dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_Security", "Win32_System_Memory"] }
+
+[dev-dependencies]
+reims-vgpu = { workspace = true, features = ["testkit"] }
+reims-vgpu-vulkan = { workspace = true, features = ["testkit"] }
+# The window tests' recorder.
+parking_lot.workspace = true
+
+[target.'cfg(target_os = "macos")'.dev-dependencies]
+# The exceptions `ffi`'s tests throw as a host would (`ffi/tests/macos.rs`).
+objc2-foundation.workspace = true
+
+[lints]
+workspace = true

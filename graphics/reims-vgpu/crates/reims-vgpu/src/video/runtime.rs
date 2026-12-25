@@ -1,0 +1,241 @@
+//! A platform as the video crates' runtime ([`Runtime`]): the threads the host sessions and the
+//! backends start, and the clock their bounds and their timings are on.
+//!
+//! - **A thread** is a worker of the platform's ([`Threads::spawn_worker`]), as a serial queue's
+//!   is: a session's thread runs the messages of its queue one at a time, as a queue's worker
+//!   runs its blocks. It is named as the video crate asks, has a worker's 512 KiB of stack, and
+//!   takes the hints the platform gives a queue's worker (on Linux it drops those it inherited
+//!   from the thread that started it). Its body runs marked as the
+//!   library's ([`enter_ours`]), so that a panic on it ends the process before anything
+//!   unwinds, as on every thread of the library's (architecture 6.5). The platform starts every
+//!   thread it is asked for, or ends the process, so a video crate never meets the refusal it
+//!   handles from std's threads.
+//! - **The clock** is the platform's monotonic clock, a wait is the platform's
+//!   [`Clock::wait_until`] on a deadline on it, and a poll's pause its [`Clock::sleep_until`]:
+//!   a bound counts the time the host sleeps, as the platform's own bounds do, and a test's
+//!   virtual clock is a session's too. A backend waits for its GPU on the same clock, so a test
+//!   on a virtual clock opens none.
+//! - **A step** around a thread's job ([`Runtime::exit_step_at`]) is a step of the library's exit
+//!   gate ([`reims_vgpu_vulkan::exit_gate`]), begun at the site the video crate names, its job's
+//!   own call: the process's exit waits for the calls into the hardware's libraries in progress,
+//!   names where each began, and refuses the next. The gate's hook is registered again
+//!   as a video crate loads a driver ([`Runtime::arm_exit`]: a VA display's, as it opens, and the
+//!   NVIDIA arm's libraries, as each loads and as `cuInit` runs), so it runs before that driver's
+//!   exit-time destructors.
+
+use std::panic::Location;
+use std::sync::Arc;
+
+use reims_vgpu_video::core::runtime::{ExitStep, MonoTime, Rings, Runtime, TimedOut};
+use reims_vgpu_video::core::sync::{Condvar, MutexGuard};
+use reims_vgpu_vulkan::core::platform::Platform;
+use reims_vgpu_vulkan::core::platform::os::{Clock as _, Deadline, MonoTime as CoreTime};
+#[cfg(doc)]
+use reims_vgpu_vulkan::core::platform::os::{Clock, Threads};
+use reims_vgpu_vulkan::core::rt::enter_ours;
+
+/// `P` as a video crate's runtime (module doc).
+pub(crate) struct PlatformRuntime<P: Platform>(Arc<P>);
+
+impl<P: Platform> PlatformRuntime<P> {
+    /// `platform`'s runtime, to hand a session or a backend.
+    pub(crate) fn of(platform: &Arc<P>) -> Arc<dyn Runtime> {
+        Arc::new(PlatformRuntime(Arc::clone(platform)))
+    }
+}
+
+impl<P: Platform> Runtime for PlatformRuntime<P> {
+    fn spawn(&self, name: &'static str, body: Box<dyn FnOnce() + Send>) -> std::io::Result<()> {
+        self.0.threads().spawn_worker(
+            name,
+            Box::new(move || {
+                let _ours = enter_ours();
+                body();
+            }),
+        );
+        Ok(())
+    }
+
+    fn now(&self) -> MonoTime {
+        MonoTime::from_nanos(self.0.clock().now_mono().as_nanos())
+    }
+
+    fn exit_step_at(&self, site: &'static Location<'static>) -> Option<ExitStep> {
+        let step = reims_vgpu_vulkan::exit_gate::step_at(site)?;
+        Some(ExitStep::of(Box::new(step)))
+    }
+
+    fn arm_exit(&self) {
+        reims_vgpu_vulkan::exit_gate::arm();
+    }
+
+    fn wait_until(
+        &self,
+        cv: &Condvar,
+        rings: &mut MutexGuard<'_, Rings>,
+        deadline: MonoTime,
+    ) -> TimedOut {
+        let deadline = Deadline::Mono(CoreTime::from_nanos(deadline.as_nanos()));
+        TimedOut(self.0.clock().wait_until(cv, rings, deadline).timed_out())
+    }
+
+    fn sleep_until(&self, deadline: MonoTime) {
+        let deadline = Deadline::Mono(CoreTime::from_nanos(deadline.as_nanos()));
+        self.0.clock().sleep_until(deadline);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use reims_vgpu_video::core::device_wait::{QUICK_POLL, poll_until};
+    use reims_vgpu_video::core::runtime::{Bell, StdRuntime, Unanswered, answer};
+    use reims_vgpu_vulkan::RtPlatform;
+    use reims_vgpu_vulkan::core::rt::is_our_thread;
+    use reims_vgpu_vulkan::core::testkit::FakePlatform;
+
+    use super::*;
+
+    /// How long into a poll the tests' work is done.
+    const WORK: Duration = Duration::from_micros(300);
+
+    /// How soon a poll is to take the tests' work.
+    const MS: Duration = Duration::from_millis(1);
+
+    /// How much longer than the host's own sleep a poll's pause may last on the host's clock:
+    /// half a millisecond, under the 900 µs a pause of [`QUICK_POLL`] rounded up to a whole
+    /// millisecond would add.
+    const PAUSE_SLACK: Duration = Duration::from_micros(500);
+
+    /// How long, in real time, a test waits for a thread of its own.
+    const REAL: Duration = Duration::from_secs(10);
+
+    /// A poll's pause is a sleep on the platform's clock, not a timed wait
+    /// (`Runtime::sleep_until`): on virtual time, work done 300 µs into a poll is taken at
+    /// 300 µs, in its fourth question, the pauses 100 µs each, and the poll makes no timed wait
+    /// on the clock.
+    #[test]
+    fn a_poll_takes_work_done_300_us_in_before_a_millisecond_on_virtual_time() {
+        let platform = Arc::new(FakePlatform::new());
+        let runtime = PlatformRuntime::of(&platform);
+        let clock = platform.virtual_clock();
+        let timed_waits = clock.timed_waits();
+        let start = runtime.now();
+        let polling = Arc::clone(&runtime);
+        let poller = StdRuntime::thread("poller", move || {
+            let deadline = polling.deadline_in(Duration::from_secs(5));
+            let mut asked = 0_u32;
+            let answer = poll_until(&*polling, deadline, || {
+                asked += 1;
+                (polling.elapsed_since(start) >= WORK).then_some(())
+            });
+            (answer, asked, polling.now())
+        })
+        .unwrap();
+        let id = poller.thread().id();
+        // Each pause, once the poll sleeps in it: the clock moves to its end.
+        let mut parks = 0;
+        loop {
+            parks += 1;
+            let parked = clock.wait_for_parked(id, parks, REAL, || poller.is_finished());
+            assert!(parked, "the poll did not pause");
+            if poller.is_finished() {
+                break;
+            }
+            clock.advance(QUICK_POLL);
+        }
+        let (answer, asked, ended) = poller.join().unwrap();
+        assert_eq!(answer, Some(()));
+        assert_eq!((ended.saturating_duration_since(start), asked), (WORK, 4));
+        assert_eq!(clock.timed_waits(), timed_waits, "a pause was a timed wait");
+    }
+
+    /// A poll's pause on the host's clock, the library's platform's (which makes no device here),
+    /// lasts no longer than the host's own sleep of [`QUICK_POLL`], within [`PAUSE_SLACK`]. A
+    /// pause rounded up to whole milliseconds, as `parking_lot`'s timed wait rounds its timeout on
+    /// Windows (`Runtime::sleep_until`), lasts a millisecond at least, and fails this wherever the
+    /// host's own sleep of 100 µs is quicker than 500 µs. The two are taken in turn, up to 50
+    /// pairs, and the quickest of each counts, so that a loaded host delays both alike; the pairs
+    /// stop early only at a pause under a millisecond, so a rounded pause is held to the quickest
+    /// of all 50 of the host's sleeps. A host whose own sleep of 100 µs takes 500 µs or more
+    /// cannot show the rounding here: the test on virtual time above stays the structural pin on
+    /// every host, that a pause is a sleep and never a timed wait, and the two together hold that
+    /// a poll pauses 100 µs, not a millisecond.
+    #[test]
+    fn a_poll_s_pause_lasts_no_longer_than_the_hosts_own_sleep_on_the_hosts_clock() {
+        let platform = Arc::new(RtPlatform::new());
+        let runtime = PlatformRuntime::of(&platform);
+        let (mut ours, mut hosts, mut pairs) = (Duration::MAX, Duration::MAX, 0);
+        while pairs < 50 {
+            pairs += 1;
+            let start = runtime.now();
+            runtime.sleep_until(start.saturating_add(QUICK_POLL));
+            ours = ours.min(runtime.elapsed_since(start));
+            let start = runtime.now();
+            std::thread::sleep(QUICK_POLL);
+            hosts = hosts.min(runtime.elapsed_since(start));
+            if ours < MS && ours <= hosts.saturating_add(PAUSE_SLACK) {
+                break;
+            }
+        }
+        assert!(
+            ours <= hosts.saturating_add(PAUSE_SLACK),
+            "in {pairs} pairs, the quickest pause of {QUICK_POLL:?} took {ours:?} and the quickest \
+             of the host's own sleeps of it {hosts:?}: a pause rounded up to whole milliseconds \
+             takes 1ms at least"
+        );
+    }
+
+    /// A thread is the platform's queue worker, named for the video crate and marked as ours,
+    /// and the clock is the platform's: on a fake platform, its virtual clock.
+    #[test]
+    fn a_runtime_is_its_platforms_threads_and_clock() {
+        let platform = Arc::new(FakePlatform::new());
+        let runtime = PlatformRuntime::of(&platform);
+        let (ran, ours) = answer();
+        let spawned = runtime.spawn(
+            "reims-vgpu.video-test",
+            Box::new(move || ran.give(is_our_thread())),
+        );
+        assert!(spawned.is_ok());
+        let real = StdRuntime;
+        let waited = ours.wait_until(&real, real.deadline_in(Duration::from_secs(10)));
+        assert_eq!(waited, Ok(true));
+        assert_eq!(platform.fake_threads().queues(), ["reims-vgpu.video-test"]);
+        let start = runtime.now();
+        platform.virtual_clock().advance(Duration::from_secs(3));
+        assert_eq!(runtime.elapsed_since(start), Duration::from_secs(3));
+    }
+
+    /// A wait's bound is on the platform's clock: on virtual time, it passes only once the
+    /// clock does.
+    #[test]
+    fn a_bound_passes_on_the_platforms_clock() {
+        let platform = Arc::new(FakePlatform::new());
+        let runtime = PlatformRuntime::of(&platform);
+        let deadline = runtime.deadline_in(Duration::from_secs(10));
+        let (done, waited) = answer();
+        let waiting = Arc::clone(&runtime);
+        let started = StdRuntime::thread("waiter", move || {
+            let bell = Bell::new();
+            done.give(bell.wait_until(&*waiting, deadline, || None::<()>));
+        });
+        assert!(started.is_ok());
+        let real = StdRuntime;
+        assert!(
+            platform
+                .virtual_clock()
+                .wait_for_waiters(1, Duration::from_secs(10))
+        );
+        assert_eq!(
+            waited.wait_until(&real, real.deadline_in(Duration::from_millis(20))),
+            Err(Unanswered::TimedOut)
+        );
+        platform.virtual_clock().advance(Duration::from_secs(10));
+        assert_eq!(
+            waited.wait_until(&real, real.deadline_in(Duration::from_secs(10))),
+            Ok(None)
+        );
+    }
+}

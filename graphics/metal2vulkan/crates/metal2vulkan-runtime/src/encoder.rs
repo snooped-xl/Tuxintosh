@@ -1,0 +1,2867 @@
+//! Compute command encoders: their binding state, their dispatches, and where barriers go.
+
+use crate::alias::Placement;
+use crate::arena;
+use crate::bound::{Descriptor, null};
+use crate::buffer::{Buffer, BufferInner, BufferObject};
+use crate::command::{Building, CommandBuffer, Owed, Unbound};
+use crate::counters::{Gauge, Metric};
+use crate::device::Core;
+use crate::error::{
+    ChromaPairsGap, Error, Gap, Limit, PartialThreadgroupsSite, Refusal, StageInKind, TwoPlaneGap,
+};
+use crate::fence::Fence;
+use crate::floor;
+use crate::function_table::VisibleFunctionTable;
+use crate::hazard::{Access, Dependency};
+use crate::indirect::IndirectCommandBuffer;
+use crate::kept::{Handle, Lent, Uncounted};
+use crate::kernel_map::{Aliases, Chroma};
+use crate::memory::BlockId;
+use crate::over::{self, Reached, Span};
+use crate::pipeline::{
+    Compiled, ComputePipelineState, FieldValue, Form, Interface, Kernel, Need, PUSH_STAGES, Place,
+    SQUARE, VariantRefusal, Which, address_word,
+};
+use crate::record::Reach;
+use crate::ring::{CHUNK, Placed};
+use crate::sampler::SamplerState;
+use crate::texture::{DeclaredHeaps, Region, StorageGap, Texture, TextureObject};
+use ash::vk;
+use metal2vulkan::metal::TextureUsage;
+use metal2vulkan::metal::format::{BICUBIC_TEXELS_UNBOUND, integer_channels_word};
+use metal2vulkan::pipeline::{
+    DEEP_THREADGROUP, GRID_TILE_THREADS, Stage, grid_tile, nonuniform_region_bytes, region_bytes,
+};
+use std::ops::BitOr;
+use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// Metal's count of buffer argument table entries per stage.
+pub(crate) const BUFFER_SLOTS: u32 = 31;
+/// Metal's count of texture argument table entries per stage.
+pub(crate) const TEXTURE_SLOTS: u32 = 128;
+/// Metal's count of sampler argument table entries per stage.
+pub(crate) const SAMPLER_SLOTS: u32 = 16;
+
+/// `MTLDispatchType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DispatchType {
+    /// `MTLDispatchTypeSerial`: each dispatch runs after the ones before it that it depends on;
+    /// the runtime places a barrier at each hazard.
+    Serial,
+    /// `MTLDispatchTypeConcurrent`: dispatches may run at once; barriers go only where
+    /// [`ComputeCommandEncoder::memory_barrier`] asks for one.
+    Concurrent,
+}
+
+/// `MTLResourceUsage`: an option set of [`READ`](Self::READ), [`WRITE`](Self::WRITE) and
+/// [`SAMPLE`](Self::SAMPLE), combined with `|`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResourceUsage(u32);
+
+impl ResourceUsage {
+    /// `MTLResourceUsageRead`.
+    pub const READ: ResourceUsage = ResourceUsage(1);
+    /// `MTLResourceUsageWrite`.
+    pub const WRITE: ResourceUsage = ResourceUsage(2);
+    /// `MTLResourceUsageSample`: a read, for hazards.
+    pub const SAMPLE: ResourceUsage = ResourceUsage(4);
+
+    /// The access the usage declares, or None for no usage.
+    pub(crate) fn access(self) -> Option<Access> {
+        let reads = self.0 & (Self::READ.0 | Self::SAMPLE.0) != 0;
+        let writes = self.0 & Self::WRITE.0 != 0;
+        match (reads, writes) {
+            (true, true) => Some(Access::ReadWrite),
+            (false, true) => Some(Access::Write),
+            (true, false) => Some(Access::Read),
+            (false, false) => None,
+        }
+    }
+}
+
+impl BitOr for ResourceUsage {
+    type Output = ResourceUsage;
+
+    fn bitor(self, other: ResourceUsage) -> ResourceUsage {
+        ResourceUsage(self.0 | other.0)
+    }
+}
+
+/// `MTLResource`, for [`ComputeCommandEncoder::use_resource`].
+#[non_exhaustive]
+#[derive(Clone, Copy)]
+pub enum Resource<'a> {
+    /// An `MTLBuffer`.
+    Buffer(&'a Buffer),
+    /// An `MTLTexture`.
+    Texture(&'a Texture),
+    /// An `MTLIndirectCommandBuffer`: its records, which a function reaches through its
+    /// `gpuResourceID` ([`IndirectCommandBuffer::gpu_resource_id`]).
+    IndirectCommandBuffer(&'a IndirectCommandBuffer),
+}
+
+/// What a buffer slot holds. A binding carries the stride its call bound it with, the low 32 bits
+/// of the `attributeStride` (0 for a plain bind), which a `[[stage_in]]` layout of
+/// `MTLBufferLayoutStrideDynamic` at the slot fetches at ([`FieldValue::StageInStride`]).
+#[derive(Clone, Default)]
+enum Slot {
+    #[default]
+    Empty,
+    Buffer {
+        buffer: Lent<Buffer>,
+        offset: u64,
+        stride: u32,
+    },
+    /// Where a `set_bytes` copy lies in the parameter ring, its length, and its stride.
+    Bytes(Placed, u32, u32),
+}
+
+impl Slot {
+    /// The stride the slot's binding carries, 0 where nothing is bound.
+    fn stride(&self) -> u32 {
+        match self {
+            Slot::Buffer { stride, .. } | Slot::Bytes(_, _, stride) => *stride,
+            Slot::Empty => 0,
+        }
+    }
+}
+
+/// The stride a slot keeps of an `attributeStride` argument: its low 32 bits, as Metal's fetch
+/// reads it, so `MTLAttributeStrideStatic` (`u64::MAX`) is `2^32 - 1`.
+fn attribute_stride(stride: u64) -> u32 {
+    stride as u32
+}
+
+/// [`Refusal::TextureUsageAtSlot`] where a texture of `usage` (its usage as Metal answers it) is
+/// bound at texture slot `index`, which a function of `stage` uses, and lacks the usage `asked`
+/// that the function's access there asks (`crate::pipeline::slot_usage`). A dispatch and a draw
+/// check each texture their functions' slots reach before they record anything.
+pub(crate) fn check_usage(
+    stage: Stage,
+    index: u32,
+    asked: TextureUsage,
+    usage: TextureUsage,
+) -> Result<(), Error> {
+    match usage.contains(asked) {
+        true => Ok(()),
+        false => Err(Error::Refused(Refusal::TextureUsageAtSlot {
+            stage,
+            index,
+            usage,
+        })),
+    }
+}
+
+/// [`Refusal::BufferOffsetAlignment`] where `buffer`, bound at `offset` to buffer argument
+/// `slot`, is at an address (its `gpuAddress` plus the offset) that is not a multiple of the
+/// alignment the module takes the argument to have, `mask + 1` (`FieldValue::BufferAddress`'s
+/// mask). A dispatch and a draw check each buffer their functions reach before they record
+/// anything.
+pub(crate) fn check_alignment(
+    slot: u32,
+    mask: u64,
+    buffer: &Arc<BufferInner>,
+    offset: u64,
+) -> Result<(), Error> {
+    if buffer.gpu_address().wrapping_add(offset) & mask != 0 {
+        return Err(Error::Refused(Refusal::BufferOffsetAlignment {
+            index: slot,
+            offset,
+            alignment: mask + 1,
+        }));
+    }
+    Ok(())
+}
+
+/// The grid of a dispatch.
+enum Grid<'a> {
+    /// A direct dispatch's grid ([`Direct`]).
+    Direct(Direct),
+    /// The arguments' buffer and offset.
+    Indirect(&'a Buffer, u64),
+}
+
+/// The grid of a compute dispatch as Metal's dispatch call takes it, for
+/// [`ComputePipelineState::prepare_dispatch`], which decides what the dispatch runs as the
+/// dispatch itself does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dispatch {
+    /// `dispatchThreads:threadsPerThreadgroup:`'s threads per grid
+    /// ([`ComputeCommandEncoder::dispatch_threads`]).
+    Threads([u32; 3]),
+    /// `dispatchThreadgroups:threadsPerThreadgroup:`'s threadgroups per grid
+    /// ([`ComputeCommandEncoder::dispatch_threadgroups`]).
+    Threadgroups([u32; 3]),
+    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`,
+    /// whose grid the GPU reads
+    /// ([`ComputeCommandEncoder::dispatch_threadgroups_with_indirect_buffer`]).
+    Indirect,
+}
+
+impl Dispatch {
+    /// The direct grid of this dispatch at threadgroup size `size`, as its encoder call forms it;
+    /// none for an indirect one.
+    pub(crate) fn direct(self, size: [u32; 3]) -> Option<Direct> {
+        match self {
+            Dispatch::Threadgroups(groups) => Some(Direct::of_threadgroups(groups, size)),
+            Dispatch::Threads(threads) => Some(Direct::of_threads(threads, size)),
+            Dispatch::Indirect => None,
+        }
+    }
+
+    /// No Metal counterpart: whether this dispatch at threadgroup size `threads_per_threadgroup`
+    /// ends in a partial threadgroup along some axis, as its encoder call forms its grid and
+    /// [`ComputePipelineState::prepare_dispatch`] decides it: a `dispatchThreads` grid whose
+    /// threads along an axis are not a multiple of the threadgroup's, which Metal runs with
+    /// partial threadgroups at the grid's edge. A kernel that observes its threadgroup partition
+    /// runs such a grid on its partial-threadgroups variant, and every other grid on its whole
+    /// module. A threadgroup dispatch, and an indirect one, never ends in one.
+    pub fn partial_threadgroups(self, threads_per_threadgroup: [u32; 3]) -> bool {
+        self.direct(threads_per_threadgroup)
+            .is_some_and(|direct| direct.ragged)
+    }
+}
+
+impl Direct {
+    /// `dispatchThreadgroups:`'s grid of `groups` at threadgroup size `size`: its threads, each
+    /// axis's product saturating, and no partial threadgroup.
+    fn of_threadgroups(groups: [u32; 3], size: [u32; 3]) -> Direct {
+        Direct {
+            groups,
+            threads: std::array::from_fn(|axis| groups[axis].saturating_mul(size[axis])),
+            ragged: false,
+        }
+    }
+
+    /// `dispatchThreads:`'s grid of `threads` at threadgroup size `size`: the threadgroups they
+    /// fill, and whether the last along some axis is partial.
+    fn of_threads(threads: [u32; 3], size: [u32; 3]) -> Direct {
+        Direct {
+            groups: std::array::from_fn(|axis| threads[axis].div_ceil(size[axis].max(1))),
+            threads,
+            ragged: (0..3).any(|axis| size[axis] != 0 && !threads[axis].is_multiple_of(size[axis])),
+        }
+    }
+}
+
+/// What one `vkCmdDispatch*` launches.
+enum Launch<'a> {
+    /// Workgroups.
+    Direct([u32; 3]),
+    /// The arguments' buffer and offset.
+    Indirect(&'a Buffer, u64),
+}
+
+/// `MTLComputeCommandEncoder`: records each dispatch into its command buffer at once.
+///
+/// What a dispatch touches is its pipeline's bound slots, with the access the translator states
+/// for each, and the resources declared by [`use_resource`](Self::use_resource); the indirect
+/// arguments' buffer is a read. A serial encoder places one global memory barrier before a
+/// dispatch that reads or writes a resource written since the last barrier, or writes one read
+/// since it; a pipeline that reads through an address outside its slots conflicts with any write
+/// since the last barrier, and one that writes so conflicts with everything and owes a barrier
+/// before the next dispatch. A concurrent encoder places a barrier only at
+/// [`memory_barrier`](Self::memory_barrier). Every resource takes part, whatever its tracking
+/// mode, as serial dispatch is serial order in Metal. An encoder that wrote anything owes one
+/// barrier at its end, which the next command, or the segment's own end, records. A barrier
+/// between dispatches orders the dispatches after it after the dispatches before it, and reaches
+/// nothing else, as nothing else in the command buffer touches memory; it orders indirect
+/// argument reads only where the dispatch after it is indirect, and an indirect dispatch after a
+/// write no barrier since has ordered before them gets one that does.
+///
+/// Parameters: a dispatch's parameter block (bound addresses plus offsets, `set_bytes` addresses
+/// and grid values) is pushed as push constants up to 128 bytes; a longer one is written into the
+/// parameter ring and its address is pushed.
+///
+/// Owned: one thread encodes at a time. Dropping it ends it, as
+/// [`end_encoding`](Self::end_encoding) does.
+pub struct ComputeCommandEncoder {
+    command_buffer: CommandBuffer,
+    /// The device, borrowed from the recording's own handle in `building` with no count of its
+    /// own: every use is while the encoder is open, and so while `building` holds that handle.
+    core: Uncounted<Core>,
+    /// What the command buffer records, held while the encoder is open.
+    building: Option<Box<Building>>,
+    serial: bool,
+    /// The state set, and the objects of the argument tables below, borrowed from what the
+    /// command buffer keeps (`crate::kept`).
+    pipeline: Option<Lent<ComputePipelineState>>,
+    slots: Vec<Slot>,
+    /// The texture argument table.
+    textures: Vec<Option<Lent<Texture>>>,
+    /// The textures bound or declared that are over a buffer in an image of their own
+    /// (`crate::over`).
+    copied: u32,
+    /// The texture slots that hold a texture of `Memoryless` storage, bit `i` slot `i`: a
+    /// dispatch whose kernel uses one fails its command buffer, as plain Metal's does.
+    memoryless: u128,
+    /// The sampler argument table.
+    samplers: Vec<Option<Lent<SamplerState>>>,
+    /// Threadgroup memory lengths by index, as set.
+    threadgroup_lengths: Vec<(u32, u32)>,
+    /// The imageblock size set ([`ComputeCommandEncoder::set_imageblock_size`]): 1 by 1 until a
+    /// call sets one, the size Metal's dispatches of an encoder that never sets one run.
+    imageblock: [u32; 2],
+    /// `use_resource` declarations.
+    declared: Vec<Declared>,
+    heaps: DeclaredHeaps,
+    /// A `use_resource` declaration writes a Shared buffer.
+    declared_shared_write: bool,
+    /// What the first texture a `use_resource` declaration writes lacks for it: no storage
+    /// element, or one the device cannot write without a format
+    /// ([`TextureObject::storage_gap`]).
+    declared_unstored_write: Option<StorageGap>,
+    /// The module, workgroup size and `VkPipeline` of the last dispatch, while the state, the
+    /// threadgroup memory lengths and the imageblock size are unchanged.
+    last: Option<Last>,
+    /// The parameters being filled, kept to reuse their bytes.
+    parameters: Parameters,
+    /// Whether a dispatch of the encoder wrote anything.
+    wrote: bool,
+    /// What a dispatch of the pipeline state reaches of the bound resources.
+    facts: DispatchFacts,
+    /// The stage-in region set ([`ComputeCommandEncoder::set_stage_in_region`]), as the bytes of
+    /// its push field: the origin and the size, each a `uvec4` with a zero `w`.
+    stage_in_region: Option<[u8; 32]>,
+}
+
+/// What a dispatch of the encoder's pipeline state reaches of its bound resources and
+/// declarations, worked out at the first dispatch after either changes and kept until the next
+/// change: whether its buffers are aligned as its kernel takes them, whether it reaches a Managed
+/// buffer's device copy or writes a texture over one, and whether it writes memory the host may
+/// read. A dispatch after no change runs none of the scans.
+///
+/// A change is the encoder's own call: a pipeline state set, or a buffer, an offset, bytes or a
+/// texture bound, or a resource declared. Nothing outside the encoder changes what a fact holds:
+/// each is of the objects bound (a buffer's device copy and storage, a texture's storage) and of
+/// the kernel, which do not change. What can change outside it between two dispatches, a Managed
+/// buffer's textures over its device copy and the textures over a buffer in images of their own
+/// that live, each dispatch looks at again where a fact says it may matter.
+#[derive(Default)]
+struct DispatchFacts {
+    /// The bound buffers are aligned as the state's kernels take them.
+    aligned: bool,
+    /// The module whose kernel the facts below are of, while they hold.
+    module: Option<Module>,
+    /// A buffer the kernel reaches has a device copy, or a texture it writes is over one.
+    managed: bool,
+    /// A write the host may read once the command buffer completes: to a Shared buffer or a
+    /// texture over one, bound or declared, or through an address outside the dispatch's
+    /// resources.
+    host: bool,
+    /// The nil buffer's address where a buffer argument the kernels reach is bound to nothing
+    /// (`Ring::nil`), else 0, and the zero range's where the kernels check a load (`Ring::zero`),
+    /// else 0, found with the alignments.
+    nil: (u64, u64),
+    /// A texture slot the kernel writes is bound to a view through the storage usage its image
+    /// took for the view's format alone ([`TextureObject::extended_view`]), found with the
+    /// alignments.
+    extended: bool,
+    /// The kernel's push carries a storage texture's level count or first level element
+    /// ([`FieldValue::TextureLevels`], [`FieldValue::TextureLevelBase`]), found with the
+    /// alignments.
+    levels: bool,
+    /// The state's variant the dispatch runs, where a texture slot its kernel writes, or reads
+    /// through `access::read_write`, is bound to a texture written through its storage alias
+    /// ([`TextureObject::alias`]), or a buffer slot at a multiple of 4 below its argument's
+    /// alignment ([`check_alignments`]), found with the alignments.
+    variant: Option<Arc<Compiled>>,
+    /// Where the kernel reads a 4:2:2 texture or one held in two planes, which the variant is
+    /// lowered for ([`Chroma`]): its slots bound to one, found with the alignments, and whether
+    /// it may reach one through a handle while one lives on the device, which each dispatch looks
+    /// at again.
+    chroma: Chroma,
+}
+
+/// Which of its state's modules a dispatch runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Module {
+    /// The state's whole module.
+    Whole,
+    /// The whole module of a kernel that runs its grid in tiles, at `MultiRegion` 1.
+    Tiles,
+    /// An observing kernel's partial-threadgroups variant.
+    Partial,
+    /// The emulated-SIMD-group variant.
+    Emulated,
+    /// An observing kernel's partial-threadgroups variant on emulated SIMD groups, for a ragged
+    /// grid at a threadgroup that is not whole SIMD groups of its partial-threadgroups variant.
+    EmulatedPartial,
+}
+
+/// The last dispatch's module and workgroup size, and its `VkPipeline`.
+#[derive(Clone, Copy)]
+struct Last {
+    /// The content whose module it is: the state's, or its variant's.
+    content: u64,
+    module: Module,
+    local: [u32; 3],
+    /// It is the module's words twin (`pipeline::Twins`).
+    words: bool,
+    pipeline: vk::Pipeline,
+}
+
+/// A direct dispatch's grid: Metal's threadgroups, its threads, and whether the last threadgroup
+/// along some axis is partial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Direct {
+    pub(crate) groups: [u32; 3],
+    pub(crate) threads: [u32; 3],
+    pub(crate) ragged: bool,
+}
+
+/// What runs a dispatch ([`choose`]): which of the state's modules, its workgroup size, the
+/// threadgroup size its regions carry, and for a direct dispatch Metal's grid, the workgroups, and whether the last along some axis is partial.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Choice {
+    pub(crate) module: Module,
+    pub(crate) local: [u32; 3],
+    pub(crate) nominal: [u32; 3],
+    pub(crate) direct: Option<([u32; 3], [u32; 3], bool)>,
+}
+
+/// How a state of `form` runs a dispatch of threadgroup size `size`, direct over `direct` or
+/// indirect, the same on every device:
+/// - indirect: the whole module at its own size;
+/// - an image-only kernel ([`Form::Square`]): the whole module at `MultiRegion` 0 in workgroups
+///   of [`SQUARE`] over a grid one deep, and of its [`image_tile`] over a deeper one, the region
+///   carrying them, flagged where they do not divide the grid;
+/// - a tiling kernel ([`Form::Tiled`]): its tiles, workgroups of `GRID_TILE_THREADS`, each one
+///   `grid_tile` tile of the grid, which its region carries;
+/// - an observing kernel ([`Form::Sized`]): its own size, a ragged grid on its
+///   partial-threadgroups variant.
+///
+/// A size deeper than `DEEP_THREADGROUP` runs as one row of its threads (`DeepThreadgroup`,
+/// [`Constant::Threadgroup`](crate::pipeline::Constant::Threadgroup)), so every workgroup is
+/// within the floor's `maxComputeWorkGroupSize`.
+pub(crate) fn choose(form: &Form, direct: Option<Direct>, size: [u32; 3]) -> Choice {
+    let Some(direct) = direct else {
+        return Choice {
+            module: Module::Whole,
+            local: size,
+            nominal: size,
+            direct: None,
+        };
+    };
+    let Direct {
+        groups,
+        threads,
+        ragged,
+    } = direct;
+    let over = |shape: [u32; 3]| {
+        let groups = std::array::from_fn(|axis| threads[axis].div_ceil(shape[axis]));
+        let ragged = (0..3).any(|axis| !threads[axis].is_multiple_of(shape[axis]));
+        Some((threads, groups, ragged))
+    };
+    let whole = |shape: [u32; 3]| Choice {
+        module: Module::Whole,
+        local: shape,
+        nominal: shape,
+        direct: over(shape),
+    };
+    match form {
+        Form::Square if threads[2] == 1 => whole(SQUARE),
+        Form::Square => whole(image_tile(threads, size)),
+        Form::Tiled => {
+            let tile = grid_tile(threads);
+            Choice {
+                module: Module::Tiles,
+                local: [GRID_TILE_THREADS, 1, 1],
+                nominal: tile,
+                direct: over(tile),
+            }
+        }
+        Form::Sized { .. } => Choice {
+            module: match ragged {
+                false => Module::Whole,
+                true => Module::Partial,
+            },
+            local: size,
+            nominal: size,
+            direct: Some((threads, groups, ragged)),
+        },
+    }
+}
+
+/// The tile an image-only kernel's grid of `threads`, more than one deep, runs in at threadgroup
+/// size `size` ([`Form::Square`]): sides `2^a, 2^b, 2^c` with `a + b + c = 8`, so that one
+/// workgroup of [`GRID_TILE_THREADS`] is one tile. Of every such tile it is the first in one total
+/// order: the fewest threads launched, `∏ ⌈threads_i / side_i⌉ · side_i`; then the fewest tiles
+/// partly past the grid; then the depth nearest the threadgroup's, `|2^c − size[2]|` smallest,
+/// the shallower of two as near; then the most square in `x` and `y`, `|a − b|` smallest; then
+/// the wider. A pure function of the grid and the threadgroup size: threadgroups of 8x8x4 over a
+/// grid that 8x8x4 tiles divide run in 8x8x4, and threadgroups one deep in 16x16x1 where 16x16x1
+/// tiles divide the grid. Each tile is one of 45, a `VkPipeline` of the state's each.
+pub(crate) fn image_tile(threads: [u32; 3], size: [u32; 3]) -> [u32; 3] {
+    const BITS: u32 = GRID_TILE_THREADS.trailing_zeros();
+    // The tiles of side `2^k` an extent of `n` takes, and those of them it fills.
+    let counts = |n: u32, k: u32| ((u64::from(n) + (1 << k) - 1) >> k, u64::from(n) >> k);
+    let depth = u64::from(size[2].max(1));
+    let mut best = (
+        [0; 3],
+        (u128::MAX, u128::MAX, u64::MAX, u32::MAX, u32::MAX, u32::MAX),
+    );
+    for c in 0..=BITS {
+        let (tz, wz) = counts(threads[2], c);
+        let near = (1u64 << c).abs_diff(depth);
+        for b in 0..=BITS - c {
+            let a = BITS - c - b;
+            let ((tx, wx), (ty, wy)) = (counts(threads[0], a), counts(threads[1], b));
+            let tiles = u128::from(tx) * u128::from(ty) * u128::from(tz);
+            let partly = tiles - u128::from(wx) * u128::from(wy) * u128::from(wz);
+            let key = (tiles, partly, near, c, a.abs_diff(b), b);
+            if key < best.1 {
+                best = ([a, b, c], key);
+            }
+        }
+    }
+    best.0.map(|k| 1 << k)
+}
+
+// A workgroup one deep at most `DEEP_THREADGROUP`, or one row of at most Metal's 1,024
+// threads, is within the floor's sizes.
+const _: () = assert!(
+    DEEP_THREADGROUP <= floor::WORKGROUP_SIZE[2]
+        && floor::WORKGROUP_INVOCATIONS <= floor::WORKGROUP_SIZE[0]
+);
+
+impl CommandBuffer {
+    /// `computeCommandEncoderWithDispatchType:`; `computeCommandEncoder` is this call with
+    /// [`DispatchType::Serial`].
+    ///
+    /// Err: [`Refusal::Committed`]; [`Refusal::EncoderOpen`] while another encoder of the command
+    /// buffer is open.
+    pub fn compute_command_encoder(
+        &self,
+        dispatch_type: DispatchType,
+    ) -> Result<ComputeCommandEncoder, Error> {
+        let mut building = self.open_encoder()?;
+        // SAFETY: the encoder holds `building`, whose device handle keeps the core, until it ends;
+        // nothing uses the borrow after that.
+        let core = unsafe { Uncounted::of(building.device.core()) };
+        building.count(Metric::Passes);
+        if dispatch_type == DispatchType::Concurrent {
+            // Its dispatches take no barrier among themselves, so whatever earlier encoders read
+            // or wrote is ordered before its first dispatch.
+            building.owe_if_touched();
+        }
+        Ok(ComputeCommandEncoder {
+            command_buffer: self.clone(),
+            core,
+            building: Some(building),
+            serial: dispatch_type == DispatchType::Serial,
+            pipeline: None,
+            slots: vec![Slot::Empty; BUFFER_SLOTS as usize],
+            textures: vec![None; TEXTURE_SLOTS as usize],
+            copied: 0,
+            memoryless: 0,
+            samplers: vec![None; SAMPLER_SLOTS as usize],
+            threadgroup_lengths: Vec::new(),
+            imageblock: [1, 1],
+            declared: Vec::new(),
+            heaps: DeclaredHeaps::default(),
+            declared_shared_write: false,
+            declared_unstored_write: None,
+            last: None,
+            parameters: Parameters::default(),
+            wrote: false,
+            facts: DispatchFacts::default(),
+            stage_in_region: None,
+        })
+    }
+}
+
+impl ComputeCommandEncoder {
+    fn building(&mut self) -> &mut Building {
+        recording(&mut self.building)
+    }
+
+    /// The pipeline state, a binding or a declaration changed: the next dispatch finds its facts
+    /// again.
+    fn changed(&mut self) {
+        self.facts = DispatchFacts::default();
+    }
+
+    /// `setComputePipelineState:`. The command buffer keeps the state until it retires.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's state.
+    pub fn set_compute_pipeline_state(
+        &mut self,
+        state: &ComputePipelineState,
+    ) -> Result<(), Error> {
+        if !Arc::ptr_eq(state.inner.core(), self.building().device.core()) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        if self.pipeline.as_ref().is_some_and(|set| set.is(state)) {
+            return Ok(());
+        }
+        (self.command_buffer).bound(state.inner.tag.load(Relaxed), false);
+        // SAFETY: the encoder holds the borrow, and it ends before its command buffer commits.
+        self.pipeline = Some(unsafe { self.building().lend_pipeline(state) });
+        self.last = None;
+        self.changed();
+        Ok(())
+    }
+
+    /// `setBuffer:offset:atIndex:` (`setBuffers:offsets:withRange:` is a loop of it). `None`
+    /// unbinds the slot. The command buffer keeps the buffer, and so its block, until it retires.
+    /// The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Refusal::OtherDevice`] for
+    /// another device's buffer.
+    pub fn set_buffer(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_buffer(buffer, offset, 0, index)
+    }
+
+    /// `setBuffer:offset:attributeStride:atIndex:` (`setBuffers:offsets:attributeStrides:withRange:`
+    /// is a loop of it): `buffer` bound as [`set_buffer`](Self::set_buffer) binds it, with
+    /// `stride`, at which a kernel's `[[stage_in]]` layout of `MTLBufferLayoutStrideDynamic` whose
+    /// buffer index is `index` fetches its elements, pushed at each later dispatch. The slot keeps
+    /// the stride's low 32 bits, as Metal's fetch reads it: a stride past 32 bits reads as its
+    /// remainder modulo 2^32, and `MTLAttributeStrideStatic` (`u64::MAX`) as 2^32 - 1, which reads
+    /// the element at the bind offset and zeros past it. A layout of a fixed stride reads its own,
+    /// whatever the bind's, as Metal's does.
+    ///
+    /// Metal documents no answer for a plain bind of a slot a dynamic layout reads
+    /// (`setBuffer:offset:atIndex:`, `setBufferOffset:atIndex:` or `setBytes:length:atIndex:`).
+    /// The runtime reads a stride of 0 there, as an M3 Max on macOS 27.0.1 did: every element is
+    /// the one at the bind offset, and a plain bind clears the stride an earlier bind of the slot
+    /// set.
+    ///
+    /// Err: as [`set_buffer`](Self::set_buffer).
+    pub fn set_buffer_with_attribute_stride(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_buffer(buffer, offset, attribute_stride(stride), index)
+    }
+
+    /// Binds `buffer` at `offset` with `stride` at slot `index`
+    /// ([`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride)).
+    fn bind_buffer(
+        &mut self,
+        buffer: Option<&Buffer>,
+        offset: u64,
+        stride: u32,
+        index: u32,
+    ) -> Result<(), Error> {
+        let slot = self.slot(index)?;
+        let bound = match buffer {
+            Some(buffer) => {
+                // The same buffer at the same offset changes no dispatch's facts, whatever its
+                // stride.
+                if let Slot::Buffer {
+                    buffer: held,
+                    offset: at,
+                    stride: kept,
+                } = &mut self.slots[slot]
+                {
+                    if held.address() == buffer.address() && *at == offset {
+                        *kept = stride;
+                        return Ok(());
+                    }
+                }
+                let building = self.building();
+                if !buffer.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                Slot::Buffer {
+                    // SAFETY: the encoder's slot holds the borrow, and it ends before its command
+                    // buffer commits.
+                    buffer: unsafe { building.lend_buffer(buffer) },
+                    offset,
+                    stride,
+                }
+            }
+            None => Slot::Empty,
+        };
+        self.slots[slot] = bound;
+        self.changed();
+        Ok(())
+    }
+
+    /// `setVisibleFunctionTable:atBufferIndex:` (`setVisibleFunctionTables:withBufferRange:` is a
+    /// loop of it): the table takes buffer argument `index`, which a kernel's
+    /// `visible_function_table` argument there reads, as a buffer bound there would. `None`
+    /// unbinds the slot, which then reads as a null table. The command buffer keeps the table's
+    /// words until it retires.
+    ///
+    /// Err: as [`set_buffer`](Self::set_buffer).
+    pub fn set_visible_function_table(
+        &mut self,
+        table: Option<&VisibleFunctionTable>,
+        index: u32,
+    ) -> Result<(), Error> {
+        let device = &self.building().device;
+        let words = table.map(|table| Buffer::of(Arc::clone(&table.words), device.clone()));
+        self.set_buffer(words.as_ref(), 0, index)
+    }
+
+    /// `setTexture:atIndex:` (`setTextures:withRange:` is a loop of it). `None` unbinds the slot.
+    /// A dispatch pushes the texture's `gpuResourceID` for each texture slot its kernel reads,
+    /// and the channel widths an integer write saturates to where its kernel takes them. The
+    /// command buffer keeps the texture until it retires.
+    ///
+    /// Err, binding nothing: [`Refusal::TextureArgumentIndex`] for an index of 128 or more;
+    /// [`Refusal::OtherDevice`] for another device's texture; [`Refusal::TextureWithoutIndex`]
+    /// for a texture shaders reach through its views alone. A texture whose usage lacks what the
+    /// kernel's access at the slot asks binds, as Metal's does, and the dispatch is
+    /// [`Refusal::TextureUsageAtSlot`]. A texture of `Memoryless` storage binds, and a dispatch
+    /// whose kernel uses its slot answers `Ok`, records nothing and fails the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's does.
+    pub fn set_texture(&mut self, texture: Option<&Texture>, index: u32) -> Result<(), Error> {
+        if index >= TEXTURE_SLOTS {
+            return Err(Error::Refused(Refusal::TextureArgumentIndex { index }));
+        }
+        let held = &self.textures[index as usize];
+        if held.as_ref().map(Lent::address) == texture.map(Handle::address) {
+            return Ok(());
+        }
+        let lent = match texture {
+            Some(texture) => {
+                let building = self.building();
+                if !texture.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                if texture.views_alone() {
+                    return Err(Error::Refused(Refusal::TextureWithoutIndex { index }));
+                }
+                // SAFETY: the encoder's slot holds the borrow, and it ends before its command
+                // buffer commits.
+                Some(unsafe { building.lend_texture(texture) })
+            }
+            None => None,
+        };
+        let held = &mut self.textures[index as usize];
+        self.copied = self.copied - over::copied(held.as_deref()) + over::copied(lent.as_deref());
+        let bit = 1u128 << index;
+        self.memoryless = match lent.as_deref().is_some_and(|t| t.memoryless()) {
+            true => self.memoryless | bit,
+            false => self.memoryless & !bit,
+        };
+        *held = lent;
+        self.changed();
+        Ok(())
+    }
+
+    /// `setSamplerState:atIndex:` (`setSamplerStates:withRange:` is a loop of it). `None`
+    /// unbinds the slot. A dispatch pushes the state's `gpuResourceID` for each sampler slot its
+    /// kernel samples through. The command buffer keeps the state until it retires.
+    ///
+    /// Err: [`Refusal::SamplerArgumentIndex`] for an index of 16 or more;
+    /// [`Refusal::OtherDevice`] for another device's state.
+    pub fn set_sampler_state(
+        &mut self,
+        sampler: Option<&SamplerState>,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_sampler(sampler, None, index)
+    }
+
+    /// `setSamplerState:lodMinClamp:lodMaxClamp:atIndex:`
+    /// (`setSamplerStates:lodMinClamps:lodMaxClamps:withRange:` is a loop of it): the state bound
+    /// as [`set_sampler_state`](Self::set_sampler_state) binds it, sampling with these clamps in
+    /// place of its own, as Metal's bind does: a lower bound above the upper reads every sample at
+    /// the upper's level, as the clamps `(max, max)`, and a NaN bound, which Metal documents no
+    /// answer for, binds the state as it is. Where the clamps read alike with the state's own, the
+    /// state itself is bound; otherwise the slot takes the state's variant of them, the state's
+    /// descriptor with these clamps, whose device samplers come from the device's shared ones and
+    /// whose `gpuResourceID`, at a variant element of set 1's sampler arrays, the slot pushes. The
+    /// state keeps its 16 most recently bound variants for later binds.
+    ///
+    /// Err, binding nothing: as [`set_sampler_state`](Self::set_sampler_state);
+    /// [`Limit::DeviceSamplers`] and [`Error::Vulkan`] as
+    /// [`Device::new_sampler_state`](crate::Device::new_sampler_state)'s device samplers;
+    /// [`Limit::LodClampVariants`] where every variant element is held.
+    pub fn set_sampler_state_with_lod_clamps(
+        &mut self,
+        sampler: Option<&SamplerState>,
+        lod_min_clamp: f32,
+        lod_max_clamp: f32,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_sampler(sampler, Some((lod_min_clamp, lod_max_clamp)), index)
+    }
+
+    /// Binds `sampler` at slot `index`, sampling with the LOD clamps `clamps` where it is `Some`
+    /// ([`set_sampler_state_with_lod_clamps`](Self::set_sampler_state_with_lod_clamps)).
+    fn bind_sampler(
+        &mut self,
+        sampler: Option<&SamplerState>,
+        clamps: Option<(f32, f32)>,
+        index: u32,
+    ) -> Result<(), Error> {
+        if index >= SAMPLER_SLOTS {
+            return Err(Error::Refused(Refusal::SamplerArgumentIndex { index }));
+        }
+        let held = &self.samplers[index as usize];
+        if clamps.is_none() && held.as_ref().map(Lent::address) == sampler.map(Handle::address) {
+            return Ok(());
+        }
+        let lent = match sampler {
+            Some(sampler) => {
+                let building = self.building();
+                if !sampler.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                // SAFETY: the encoder's slot holds the borrow, and it ends before its command
+                // buffer commits.
+                Some(match clamps {
+                    None => unsafe { building.lend_sampler(sampler) },
+                    Some((lo, hi)) => unsafe { building.lend_clamped_sampler(sampler, lo, hi) }?,
+                })
+            }
+            None => None,
+        };
+        self.samplers[index as usize] = lent;
+        Ok(())
+    }
+
+    /// `setStageInRegion:`: the region a kernel's `[[grid_origin]]` and `[[grid_size]]` read and
+    /// its `[[stage_in]]` attributes of a thread-position step fetch by, pushed at every later
+    /// dispatch of the encoder as the origin and the size, each a `uvec4` with a zero `w`. Such an
+    /// attribute's element is the region's origin plus the thread's position on the step's axis
+    /// over the step rate, clamped to the region's size less 1 (a size of 0 clamps nothing); an
+    /// indexed step's is the origin plus the index its index buffer holds at that clamped quotient.
+    /// A thread past the region, whose fetch Metal leaves undefined, so reads the region's last
+    /// element. A dispatch of a kernel that reads the region on an encoder that set none is
+    /// [`Gap::NoStageInRegion`].
+    pub fn set_stage_in_region(&mut self, region: Region) {
+        let mut bytes = [0; 32];
+        let words =
+            (region.origin.into_iter().chain([0])).chain(region.size.into_iter().chain([0]));
+        for (word, at) in words.zip(bytes.as_chunks_mut::<4>().0) {
+            *at = word.to_le_bytes();
+        }
+        self.stage_in_region = Some(bytes);
+    }
+
+    /// `setStageInRegionWithIndirectBuffer:indirectBufferOffset:`: a stage-in region the GPU
+    /// reads from `buffer` at `offset`, in `MTLStageInRegionIndirectArguments`' layout. Not built:
+    /// always [`Gap::StageIn`] of [`StageInKind::IndirectRegion`], and the encoder's region stays
+    /// the one it had.
+    pub fn set_stage_in_region_with_indirect_buffer(
+        &mut self,
+        _buffer: &Buffer,
+        _offset: u64,
+    ) -> Result<(), Error> {
+        Err(Error::Unsupported(Gap::StageIn {
+            kind: StageInKind::IndirectRegion,
+        }))
+    }
+
+    /// `setBufferOffset:atIndex:`. The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Refusal::NoBufferAtIndex`]
+    /// where no buffer is bound there.
+    pub fn set_buffer_offset(&mut self, offset: u64, index: u32) -> Result<(), Error> {
+        self.offset_buffer(offset, 0, index)
+    }
+
+    /// `setBufferOffset:attributeStride:atIndex:`: the buffer bound at `index` moved to `offset`,
+    /// as [`set_buffer_offset`](Self::set_buffer_offset) moves it, with `stride` in place of the
+    /// slot's, kept as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) keeps it.
+    ///
+    /// Err: as [`set_buffer_offset`](Self::set_buffer_offset).
+    pub fn set_buffer_offset_with_attribute_stride(
+        &mut self,
+        offset: u64,
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.offset_buffer(offset, attribute_stride(stride), index)
+    }
+
+    /// Moves the buffer bound at slot `index` to `offset`, with `stride`
+    /// ([`set_buffer_offset_with_attribute_stride`](Self::set_buffer_offset_with_attribute_stride)).
+    fn offset_buffer(&mut self, offset: u64, stride: u32, index: u32) -> Result<(), Error> {
+        let slot = self.slot(index)?;
+        match &mut self.slots[slot] {
+            Slot::Buffer {
+                offset: bound,
+                stride: kept,
+                ..
+            } => {
+                *bound = offset;
+                *kept = stride;
+                self.changed();
+                Ok(())
+            }
+            _ => Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
+        }
+    }
+
+    /// `setBytes:length:atIndex:`: the bytes are copied into the parameter ring now, as Metal
+    /// copies them, and the slot's address is the copy's. The slot's stride is 0, as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) says. Metal
+    /// documents the call for data under 4 KB and takes any length: data longer than one ring
+    /// chunk (64 KiB) takes a block of the ring's memory type of its own, allocated in the call
+    /// (counted in [`Metrics::ring_block_allocations`](crate::Metrics::ring_block_allocations))
+    /// and freed by the block-maker thread once the command buffer retired.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more; [`Refusal::BufferTooLong`] for
+    /// data longer than a buffer ([`MAX_BUFFER_LENGTH`](crate::MAX_BUFFER_LENGTH));
+    /// [`Limit::BlockLen`] for data longer than the device's longest block;
+    /// [`Limit::MemoryAllocations`] where the ring's next block, or the data's own, would take the
+    /// device past its allocation count; [`Error::Vulkan`] where the ring cannot grow.
+    pub fn set_bytes(&mut self, bytes: &[u8], index: u32) -> Result<(), Error> {
+        self.bind_bytes(bytes, 0, index)
+    }
+
+    /// `setBytes:length:attributeStride:atIndex:`: the bytes copied and bound as
+    /// [`set_bytes`](Self::set_bytes) copies and binds them, with `stride`, kept as
+    /// [`set_buffer_with_attribute_stride`](Self::set_buffer_with_attribute_stride) keeps it.
+    ///
+    /// Err: as [`set_bytes`](Self::set_bytes).
+    pub fn set_bytes_with_attribute_stride(
+        &mut self,
+        bytes: &[u8],
+        stride: u64,
+        index: u32,
+    ) -> Result<(), Error> {
+        self.bind_bytes(bytes, attribute_stride(stride), index)
+    }
+
+    /// Copies `bytes` and binds the copy with `stride` at slot `index`
+    /// ([`set_bytes_with_attribute_stride`](Self::set_bytes_with_attribute_stride)).
+    fn bind_bytes(&mut self, bytes: &[u8], stride: u32, index: u32) -> Result<(), Error> {
+        let slot = self.slot(index)?;
+        let length = bytes_length(bytes)?;
+        // At the ring's alignment, which a storage buffer of set 0 over the copy starts at
+        // (`crate::bound`), or at the constant copies', which a uniform buffer of set 0 starts
+        // at; with its tail zeroed up to its bound (`Bases::copy_bound`), and past it up to the
+        // uniform view's robustness alignment where it may take one.
+        let placed = self.building().write_ring_constant(bytes)?;
+        // Bytes are aligned, of no Managed or Shared buffer: a dispatch's facts change where the
+        // slot held a buffer, or as the copy's views change.
+        let changes = match self.slots[slot] {
+            Slot::Bytes(_, held, _) => {
+                Bases::of(&self.core).copy_changes_facts(held, bytes.len() as u64)
+            }
+            _ => true,
+        };
+        if changes {
+            self.changed();
+        }
+        self.slots[slot] = Slot::Bytes(placed, length, stride);
+        Ok(())
+    }
+
+    /// `setThreadgroupMemoryLength:atIndex:`: a specialization constant of the pipeline, rounded up
+    /// to a multiple of 16 bytes, as Metal takes the length only in multiples of 16: lengths 17 and
+    /// 32 run one pipeline.
+    ///
+    /// Err: [`Refusal::BufferIndex`] for an index of 31 or more.
+    pub fn set_threadgroup_memory_length(&mut self, length: u32, index: u32) -> Result<(), Error> {
+        self.slot(index)?;
+        match self
+            .threadgroup_lengths
+            .iter_mut()
+            .find(|(set, _)| *set == index)
+        {
+            Some((_, set)) => *set = length,
+            None => self.threadgroup_lengths.push((index, length)),
+        }
+        self.last = None;
+        Ok(())
+    }
+
+    /// `setImageblockWidth:height:`: the size of the explicit imageblock each threadgroup of a
+    /// later dispatch takes, `width` by `height` cells of its kernel's layout in its threadgroup
+    /// memory, which [`Limit::ThreadgroupMemory`] counts with the threadgroup memory lengths. An
+    /// encoder that never calls it runs 1 by 1, as Metal's does; a dispatch of a kernel that
+    /// reaches no imageblock does not read it. The size is a specialization constant of the
+    /// pipeline, as a threadgroup memory length is: a kernel's first dispatch at a size it has
+    /// not run makes its `VkPipeline` and waits for it
+    /// ([`Metrics::first_use_variant_waits`](crate::Metrics::first_use_variant_waits)), where
+    /// Metal's makes nothing.
+    ///
+    /// Err: [`Refusal::ImageblockSize`] for a width or a height that is not a power of two, or
+    /// more than 1024 cells.
+    pub fn set_imageblock_size(&mut self, width: u32, height: u32) -> Result<(), Error> {
+        imageblock_checked([width, height])?;
+        if self.imageblock != [width, height] {
+            self.imageblock = [width, height];
+            self.last = None;
+        }
+        Ok(())
+    }
+
+    /// `useResource:usage:` (`useResources:count:usage:` is a loop of it): the resource joins every
+    /// later dispatch's accesses. The command buffer keeps the buffer or the texture until it
+    /// retires.
+    ///
+    /// A usage that writes a texture, or a view of one, made for shader writes with no storage
+    /// element (not a multisampled one, which Metal's shaders only read) makes every later dispatch of the encoder whose kernel may reach a texture through
+    /// its storage image beyond its bound slots (an argument buffer's `access::write` or
+    /// `access::read_write` texture, a resource ID) [`Gap::StorageElement`], with no slot: Metal
+    /// writes such a texture there, and the runtime would drop the writes. A kernel with no such
+    /// access dispatches. [`use_heap`](Self::use_heap) declares no write and finds nothing.
+    ///
+    /// An indirect command buffer's records are kept and declare no access, as a heap's block
+    /// ([`use_heap`](Self::use_heap)): a kernel reaches them through an address outside its
+    /// slots, which orders against every write since the last barrier.
+    ///
+    /// A texture of `Memoryless` storage, of any usage, declares nothing, answers `Ok`, and fails
+    /// the command buffer with
+    /// [`CommandBufferError::InvalidResource`](crate::CommandBufferError::InvalidResource), as
+    /// plain Metal's `useResource:` of one does.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's resource.
+    pub fn use_resource(
+        &mut self,
+        resource: Resource<'_>,
+        usage: ResourceUsage,
+    ) -> Result<(), Error> {
+        let building = self.building();
+        let (id, shared, unstored, texture, span, place) = match resource {
+            Resource::Buffer(buffer) => {
+                if !buffer.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                building.keep(buffer);
+                (
+                    [buffer.id(), buffer.tracked_id()],
+                    buffer.is_shared(),
+                    None,
+                    None,
+                    Some(buffer.span()),
+                    BufferObject::object(buffer).placement().cloned(),
+                )
+            }
+            Resource::Texture(texture) => {
+                if !texture.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                // An indirect read has no slot at which to specialize the shader.
+                if texture.sampled_codes().is_some() {
+                    return Err(texture.conversion_gap());
+                }
+                // A texture of `Memoryless` storage: plain Metal fails the command buffer.
+                if texture.memoryless() {
+                    building.invalid_resource();
+                    return Ok(());
+                }
+                // SAFETY: the encoder's declarations hold the borrow, and they end before its
+                // command buffer commits.
+                let lent = unsafe { building.lend_texture(texture) };
+                // The host reads a texture's bytes through a copy that makes them visible to it
+                // itself (`Texture::get_bytes`), but for a texture over a Shared buffer.
+                (
+                    [texture.hazard_id(), texture.tracked_id()],
+                    texture.host_reads(),
+                    texture.storage_gap(true, false),
+                    Some(lent),
+                    None,
+                    TextureObject::object(texture).placement().cloned(),
+                )
+            }
+            Resource::IndirectCommandBuffer(commands) => {
+                if !commands.is_of(building.device.core()) {
+                    return Err(Error::Refused(Refusal::OtherDevice));
+                }
+                building.keep_block(commands.records());
+                return Ok(());
+            }
+        };
+        let Some(access) = usage.access() else {
+            return Ok(());
+        };
+        // What it writes of Shared memory is settled before the host sees its progress, where
+        // the Shared type is not host-coherent (`crate::coherence`).
+        if access.writes() {
+            match resource {
+                Resource::Buffer(buffer) => self.building().wrote_shared_buffer(buffer),
+                Resource::Texture(texture) => self.building().wrote_shared_texture(texture),
+                Resource::IndirectCommandBuffer(_) => {}
+            }
+        }
+        self.declared_shared_write |= access.writes() && shared;
+        if access.writes() && self.declared_unstored_write.is_none() {
+            self.declared_unstored_write = unstored;
+        }
+        self.changed();
+        match self
+            .declared
+            .iter_mut()
+            .find(|(declared, ..)| *declared == id)
+        {
+            Some((_, declared, ..)) => *declared = merge(*declared, access),
+            None => {
+                self.copied += over::copied(texture.as_deref());
+                self.declared.push((id, access, texture, span, place));
+            }
+        }
+        Ok(())
+    }
+
+    /// `useHeap:` (`useHeaps:count:` is a loop of it), for the heap whose memory is block `heap`:
+    /// a [`HeapRange`](crate::HeapRange)'s block, or the block a placement heap's buffers sit in.
+    /// The command buffer keeps the block until it retires, as it keeps a buffer, and so its
+    /// block, for [`use_resource`](Self::use_resource), so a heap the consumer gives back while the work
+    /// runs stays valid under it. Metal states no retention for `useHeap:`; keeping is the safe
+    /// reading. It declares no access: a dispatch touches its bound slots and the `use_resource`
+    /// declarations, and a kernel that reaches a heap's resources through addresses outside its
+    /// slots already orders against every write since the last barrier, and every dispatch that
+    /// writes after it before the next barrier orders against it. It is a read of each texture
+    /// of the heap placed over another resource's bytes and not yet moved from the undefined
+    /// layout it is made in (`crate::alias`), which a kernel may reach next through an address:
+    /// its move goes here, after every earlier command of the command buffer that read the bytes
+    /// it may change.
+    ///
+    /// Err: [`Error::NoSuchBlock`] for a number no handle names.
+    pub fn use_heap(&mut self, heap: BlockId) -> Result<(), Error> {
+        let building = self.building();
+        let block = building.device.block(heap)?;
+        building.declare_heap(&block);
+        let unmoved = crate::alias::unmoved(building.device.core(), heap);
+        if !unmoved.is_empty() {
+            building.places(unmoved.iter().map(|place| (Some(place), Access::Read)))?;
+        }
+        self.heaps.insert(block);
+        Ok(())
+    }
+
+    /// `memoryBarrierWithScope:` and `memoryBarrierWithResources:count:`: one global memory
+    /// barrier either way, before the next dispatch.
+    pub fn memory_barrier(&mut self) {
+        self.building().owe(Owed::Other);
+    }
+
+    /// `updateFence:`: encoders that wait on `fence` after this one, of any queue, see what this
+    /// encoder and the ones before it wrote. It records nothing ([`Fence`]): its barrier at the
+    /// end already reaches every command submitted after it.
+    ///
+    /// Err: [`Refusal::OtherDevice`] for another device's fence.
+    pub fn update_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        fence.check(&self.core)?;
+        self.building().fences().update(fence);
+        Ok(())
+    }
+
+    /// `waitForFence:`: this encoder sees what the encoders up to each update of `fence`
+    /// submitted before it wrote, of any queue. It records nothing ([`Fence`]): the barrier at the
+    /// end of each already orders them.
+    ///
+    /// Err: as [`update_fence`](Self::update_fence).
+    pub fn wait_for_fence(&mut self, fence: &Fence) -> Result<(), Error> {
+        fence.check(&self.core)?;
+        self.building().fences().wait(fence);
+        Ok(())
+    }
+
+    /// `barrierAfterQueueStages:beforeStages:`, which takes no stages here: the encoder's later
+    /// dispatches run after the queue's work encoded before the encoder, whatever its stages. It
+    /// records nothing, as the runtime orders every encoder after that work already, all stages
+    /// after all stages. An encoder that wrote owes one global barrier at its end, which the next
+    /// command records ([`end_encoding`](Self::end_encoding)); a `Serial` encoder's dispatch takes
+    /// one where it reads or writes what was written since the last, or writes what was read (the
+    /// sets carry across the command buffer's encoders), and a `Concurrent` encoder begins with
+    /// one where anything was read or written since the last; a render pass ends with one,
+    /// recorded or owed to the next command, and so does each blit command that reads or writes
+    /// memory; and each of the command buffer's Vulkan command buffers ends with one, so the work
+    /// of earlier command buffers, of this queue or another (each goes to the device's one
+    /// `VkQueue`), runs before it. Metal's stage masks narrow the wait; this one never waits for
+    /// less.
+    pub fn barrier_after_queue_stages(&mut self) {}
+
+    /// `dispatchThreadgroups:threadsPerThreadgroup:`.
+    ///
+    /// A count above the device's `maxComputeWorkGroupCount` is split into dispatches within it,
+    /// each reading Metal's whole grid from its region.
+    ///
+    /// A kernel that writes no memory (`PipelineInterface::writes_memory`) has no effect a program
+    /// can observe: once the threadgroup size and the bound buffers' alignment are checked, its
+    /// dispatch, direct or indirect, records nothing, binds nothing and reads no indirect buffer
+    /// ([`Metrics::dispatches_without_effects`](crate::Metrics::dispatches_without_effects)).
+    ///
+    /// A threadgroup that is not whole subgroups of a kernel whose tier runs only whole ones (32
+    /// threads where each SIMD group is a 32-lane cluster of a 64-lane subgroup included) runs
+    /// the kernel's emulated-SIMD-group module, which its state's make lowered.
+    ///
+    /// Err: [`Refusal::NoPipeline`]; [`Refusal::ThreadgroupSize`] past Metal's limit for the
+    /// kernel; [`Limit::ThreadgroupThreads`] within it and past this device's;
+    /// [`Refusal::BufferOffsetAlignment`] for a buffer the kernel reaches bound off the alignment
+    /// its function holds it to, which nothing records (a function kernel's argument of 8 or 16
+    /// bound at a multiple of 4 runs on its kernel's variant that holds it to 4);
+    /// [`Gap::SwizzledReadWrite`]; [`Gap::OpenClLineTexture`]; [`Refusal::TextureUsageAtSlot`]
+    /// for a texture the kernel's slot reaches whose usage lacks what the kernel's access there
+    /// asks; [`Gap::BicubicTexels`];
+    /// [`Limit::LevelElements`] where no run of level elements holds a texture of several levels
+    /// the kernel writes or reads at a level other than the constant 0;
+    /// [`Limit::ThreadgroupMemory`], the imageblock's cells at the size
+    /// [`set_imageblock_size`](Self::set_imageblock_size) set counted with the lengths;
+    /// [`Gap::PartialSimdgroups`] for a threadgroup that is not whole SIMD groups of a kernel
+    /// whose tier needs them and that has no emulated module; [`Limit::MemoryAllocations`] where the parameter ring needs a block past the device's
+    /// allocation count; [`Error::Vulkan`] where the pipeline's compile, the ring or recording
+    /// fails.
+    pub fn dispatch_threadgroups(
+        &mut self,
+        threadgroups_per_grid: [u32; 3],
+        threads_per_threadgroup: [u32; 3],
+    ) -> Result<(), Error> {
+        let grid = Direct::of_threadgroups(threadgroups_per_grid, threads_per_threadgroup);
+        self.dispatch(Grid::Direct(grid), threads_per_threadgroup)
+    }
+
+    /// `dispatchThreads:threadsPerThreadgroup:`: the threadgroups the grid's threads fill, the
+    /// last along an axis running only the threads left, with the grid's extent a parameter of
+    /// the kernel. A kernel that observes its threadgroup partition runs a grid that is not a
+    /// whole number of threadgroups on its partial-threadgroups variant, and a whole one on its
+    /// plain module, as it runs [`dispatch_threadgroups`](Self::dispatch_threadgroups).
+    ///
+    /// Err: as [`dispatch_threadgroups`](Self::dispatch_threadgroups);
+    /// [`Gap::PartialThreadgroups`] for such a grid of a kernel whose partial-threadgroups
+    /// variant the translator refused, or at a threadgroup that is not whole subgroups of a kernel
+    /// whose tier runs only whole ones.
+    pub fn dispatch_threads(
+        &mut self,
+        threads_per_grid: [u32; 3],
+        threads_per_threadgroup: [u32; 3],
+    ) -> Result<(), Error> {
+        let grid = Direct::of_threads(threads_per_grid, threads_per_threadgroup);
+        self.dispatch(Grid::Direct(grid), threads_per_threadgroup)
+    }
+
+    /// `dispatchThreadgroupsWithIndirectBuffer:indirectBufferOffset:threadsPerThreadgroup:`:
+    /// `vkCmdDispatchIndirect` on the buffer, which counts as a read. The GPU reads the counts;
+    /// the runtime never does, so a count above the device's limit is not refused (a known gap).
+    ///
+    /// Err: as [`dispatch_threadgroups`](Self::dispatch_threadgroups); [`Refusal::OtherDevice`];
+    /// [`Refusal::IndirectOffset`] for an offset not a multiple of 4;
+    /// [`Refusal::IndirectArgumentsPastEnd`] for one without 12 bytes after it in the buffer;
+    /// [`Refusal::ArgumentPlace`] for arguments at a byte of the buffer's block's allocation that
+    /// is not a multiple of 4, as a buffer placed at such a byte has.
+    pub fn dispatch_threadgroups_with_indirect_buffer(
+        &mut self,
+        buffer: &Buffer,
+        offset: u64,
+        threads_per_threadgroup: [u32; 3],
+    ) -> Result<(), Error> {
+        if !buffer.is_of(self.building().device.core()) {
+            return Err(Error::Refused(Refusal::OtherDevice));
+        }
+        let length = buffer.length();
+        if offset % 4 != 0 {
+            return Err(Error::Refused(Refusal::IndirectOffset { offset, length }));
+        }
+        if offset.checked_add(12).is_none_or(|end| end > length) {
+            return Err(Error::Refused(Refusal::IndirectArgumentsPastEnd {
+                offset,
+                length,
+                needed: 12,
+            }));
+        }
+        let place = buffer.device_range().1 + offset;
+        if !place.is_multiple_of(4) {
+            return Err(Error::Refused(Refusal::ArgumentPlace {
+                place,
+                alignment: 4,
+            }));
+        }
+        self.dispatch(Grid::Indirect(buffer, offset), threads_per_threadgroup)
+    }
+
+    /// `endEncoding`: an encoder that wrote anything owes one barrier, which the next command or
+    /// the segment's end records.
+    pub fn end_encoding(mut self) {
+        self.end();
+    }
+
+    fn end(&mut self) {
+        if let Some(mut building) = self.building.take() {
+            if self.wrote {
+                building.owe(Owed::EncoderEnd);
+            }
+            self.command_buffer.close_encoder(building);
+        }
+    }
+
+    /// The slot of buffer index `index`.
+    fn slot(&self, index: u32) -> Result<usize, Error> {
+        if index < BUFFER_SLOTS {
+            Ok(index as usize)
+        } else {
+            Err(Error::Refused(Refusal::BufferIndex { index }))
+        }
+    }
+
+    fn dispatch(&mut self, grid: Grid<'_>, size: [u32; 3]) -> Result<(), Error> {
+        let Some(pipeline) = &self.pipeline else {
+            return Err(Error::Refused(Refusal::NoPipeline));
+        };
+        let state = &pipeline.inner;
+        let inner = &state.compiled;
+        let max = inner.whole.interface.max_total_threads;
+        let direct = matches!(grid, Grid::Direct(..));
+        size_checked(&inner.whole.interface, &inner.form, direct, size)?;
+        // A kernel that uses a texture slot holding a texture of `Memoryless` storage: plain
+        // Metal fails the command buffer, and the dispatch records nothing.
+        if self.memoryless != 0
+            && (inner.whole.interface.usages.iter())
+                .any(|&(slot, _)| self.memoryless >> slot & 1 == 1)
+        {
+            recording(&mut self.building).invalid_resource();
+            return Ok(());
+        }
+        // A kernel that may reach a 4:2:2 texture through a handle runs its content for one while
+        // one lives on the device, and so for a texture held in two planes: a change of either
+        // decides the content again.
+        let float_handles = inner.whole.interface.handle_float_images;
+        if float_handles {
+            self.heaps.check_float_handles()?;
+        }
+        let handles = float_handles && self.core.counters.live(Gauge::ChromaTextures) > 0;
+        let plane_handles = float_handles && self.core.counters.live(Gauge::TwoPlaneTextures) > 0;
+        if (handles, plane_handles) != (self.facts.chroma.handles, self.facts.chroma.plane_handles)
+        {
+            self.facts.aligned = false;
+        }
+        // Every module of a state is the same function, with the same arguments and alignments,
+        // so the whole module answers this check and the next, once after each change; a buffer
+        // bound at a multiple of 4 below its argument's alignment is the variant's below.
+        if !self.facts.aligned {
+            let (nil, words) =
+                check_alignments(&self.core, &self.slots, &inner.whole.interface, true)?;
+            self.facts.nil = nil;
+            for &slot in &inner.whole.interface.storage_reads {
+                if matches!(self.textures.get(slot as usize), Some(Some(t)) if t.swizzled()) {
+                    return Err(Error::Unsupported(Gap::SwizzledReadWrite { slot }));
+                }
+            }
+            // Each texture the kernel's slots reach, of the usage its access there asks.
+            for &(slot, asked) in &inner.whole.interface.usages {
+                if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                    check_usage(Stage::Kernel, slot, asked, texture.metal_usage())?;
+                }
+            }
+            let interface = &inner.whole.interface;
+            // A 1D texture bound for a kernel of OpenCL mode, which reads each 1D image as the 2D
+            // texture Apple's OpenCL binds for it and never a 1D one.
+            if interface.open_cl_mode {
+                for &(slot, _) in &interface.textures {
+                    if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                        let line = matches!(
+                            texture.descriptor().texture_type,
+                            crate::TextureType::Type1D | crate::TextureType::Type1DArray
+                        );
+                        if line {
+                            return Err(Error::Unsupported(Gap::OpenClLineTexture { slot }));
+                        }
+                    }
+                }
+            }
+            // A bicubic sample's texture, of a format the filter's treatment is known for.
+            for field in &interface.fields {
+                if let FieldValue::BicubicTexels(slot) = field.value {
+                    if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                        if texture.bicubic_texels().is_none() {
+                            return Err(Error::Unsupported(Gap::BicubicTexels {
+                                slot,
+                                pixel_format: texture.descriptor().pixel_format,
+                            }));
+                        }
+                    }
+                }
+            }
+            // The texture slots the kernel writes, or reads as storage, that are bound to a texture
+            // written through its storage alias, which its variant declares as the alias and
+            // converts at; with the first's gap, where the state has no variant.
+            let mut aliases = Vec::new();
+            let mut first = None;
+            let element = |slot, gap: StorageGap| {
+                Error::Unsupported(Gap::StorageElement {
+                    slot: Some(slot),
+                    pixel_format: gap.pixel_format,
+                    case: gap.case,
+                    backing: gap.backing,
+                })
+            };
+            for &(slot, access) in &interface.textures {
+                let read = interface.storage_reads.contains(&slot);
+                let stored = access != Access::Read || read;
+                // Its format's own answers, for the writes and reads declared without a format.
+                let formatless = interface.formatless.contains(&slot);
+                let unstored = match self.textures.get(slot as usize) {
+                    Some(Some(texture)) if stored => match texture.alias() {
+                        Some(alias) => {
+                            aliases.push((slot, alias.form));
+                            first = first.or_else(|| {
+                                texture
+                                    .storage_gap(true, false)
+                                    .map(|gap| element(slot, gap))
+                            });
+                            None
+                        }
+                        None => {
+                            texture.storage_gap(formatless && access.writes(), formatless && read)
+                        }
+                    },
+                    Some(Some(texture)) => {
+                        if let Some(codes) = texture.sampled_codes() {
+                            aliases.push((slot, codes));
+                            first.get_or_insert_with(|| texture.conversion_gap());
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                if let Some(gap) = unstored {
+                    return Err(element(slot, gap));
+                }
+            }
+            // The texture slots bound to a 4:2:2 texture, or to one held in two planes, which only
+            // a content lowered for it reads as Metal's texels.
+            let (mut slots, mut planes) = (0u128, 0u128);
+            for &(slot, _) in &interface.textures {
+                if let Some(Some(t)) = self.textures.get(slot as usize) {
+                    slots |= u128::from(t.chroma_pairs()) << slot;
+                    planes |= u128::from(t.two_plane()) << slot;
+                }
+            }
+            let chroma = Chroma {
+                slots: [slots, 0],
+                handles,
+                planes: [planes, 0],
+                plane_handles,
+            };
+            self.facts.chroma = chroma;
+            // The variant of those slots and of the buffers bound at a multiple of 4 below their
+            // argument's alignment, which holds each to what its accesses need, as it checks. A
+            // kernel the consumer compiled has none: its own module refuses such a buffer, and a
+            // 4:2:2 texture it would read. The constant-space slots whose bound buffer no uniform
+            // range holds, which the variant reaches through storage buffers
+            // (`LoweringInputs::storage_constant_buffers`), but those bound below their argument's
+            // alignment, which the variant reaches at their addresses.
+            let constants =
+                storage_constants(&self.slots, interface, Bases::of(&self.core)) & !words;
+            let words = u64::from(words) | u64::from(constants) << 32;
+            self.facts.variant = match (first, words, chroma.any()) {
+                (None, 0, false) => None,
+                (first, words, _) => {
+                    let aliases = Aliases {
+                        slots: [first.as_ref().map_or(Vec::new(), |_| aliases), Vec::new()],
+                    };
+                    match state.variant(aliases, words, chroma) {
+                        Some(variant) => {
+                            let variant = variant?;
+                            check_alignments(
+                                &self.core,
+                                &self.slots,
+                                &variant.whole.interface,
+                                false,
+                            )?;
+                            Some(variant)
+                        }
+                        None => {
+                            check_alignments(&self.core, &self.slots, interface, false)?;
+                            if chroma.four_two_two() {
+                                return Err(Error::Unsupported(Gap::ChromaPairsUse {
+                                    cause: ChromaPairsGap::CompiledFunction,
+                                }));
+                            }
+                            if chroma.two_plane() {
+                                return Err(Error::Unsupported(Gap::TwoPlaneUse {
+                                    cause: TwoPlaneGap::CompiledFunction,
+                                }));
+                            }
+                            match first {
+                                Some(error) => return Err(error),
+                                None => None,
+                            }
+                        }
+                    }
+                }
+            };
+            // A texture declared written with no storage element, which the kernel may reach
+            // through its storage image beyond its slots.
+            if let (true, Some(gap)) = (interface.unbound_storage, self.declared_unstored_write) {
+                return Err(Error::Unsupported(Gap::StorageElement {
+                    slot: None,
+                    pixel_format: gap.pixel_format,
+                    case: gap.case,
+                    backing: gap.backing,
+                }));
+            }
+            // The run of level elements of each texture the kernel writes or reads at a level
+            // other than the constant 0, or through its storage alias, which the push of the
+            // content that runs names.
+            let ran = (self.facts.variant.as_deref()).map_or(interface, |v| &v.whole.interface);
+            let mut levels = false;
+            for field in &ran.fields {
+                match field.value {
+                    FieldValue::TextureLevelBase(slot) => {
+                        if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                            texture.hold_levels()?;
+                        }
+                        levels = true;
+                    }
+                    FieldValue::TextureLevels(_) => levels = true,
+                    _ => {}
+                }
+            }
+            self.facts.levels = levels;
+            self.facts.extended = (interface.textures.iter()).any(|&(slot, access)| {
+                access.writes()
+                    && matches!(self.textures.get(slot as usize), Some(Some(t)) if t.extended_view())
+            });
+            self.facts.aligned = true;
+        }
+        // A variant's content runs in place of the state's, kept by the command buffer.
+        let variant = self.facts.variant.clone();
+        if let Some(variant) = &variant {
+            recording(&mut self.building).hold_content(variant);
+        }
+        let inner: &Compiled = variant.as_deref().unwrap_or(inner);
+        let core = &*self.core;
+        let limits = &core.limits;
+        // A kernel that writes no memory has no effect a program can observe: once checked as
+        // Metal checks it, the dispatch records nothing, binds nothing and reads no indirect
+        // buffer.
+        if !inner.whole.interface.has_effects {
+            recording(&mut self.building).count(Metric::DispatchesWithoutEffects);
+            return Ok(());
+        }
+        // A dispatch of a content lowered for a 4:2:2 texture, or for one held in two planes.
+        if variant.is_some() && self.facts.chroma.four_two_two() {
+            recording(&mut self.building).count(Metric::ChromaLaunches);
+        }
+        if variant.is_some() && self.facts.chroma.two_plane() {
+            recording(&mut self.building).count(Metric::TwoPlaneLaunches);
+        }
+        // What a kernel reads of a stage-in region the encoder never set is not established.
+        if inner.whole.interface.stage_in_region && self.stage_in_region.is_none() {
+            return Err(Error::Unsupported(Gap::NoStageInRegion));
+        }
+        // A private arena is sized and split by the dispatch's counts, which an indirect
+        // dispatch's GPU reads alone (`crate::arena`).
+        if inner.whole.interface.private_arena.is_some() && matches!(grid, Grid::Indirect(..)) {
+            return Err(Error::Unsupported(Gap::IndirectPrivateArena));
+        }
+        if let Grid::Indirect(buffer, _) = &grid {
+            recording(&mut self.building).keep(buffer);
+        }
+        let direct = match &grid {
+            &Grid::Direct(direct) => Some(direct),
+            Grid::Indirect(..) => None,
+        };
+        let set = Sizes {
+            lengths: &self.threadgroup_lengths,
+            imageblock: self.imageblock,
+        };
+        let (choice, module, kernel) = decide(
+            inner,
+            direct,
+            size,
+            limits.max_shared_memory,
+            Need::Dispatch(state.descriptor()),
+        )?;
+        let Choice {
+            local,
+            nominal,
+            direct,
+            ..
+        } = choice;
+        let ragged = direct.is_some_and(|(_, _, ragged)| ragged);
+        // No thread runs: nothing is recorded, so a zero grid stays the kernel's mark of an
+        // indirect dispatch.
+        if direct.is_some_and(|(_, groups, _)| groups.contains(&0)) {
+            return Ok(());
+        }
+        // The module's words twin where a texture buffer held as words is bound where it reaches
+        // one.
+        let textures = &self.textures;
+        let words = kernel.binds_words(
+            core,
+            |slot| matches!(textures.get(slot as usize), Some(Some(t)) if t.held_as_words()),
+        );
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if words {
+            core.counters.ran_twin();
+        }
+        let vk_pipeline = match self.last {
+            Some(last)
+                if (last.content, last.module, last.local, last.words)
+                    == (inner.id, module, local, words) =>
+            {
+                last.pipeline
+            }
+            _ => {
+                let lengths = threadgroup_memory(
+                    kernel,
+                    set,
+                    local,
+                    (inner.static_length(), limits.max_shared_memory),
+                )?;
+                let variant = inner.dispatch_key(module, local, lengths);
+                // A variant past the kernel's cells is held by the command buffer from its first
+                // dispatch, so no make evicts it while the command buffer is not retired.
+                let site = inner.first_use(variant);
+                kernel.pipeline(core, (variant, words), site, |listed| {
+                    recording(&mut self.building).hold_variant(listed)
+                })?
+            }
+        };
+        self.last = Some(Last {
+            content: inner.id,
+            module,
+            local,
+            words,
+            pipeline: vk_pipeline,
+        });
+        let interface = &kernel.interface;
+        if self.facts.module != Some(module) {
+            self.facts.managed = self.reaches_managed(interface);
+            self.facts.host = self.writes_host(interface);
+            self.facts.module = Some(module);
+            let building = recording(&mut self.building);
+            // What the kernel may reach past its bound slots, once for the facts: the state is
+            // the same until it changes, which finds the facts again, and an encoder records into
+            // one command buffer (`CommandBuffer::reads_unbound`, `writes_unbound`).
+            if interface.reads_unbound {
+                building.note_reads_unbound();
+            }
+            if interface.writes_unbound {
+                building.note_writes_unbound();
+            }
+            // The Shared memory its bound slots write, once for the facts: the bindings are the
+            // same until they change, which finds the facts again (`crate::coherence`).
+            if self.facts.host {
+                for &(slot, access) in &interface.buffers {
+                    if access.writes() {
+                        if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
+                            building.wrote_shared_buffer(&**buffer);
+                        }
+                    }
+                }
+                for &(slot, access) in &interface.textures {
+                    if access.writes() {
+                        if let Some(Some(texture)) = self.textures.get(slot as usize) {
+                            building.wrote_shared_texture(&**texture);
+                        }
+                    }
+                }
+            }
+        }
+        let accesses = Accesses {
+            slots: &self.slots,
+            textures: &self.textures,
+            declared: &self.declared,
+            indirect: match grid {
+                Grid::Indirect(buffer, _) => {
+                    Some(([buffer.id(), buffer.tracked_id()], buffer.span()))
+                }
+                Grid::Direct(_) => None,
+            },
+        };
+        let wrote = {
+            let building = recording(&mut self.building);
+            // The dispatch's segment marks what it does and takes the copies back owed to it, in
+            // a new one past a signal.
+            building.open_segment()?;
+            // A kernel that may reach a resource no encoder call named holds every release
+            // committed after this command buffer until it retires.
+            if interface.reaches_unbound {
+                building.reaches_unbound(Unbound::Pipeline);
+            }
+            // Heap textures it writes that an alias's write left stale move from undefined first
+            // (`crate::alias`).
+            if building.aliased() {
+                building.places(accesses.places(interface))?;
+            }
+            // Textures over a buffer in an image of their own take their copies first
+            // (`crate::over`): looked for where one is bound or declared, the kernel reaches
+            // memory outside its resources, or such an image is ahead of its buffer, and among
+            // the buffers it reaches only in the last two.
+            let unbound = interface.reads_unbound || interface.writes_unbound;
+            let ahead = building.overs_ahead();
+            if building.copies_over() && (unbound || self.copied > 0 || ahead) {
+                let reached = accesses.overs(interface, unbound || ahead, false);
+                building.overs_before(reached, unbound)?;
+            }
+            if self.facts.managed {
+                // A binding of a Managed buffer with textures over its device copy takes their
+                // copies back first, and one whose compiled interface writes it owes them their
+                // copies in; a texture slot written owes its copy back
+                // (`crate::over::ManagedOvers`).
+                let mut backs = Vec::new();
+                for &(slot, access) in &interface.buffers {
+                    if let Some(Slot::Buffer { buffer, .. }) = self.slots.get(slot as usize) {
+                        if buffer.managed_overs().is_some() {
+                            building.managed_reach(&**buffer, &mut backs);
+                            if access.writes() {
+                                building.wrote_managed(&**buffer);
+                            }
+                        }
+                    }
+                }
+                building.managed_backs(backs)?;
+                for &(slot, access) in &interface.textures {
+                    if let (true, Some(Some(texture))) =
+                        (access.writes(), self.textures.get(slot as usize))
+                    {
+                        building.wrote_texture_managed(&**texture);
+                    }
+                }
+            }
+            if !building.shadow_clean_empty() {
+                for &(slot, access) in &interface.textures {
+                    if let (true, Some(Some(texture))) =
+                        (access.writes(), self.textures.get(slot as usize))
+                    {
+                        building.shadow_invalidate_image(texture.hazard_id());
+                    }
+                }
+            }
+            let wrote = building.dispatch_hazards(self.serial, interface, &accesses)?;
+            let written = accesses.overs(interface, true, true);
+            building.overs_after(written, interface.writes_unbound);
+            // Marked after the hazards' barrier, which may have split the recording at a signal:
+            // the mark is the dispatch's own segment's.
+            if self.facts.host {
+                building.wrote_host();
+            }
+            wrote
+        };
+        self.wrote |= wrote;
+        let region = |base, threads, ragged| {
+            match ragged {
+                true => nonuniform_region_bytes(base, threads, nominal),
+                false => region_bytes(base, threads, nominal),
+            }
+            .ok_or(Error::Refused(Refusal::ThreadgroupSize { size, max }))
+        };
+        let ids = &state.numbered.ids;
+        // Where a slot's set-0 descriptor starts (`view`).
+        let align = Bases::of(core);
+        let recorded = match (direct, grid) {
+            (Some((threads, groups, ragged)), _) => {
+                // A count past the device's limit on an axis is split, and so is one whose slots
+                // of the private arena pass its budget (`crate::arena`): each piece starts at its
+                // first threadgroup in Metal's grid, which its region carries.
+                let (limit, arena) = match interface.private_arena {
+                    None => (limits.max_group_count, None),
+                    Some(slot_bytes) => {
+                        let budget = core.arena_budget();
+                        let invocations = local.iter().map(|&n| u64::from(n)).product::<u64>();
+                        let pair = (groups, limits.max_group_count);
+                        let limit = arena::piece(pair, invocations, slot_bytes, budget);
+                        let piece = limit.iter().map(|&n| u64::from(n)).product::<u64>();
+                        let need = piece * invocations * u64::from(slot_bytes);
+                        let (block, fresh) = arena::take(&self.core, need, budget)?;
+                        let building = recording(&mut self.building);
+                        building.keep_block(&block);
+                        building.count(Metric::PrivateArenaDispatches);
+                        (limit, Some((block.memory.address, fresh)))
+                    }
+                };
+                let mut first = true;
+                for z in (0..groups[2]).step_by(limit[2] as usize) {
+                    for y in (0..groups[1]).step_by(limit[1] as usize) {
+                        for x in (0..groups[0]).step_by(limit[0] as usize) {
+                            let base = [x, y, z];
+                            let count = std::array::from_fn(|axis| {
+                                limit[axis].min(groups[axis] - base[axis])
+                            });
+                            let region = region(base, threads, ragged)?;
+                            let bound = (&self.slots[..], &self.textures[..], &self.samplers[..]);
+                            let address = arena.map_or(0, |(address, _)| address);
+                            let regions = (&region, self.stage_in_region.as_ref(), address);
+                            self.parameters.fill(
+                                kernel,
+                                (bound, self.facts.nil, align),
+                                ids,
+                                regions,
+                            );
+                            let building = recording(&mut self.building);
+                            // The piece reuses the slots the commands before it may have used:
+                            // all but the first in a block the dispatch took new, which nothing
+                            // reached before.
+                            if let Some((_, fresh)) = arena {
+                                if !(first && fresh) {
+                                    building.owe(Owed::ArenaPiece);
+                                }
+                                building.count(Metric::PrivateArenaPieces);
+                            }
+                            first = false;
+                            building.record_dispatch(
+                                core,
+                                (vk_pipeline, interface.planes),
+                                &mut self.parameters,
+                                &Launch::Direct(count),
+                            )?;
+                        }
+                    }
+                }
+                // The barriers before its pieces started the hazard sets again, and its later
+                // pieces come after them: what the dispatch touches goes back in the sets.
+                if arena.is_some() {
+                    recording(&mut self.building).mark_dispatch(interface, &accesses);
+                }
+                Ok(())
+            }
+            (None, Grid::Indirect(buffer, offset)) => {
+                let region = region([0; 3], [0; 3], false)?;
+                let bound = (&self.slots[..], &self.textures[..], &self.samplers[..]);
+                let regions = (&region, self.stage_in_region.as_ref(), 0);
+                self.parameters
+                    .fill(kernel, (bound, self.facts.nil, align), ids, regions);
+                recording(&mut self.building).record_dispatch(
+                    core,
+                    (vk_pipeline, interface.planes),
+                    &mut self.parameters,
+                    &Launch::Indirect(buffer, offset),
+                )
+            }
+            (None, Grid::Direct(_)) => return Ok(()),
+        };
+        if recorded.is_ok() && self.serial && interface.writes_unbound {
+            // A write through an address outside its resources conflicts with everything after
+            // it: the barrier is owed once the dispatch is recorded, to the next command.
+            recording(&mut self.building).owe(Owed::Unbound);
+        }
+        if recorded.is_ok() && matches!(module, Module::Emulated | Module::EmulatedPartial) {
+            recording(&mut self.building).count(Metric::EmulatedSimdgroupDispatches);
+        }
+        if recorded.is_ok() && matches!(module, Module::Partial | Module::EmulatedPartial) {
+            recording(&mut self.building).count(match ragged {
+                true => Metric::PartialVariantRaggedGrids,
+                false => Metric::PartialVariantWholeGrids,
+            });
+        }
+        if recorded.is_ok() && self.facts.extended {
+            recording(&mut self.building).count(Metric::ExtendedViewDispatches);
+        }
+        if recorded.is_ok() && self.facts.levels {
+            recording(&mut self.building).count(Metric::LevelFieldCommands);
+        }
+        recorded
+    }
+
+    /// Whether a dispatch of a kernel of `interface` reaches a bound buffer that has a device
+    /// copy, or writes a bound texture over one: the only dispatches that may owe a Managed
+    /// buffer's textures over its device copy their copies.
+    fn reaches_managed(&self, interface: &Interface) -> bool {
+        (interface.buffers.iter()).any(|&(slot, _)| {
+            matches!(
+                self.slots.get(slot as usize),
+                Some(Slot::Buffer { buffer, .. }) if buffer.held().1.is_some()
+            )
+        }) || (interface.textures.iter()).any(|&(slot, access)| {
+            access.writes()
+                && matches!(
+                    self.textures.get(slot as usize),
+                    Some(Some(texture)) if texture.managed_over().is_some()
+                )
+        })
+    }
+
+    /// Whether a dispatch of a kernel of `interface` writes what the host may read once the
+    /// command buffer completes: a Shared buffer or a texture over one, bound or declared, or
+    /// memory through an address outside the dispatch's resources.
+    fn writes_host(&self, interface: &Interface) -> bool {
+        interface.writes_unbound
+            || self.declared_shared_write
+            || (interface.buffers.iter()).any(|&(slot, access)| {
+                access.writes()
+                    && matches!(
+                        self.slots.get(slot as usize),
+                        Some(Slot::Buffer { buffer, .. }) if buffer.is_shared()
+                    )
+            })
+            || (interface.textures.iter()).any(|&(slot, access)| {
+                access.writes()
+                    && matches!(
+                        self.textures.get(slot as usize),
+                        Some(Some(texture)) if texture.shared_block().is_some()
+                    )
+            })
+    }
+}
+
+/// The length `set` gives threadgroup memory index `index`, 0 where it gives none.
+/// Metal's check of a dispatch's threadgroup `size` against a state's whole module `interface`,
+/// then the device's, where the dispatch runs in workgroups of that size: a direct one (`direct`)
+/// of a kernel that does not observe its threadgroups ([`Form::Square`], [`Form::Tiled`]) runs in
+/// the runtime's own, of `GRID_TILE_THREADS`, whatever the size ([`choose`]).
+pub(crate) fn size_checked(
+    interface: &Interface,
+    form: &Form,
+    direct: bool,
+    size: [u32; 3],
+) -> Result<(), Error> {
+    let max = interface.max_total_threads;
+    let total = size.iter().map(|&axis| u64::from(axis)).product::<u64>();
+    if total == 0 || total > u64::from(interface.metal_max_total_threads) {
+        return Err(Error::Refused(Refusal::ThreadgroupSize { size, max }));
+    }
+    let own_size = !direct || matches!(form, Form::Sized { .. });
+    if own_size && total > u64::from(max) {
+        return Err(Error::Limit(Limit::ThreadgroupThreads { size, max }));
+    }
+    Ok(())
+}
+
+/// What a dispatch at threadgroup size `size`, direct over `direct` or indirect, of the content
+/// `compiled` runs, on a device of `max` bytes of threadgroup memory, decided once for the
+/// dispatch and for [`ComputePipelineState::prepare_dispatch`] (`need`): [`choose`]'s choice,
+/// then its module, an observer's partial-threadgroups variant for a ragged grid, and the emulated
+/// variant for a threadgroup that is not whole groups of a module that runs only whole ones, each
+/// lowered with the state; for a ragged grid at a threadgroup that is not whole groups of the
+/// partial-threadgroups variant, that variant on emulated SIMD groups, lowered at the first such
+/// need ([`Compiled::emulated_partial_kernel`]). An observer's whole grids, threadgroup
+/// dispatches and indirect dispatches run its plain module.
+pub(crate) fn decide<'a>(
+    compiled: &'a Compiled,
+    direct: Option<Direct>,
+    size: [u32; 3],
+    max: u32,
+    need: Need<'_>,
+) -> Result<(Choice, Module, &'a Kernel), Error> {
+    let choice = choose(&compiled.form, direct, size);
+    let partial_threadgroups = |site: PartialThreadgroupsSite| {
+        Error::Unsupported(Gap::PartialThreadgroups {
+            threads_per_grid: choice.direct.map_or([0; 3], |(threads, ..)| threads),
+            threads_per_threadgroup: size,
+            site,
+        })
+    };
+    let refused = |why: VariantRefusal| {
+        partial_threadgroups(match why {
+            VariantRefusal::VoteWord => PartialThreadgroupsSite::VoteWord {
+                static_length: compiled.static_length(),
+                max,
+            },
+            VariantRefusal::Structure(cause) => PartialThreadgroupsSite::Structure { cause },
+            VariantRefusal::Translator => PartialThreadgroupsSite::Translator,
+        })
+    };
+    let threads = choice
+        .local
+        .iter()
+        .map(|&axis| u64::from(axis))
+        .product::<u64>();
+    // The first SIMD-group multiple of `kernel` the threadgroup is not whole groups of.
+    let short = |kernel: &Kernel| {
+        (kernel.interface.multiples.iter())
+            .find(|&&multiple| !threads.is_multiple_of(u64::from(multiple.max(1))))
+            .copied()
+    };
+    let kernel = match choice.module {
+        Module::Partial => compiled.variant_kernel(Which::Partial, refused)?,
+        _ => &compiled.whole,
+    };
+    match short(kernel) {
+        None => Ok((choice, choice.module, kernel)),
+        Some(width) if choice.module == Module::Partial => {
+            let simd_groups = |_: VariantRefusal| {
+                partial_threadgroups(PartialThreadgroupsSite::SimdGroups { width })
+            };
+            // A key's reader of a variant not made yet decides with the partial-threadgroups
+            // variant, which declares the threadgroup arguments the key reads as this one does:
+            // nothing is lowered for a key.
+            let emulated = compiled.emulated_partial_kernel(need, simd_groups)?;
+            Ok((choice, Module::EmulatedPartial, emulated.unwrap_or(kernel)))
+        }
+        Some(width) => {
+            let partial_simdgroups = |_: VariantRefusal| {
+                Error::Unsupported(Gap::PartialSimdgroups {
+                    threads_per_threadgroup: size,
+                    width,
+                })
+            };
+            let emulated = compiled.variant_kernel(Which::Emulated, partial_simdgroups)?;
+            Ok((choice, Module::Emulated, emulated))
+        }
+    }
+}
+
+/// What an encoder sets that sizes its dispatches' threadgroup memory: the threadgroup memory
+/// lengths by index (`setThreadgroupMemoryLength:atIndex:`), and the imageblock size
+/// (`setImageblockWidth:height:`).
+#[derive(Clone, Copy)]
+pub(crate) struct Sizes<'a> {
+    pub(crate) lengths: &'a [(u32, u32)],
+    pub(crate) imageblock: [u32; 2],
+}
+
+/// Metal's most cells of an imageblock (`setImageblockWidth:height:`), whatever the state.
+const IMAGEBLOCK_CELLS: u64 = 1024;
+
+/// An imageblock size as Metal's `setImageblockWidth:height:` takes it: each side a power of two,
+/// at most [`IMAGEBLOCK_CELLS`] cells; else [`Refusal::ImageblockSize`].
+pub(crate) fn imageblock_checked([width, height]: [u32; 2]) -> Result<(), Error> {
+    let cells = u64::from(width) * u64::from(height);
+    if width.is_power_of_two() && height.is_power_of_two() && cells <= IMAGEBLOCK_CELLS {
+        Ok(())
+    } else {
+        Err(Error::Refused(Refusal::ImageblockSize { width, height }))
+    }
+}
+
+/// What a kernel's `VkPipeline` specializes of its threadgroup memory beside its own: the lengths
+/// of its threadgroup arguments, each rounded up to a multiple of 16 bytes (Metal takes a length
+/// only in multiples of 16, and a kernel reads none of the bytes past the one it asked for), in
+/// the order of `Interface::threadgroups`, held inline (a kernel takes at most [`BUFFER_SLOTS`],
+/// the indices `setThreadgroupMemoryLength:atIndex:` takes, as its state's make refuses a module
+/// with more), and its explicit imageblock's size.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) struct Lengths {
+    words: [u32; BUFFER_SLOTS as usize],
+    count: u8,
+    /// The imageblock's width and height where the kernel reaches an explicit imageblock, else 0
+    /// by 0: a kernel that reaches none has one pipeline whatever size the encoder set.
+    pub(crate) imageblock: [u32; 2],
+}
+
+impl Lengths {
+    /// `count` lengths of 0: a kernel's threadgroup arguments, none of which the encoder set.
+    pub(crate) fn zeros(count: usize) -> Lengths {
+        Lengths {
+            words: [0; BUFFER_SLOTS as usize],
+            count: count.min(BUFFER_SLOTS as usize) as u8,
+            imageblock: [0; 2],
+        }
+    }
+
+    /// One length for each threadgroup argument.
+    pub(crate) fn as_slice(&self) -> &[u32] {
+        &self.words[..usize::from(self.count)]
+    }
+}
+
+/// The threadgroup memory lengths of `kernel`'s threadgroups, from the encoder's `set` (0 for an
+/// index it set none at), each rounded up to a multiple of 16 bytes (`u32::MAX` past the largest,
+/// which no device takes), with its imageblock's size where it reaches one, checked at workgroup
+/// `local` against the device's `max` bytes, the imageblock's cells included; its refusal names
+/// the content's `static_length` ([`Compiled::static_length`]).
+pub(crate) fn threadgroup_memory(
+    kernel: &Kernel,
+    set: Sizes<'_>,
+    local: [u32; 3],
+    (static_length, max): (u32, u32),
+) -> Result<Lengths, Error> {
+    let mut lengths = Lengths::default();
+    for (word, &index) in (lengths.words.iter_mut()).zip(&kernel.interface.threadgroups) {
+        let length = threadgroup_length(set.lengths, index);
+        *word = length.checked_next_multiple_of(16).unwrap_or(u32::MAX);
+        lengths.count += 1;
+    }
+    let imageblock = match kernel.interface.imageblock {
+        Some(cell_bytes) => {
+            lengths.imageblock = set.imageblock;
+            let [width, height] = set.imageblock.map(u64::from);
+            width * height * u64::from(cell_bytes)
+        }
+        None => 0,
+    };
+    let threads = local.iter().map(|&axis| u64::from(axis)).product::<u64>();
+    let length = (kernel.interface.memory).bytes(lengths.as_slice(), imageblock, threads);
+    if length > u64::from(max) {
+        return Err(Error::Limit(Limit::ThreadgroupMemory {
+            length,
+            max,
+            static_length,
+        }));
+    }
+    Ok(lengths)
+}
+
+fn threadgroup_length(set: &[(u32, u32)], index: u32) -> u32 {
+    (set.iter())
+        .find(|(at, _)| *at == index)
+        .map_or(0, |(_, length)| *length)
+}
+
+/// The recording an open encoder holds.
+fn recording(building: &mut Option<Box<Building>>) -> &mut Building {
+    building
+        .as_deref_mut()
+        .expect("an encoder holds its command buffer's recording until it ends")
+}
+
+/// [`check_alignment`] of each buffer bound in `slots` that `interface` reaches, its uniform views'
+/// by their masks (`Interface::uniform_masks`), the nil buffer's
+/// address where one it reaches is bound to nothing (`Ring::nil`), else 0, and the zero range's
+/// where it checks a load (`Ring::zero`), else 0. A `set_bytes` copy is at a multiple of 16 in the
+/// ring, which every mask divides, and so is the nil buffer. Where `words`, a buffer whose
+/// argument's alignment is 8 or 16, bound at a multiple of 4 below it, is not refused: the mask
+/// of those slots, bit `i` slot `i`, which plain Metal runs, each element at its own address
+/// (`LoweringInputs::word_bound_buffers`).
+fn check_alignments(
+    core: &Core,
+    slots: &[Slot],
+    interface: &Interface,
+    words: bool,
+) -> Result<((u64, u64), u32), Error> {
+    let (mut nil, mut zero, mut bound) = (0, 0, 0);
+    let mut check = |slot: u32, mask: u64| -> Result<(), Error> {
+        match slots.get(slot as usize) {
+            Some(Slot::Buffer { buffer, offset, .. }) => {
+                let at = buffer.gpu_address().wrapping_add(*offset);
+                if words && mask > 3 && at & mask != 0 && at & 3 == 0 {
+                    bound |= 1 << slot;
+                } else {
+                    check_alignment(slot, mask, buffer, *offset)?;
+                }
+            }
+            Some(Slot::Bytes(..)) => {}
+            Some(Slot::Empty) | None => nil = core.ring.nil(core)?,
+        }
+        Ok(())
+    };
+    // A slot of set 0's, a storage view's pushed bind offset or a uniform view's mask: its
+    // address is checked as a pushed one's, and nothing bound there is a null descriptor.
+    let set0 = |slot: u32| matches!(slots.get(slot as usize), Some(Slot::Buffer { .. }));
+    for field in &interface.fields {
+        match field.value {
+            FieldValue::BufferAddress { slot, mask } => check(slot, mask)?,
+            FieldValue::BindOffset { slot, mask } if set0(slot) => check(slot, mask)?,
+            FieldValue::ZeroAddress => zero = core.ring.zero(core)?,
+            _ => {}
+        }
+    }
+    for &(slot, mask) in &interface.uniform_masks {
+        if set0(slot) {
+            check(slot, mask)?;
+        }
+    }
+    Ok(((nil, zero), bound))
+}
+
+/// The length of `set_bytes` data, which a shader reaches as it reaches a buffer argument's bytes:
+/// at most [`MAX_BUFFER_LENGTH`](crate::MAX_BUFFER_LENGTH), so it fits a `u32`.
+///
+/// Err: [`Refusal::BufferTooLong`].
+pub(crate) fn bytes_length(bytes: &[u8]) -> Result<u32, Error> {
+    let length = bytes.len() as u64;
+    match u32::try_from(length) {
+        Ok(length) if u64::from(length) <= crate::MAX_BUFFER_LENGTH => Ok(length),
+        _ => Err(Error::Refused(Refusal::BufferTooLong {
+            length,
+            max: crate::MAX_BUFFER_LENGTH,
+        })),
+    }
+}
+
+/// A slot's [`FieldValue::BufferBounds`] for a buffer of `length` bytes bound at `offset`: the
+/// bytes before the bind offset, then the length, each a `u32`. No buffer is longer than
+/// `MAX_BUFFER_LENGTH`, 2 GiB, so both fit.
+pub(crate) fn bounds(length: u64, offset: u64) -> [u8; 8] {
+    let word = |v: u64| u32::try_from(v).unwrap_or(u32::MAX).to_le_bytes();
+    let mut bytes = [0; 8];
+    bytes[..4].copy_from_slice(&word(offset));
+    bytes[4..].copy_from_slice(&word(length));
+    bytes
+}
+
+/// A compute encoder's argument tables: buffer slots, textures and samplers.
+type Bound<'a> = (
+    &'a [Slot],
+    &'a [Option<Lent<Texture>>],
+    &'a [Option<Lent<SamplerState>>],
+);
+
+impl Parameters {
+    /// Fills the push window and the ring block of one launch of `kernel` with `bound`, the
+    /// encoder's argument tables, whose regions are `region`, the `DispatchRegion` push field's
+    /// bytes, and `stage_in`, the `StageInRegion` field's where the encoder set a region (a
+    /// kernel that reads it has one: the dispatch checked first), and whose state gave its
+    /// numbered samplers `sampler_ids`. Only a kernel that reads the stage-in region copies it.
+    /// The block's address is written by [`Building::record_dispatch`] once the block is in the
+    /// ring. A buffer argument bound to nothing takes `nil`, the nil buffer's address, and bounds
+    /// of 0 and 0; the zero range's address is `zero`.
+    ///
+    /// Every buffer address is a multiple of the alignment the module takes it to have, which the
+    /// dispatch checked first ([`check_alignments`], which gave `nil`).
+    fn fill(
+        &mut self,
+        kernel: &Kernel,
+        (bound, (nil, zero), align): (Bound<'_>, (u64, u64), Bases),
+        sampler_ids: &[u32],
+        (region, stage_in, arena): (&[u8; 32], Option<&[u8; 32]>, u64),
+    ) {
+        let (slots, textures, samplers) = bound;
+        let interface: &Interface = &kernel.interface;
+        self.push.clear();
+        self.push
+            .resize(interface.push_len.next_multiple_of(4) as usize, 0);
+        self.block.clear();
+        self.block.resize(interface.block_len as usize, 0);
+        self.views.clear();
+        self.views.extend(
+            (interface.views.iter()).map(|&(slot, uniform)| view(slots, slot, align, uniform).0),
+        );
+        for field in &interface.fields {
+            let (bytes, at) = match field.place {
+                Place::Push(offset) => (&mut self.push, offset as usize),
+                Place::Block(offset) => (&mut self.block, offset as usize),
+            };
+            match field.value {
+                FieldValue::BufferAddress { slot, .. } => {
+                    let address = match slots.get(slot as usize) {
+                        Some(Slot::Buffer { buffer, offset, .. }) => {
+                            buffer.gpu_address().wrapping_add(*offset)
+                        }
+                        Some(Slot::Bytes(placed, ..)) => placed.address,
+                        Some(Slot::Empty) | None => nil,
+                    };
+                    let word = address_word(address);
+                    bytes[at..at + 8].copy_from_slice(&word.to_le_bytes());
+                }
+                // A storage view's: a uniform view pushes no word.
+                FieldValue::BindOffset { slot, .. } => {
+                    let word = view(slots, slot, align, false).1;
+                    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                FieldValue::BufferBounds(slot) => {
+                    let bounds = match slots.get(slot as usize) {
+                        Some(Slot::Buffer { buffer, offset, .. }) => {
+                            bounds(buffer.length(), *offset)
+                        }
+                        Some(Slot::Bytes(_, length, _)) => {
+                            bounds(align.copy_bound(u64::from(*length)), 0)
+                        }
+                        Some(Slot::Empty) | None => [0; 8],
+                    };
+                    bytes[at..at + 8].copy_from_slice(&bounds);
+                }
+                FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
+                FieldValue::TextureId(slot) => {
+                    let id = match textures.get(slot as usize) {
+                        Some(Some(texture)) => texture.gpu_resource_id().to_bits(),
+                        _ => 0,
+                    };
+                    bytes[at..at + 8].copy_from_slice(&id.to_le_bytes());
+                }
+                FieldValue::SamplerId(slot) => {
+                    let id = match samplers.get(slot as usize) {
+                        Some(Some(sampler)) => sampler.gpu_resource_id().to_bits(),
+                        _ => 0,
+                    };
+                    bytes[at..at + 8].copy_from_slice(&id.to_le_bytes());
+                }
+                FieldValue::IntegerChannels(slot) => {
+                    let word = match textures.get(slot as usize) {
+                        Some(Some(texture)) => {
+                            integer_channels_word(texture.descriptor().pixel_format)
+                        }
+                        _ => 0,
+                    };
+                    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                // A texture of no bicubic treatment was refused at the dispatch's checks.
+                FieldValue::BicubicTexels(slot) => {
+                    let word = match textures.get(slot as usize) {
+                        Some(Some(texture)) => {
+                            texture.bicubic_texels().unwrap_or(BICUBIC_TEXELS_UNBOUND)
+                        }
+                        _ => BICUBIC_TEXELS_UNBOUND,
+                    };
+                    bytes[at..at + 4].copy_from_slice(&word.to_le_bytes());
+                }
+                FieldValue::TextureLevels(slot) => {
+                    let count = match textures.get(slot as usize) {
+                        Some(Some(texture)) => texture.level_count(),
+                        _ => 0,
+                    };
+                    bytes[at..at + 4].copy_from_slice(&count.to_le_bytes());
+                }
+                // A texture of several levels holds its run: the dispatch's checks took it.
+                FieldValue::TextureLevelBase(slot) => {
+                    let first = match textures.get(slot as usize) {
+                        Some(Some(texture)) => texture.level_base(),
+                        _ => 0,
+                    };
+                    bytes[at..at + 4].copy_from_slice(&first.to_le_bytes());
+                }
+                FieldValue::ConstexprSampler(place) => {
+                    let index = sampler_ids.get(place).copied().unwrap_or(0);
+                    bytes[at..at + 4].copy_from_slice(&index.to_le_bytes());
+                }
+                FieldValue::DispatchRegion => bytes[at..at + 32].copy_from_slice(region),
+                FieldValue::PrivateArena => bytes[at..at + 8].copy_from_slice(&arena.to_le_bytes()),
+                FieldValue::StageInRegion => {
+                    if let Some(stage_in) = stage_in {
+                        bytes[at..at + 32].copy_from_slice(stage_in);
+                    }
+                }
+                FieldValue::StageInStride(slot) => {
+                    let stride = slots.get(slot as usize).map_or(0, Slot::stride);
+                    bytes[at..at + 4].copy_from_slice(&stride.to_le_bytes());
+                }
+                // A compute content has none of these (`pipeline::interface`).
+                FieldValue::Word(_)
+                | FieldValue::VertexStride(_)
+                | FieldValue::TessellationFactors
+                | FieldValue::PatchIndices
+                | FieldValue::ControlPointIndices
+                | FieldValue::AlphaTestReference
+                | FieldValue::FetchedColor(_)
+                | FieldValue::FetchedPlane(_)
+                | FieldValue::RenderTargetArrayLength
+                | FieldValue::ViewportCount
+                | FieldValue::DepthRangeFold
+                | FieldValue::IndirectRange
+                | FieldValue::IndirectSequence
+                | FieldValue::IndirectBase
+                | FieldValue::GroupCounts => {}
+            }
+        }
+        self.block_address = (interface.block_len > 0).then_some(interface.block_address);
+    }
+}
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+impl ComputeCommandEncoder {
+    /// The push bytes the encoder's last dispatch filled, which `tests::bicubic` reads its
+    /// fields' words from.
+    pub(crate) fn pushed(&self) -> &[u8] {
+        &self.parameters.push
+    }
+
+    /// The parameter block's bytes the encoder's last dispatch filled, which `tests::bicubic`
+    /// reads the words of its fields past the push window from.
+    pub(crate) fn blocked(&self) -> &[u8] {
+        &self.parameters.block
+    }
+
+    /// Whether the encoder holds the facts its last dispatch found for its next one: it does where
+    /// each setter since set the value it replaced, which `tests::push_window` reads.
+    pub(crate) fn facts_held(&self) -> bool {
+        self.facts.aligned
+    }
+}
+
+/// A dispatch's parameters: the push window's bytes, the ring block's with where its address
+/// goes in the window, and the descriptors of set 0's bindings (`crate::bound`).
+#[derive(Default)]
+struct Parameters {
+    push: Vec<u8>,
+    block: Vec<u8>,
+    block_address: Option<u32>,
+    views: Vec<Descriptor>,
+}
+
+/// The descriptor of buffer slot `slot` of `slots` as a storage buffer of set 0 (`crate::bound`),
+/// and the slot's bind offset word, the bytes from the descriptor's first byte to the slot's
+/// address, for a device whose buffer base alignment (`DeviceProfile::buffer_base_alignment`, a
+/// power of two) is `align`:
+///
+/// - a buffer: the `VkBuffer` shaders reach it through, from its first byte there rounded down
+///   to `align`, through its last byte, with its first byte's distance from that start plus the
+///   bind offset. A buffer's first byte in that `VkBuffer` is where the placement put it, which
+///   may be any byte of a buffer over memory the consumer brought; every `VkBuffer` of the device
+///   starts at a multiple of 16 in the Metal address space (its memory requirements' alignment
+///   on every lab driver: 16, 64 or 256), so the descriptor's bytes are congruent to their Metal
+///   addresses modulo 16, as a view's `uvec4` and `uvec2` units take them. Every other placement
+///   keeps the start on `align` by construction, so the descriptor's first byte is the buffer's
+///   own: a buffer placed as `Device::heap_buffer_size_and_align` answers starts at a multiple of
+///   256 of its block (`HEAP_BUFFER_ALIGNMENT`, no less than any device's `align`), and a block at
+///   a multiple of 64 KiB of its allocation (`Device::take_block`). Only a buffer at another byte
+///   of memory the consumer brought (a no-copy buffer) has bytes before it in its descriptor, up
+///   to `align - 1`, that memory's own. Past its end the device's
+///   `robustStorageBufferAccessSizeAlignment` rounds the range up (up to 3 bytes past a length
+///   off 4 where it is 4): the block's bytes past the buffer, padding before the next buffer at a
+///   multiple of 256 that no zeroing of the buffer reaches, which hold zero or the same device's
+///   earlier bytes (a device's blocks are ranges of its own allocations), never another device's;
+/// - a `set_bytes` copy: its bytes, from its own first byte, whose device address is a multiple
+///   of `align` and whose offset in the ring's buffer is a multiple of the device's
+///   `minStorageBufferOffsetAlignment` (`crate::ring`), through its bound ([`Bases::copy_bound`]),
+///   with 0. The bytes past its end up to the bound are the copy's tail, which the ring zeroes
+///   ([`crate::ring::Writes::write_constant`]): the copy's own, zero until a kernel writes them,
+///   never an earlier command buffer's;
+/// - nothing bound, or a buffer or a copy of no bytes: a null descriptor, with 0.
+///
+/// A uniform view (`uniform`, `DeviceProfile::binds_constant_buffers`) starts at the slot's
+/// address, with no word: a buffer's descriptor runs from its bind address through its last byte
+/// (a null descriptor where the bind offset is at or past its end), and a `set_bytes` copy's is as
+/// above, through its bound, at the uniform base alignment
+/// (`DeviceProfile::uniform_base_alignment`, at most
+/// `metal2vulkan::device::CONSTANT_COPY_ALIGNMENT`), its tail zeroed past its bound up to the next
+/// multiple of the device's `robustUniformBufferAccessSizeAlignment`
+/// ([`crate::ring::Writes::write_constant`]). A buffer bound at an address off that alignment,
+/// whose range from there would pass `maxUniformBufferRange`, or that lies in memory of a length
+/// off that alignment runs the variant that reaches it through a storage view
+/// ([`storage_constants`]).
+fn view(slots: &[Slot], slot: u32, bases: Bases, uniform: bool) -> (Descriptor, u32) {
+    let align = match uniform {
+        true => bases.uniform,
+        false => bases.storage,
+    };
+    match slots.get(slot as usize) {
+        Some(Slot::Buffer { buffer, offset, .. }) if uniform => {
+            match buffer
+                .length()
+                .checked_sub(*offset)
+                .filter(|&range| range > 0)
+            {
+                Some(range) => {
+                    let (reached, at) = buffer.device_range();
+                    debug_assert!((at + offset) % align == 0);
+                    ((reached, at + offset, range, true), 0)
+                }
+                None => (null(true), 0),
+            }
+        }
+        Some(Slot::Buffer { buffer, offset, .. }) if buffer.length() > 0 => {
+            let (reached, at) = buffer.device_range();
+            let start = at & !(align - 1);
+            let ahead = at - start;
+            // A buffer is at most 2 GiB long, and its bind offset within it.
+            let word = u32::try_from(ahead + offset).unwrap_or(u32::MAX);
+            ((reached, start, ahead + buffer.length(), uniform), word)
+        }
+        Some(Slot::Bytes(placed, length, _)) if *length > 0 => {
+            debug_assert!(placed.address % align == 0);
+            let bound = bases.copy_bound(u64::from(*length));
+            ((placed.buffer, placed.offset, bound, uniform), 0)
+        }
+        _ => (null(uniform), 0),
+    }
+}
+
+/// The alignments and limits a dispatch's set-0 descriptors are made at ([`view`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Bases {
+    /// The buffer base alignment (`DeviceProfile::buffer_base_alignment`), the ring's.
+    pub(crate) storage: u64,
+    /// The uniform base alignment (`DeviceProfile::uniform_base_alignment`).
+    pub(crate) uniform: u64,
+    /// `maxUniformBufferRange`.
+    pub(crate) range: u64,
+    /// `robustUniformBufferAccessSizeAlignment`, at least 1.
+    pub(crate) granule: u64,
+    /// What a `set_bytes` copy's bound is a multiple of (`crate::ring::copy_unit`).
+    pub(crate) unit: u64,
+}
+
+impl Bases {
+    pub(crate) fn of(core: &Core) -> Bases {
+        let profile = core.translator.profile();
+        let limits = profile.limits();
+        Bases {
+            storage: core.ring.align(),
+            uniform: profile.uniform_base_alignment(),
+            range: u64::from(limits.max_uniform_buffer_range),
+            granule: limits.robust_uniform_buffer_access_size_alignment.max(1),
+            unit: crate::ring::copy_unit(core),
+        }
+    }
+
+    /// The bound of a `set_bytes` copy of `length` bytes: its length rounded up to a multiple of
+    /// the copy unit (`crate::ring::copy_unit`), the range of each view of it ([`view`]) and what
+    /// a kernel at its address checks it against (`FieldValue::BufferBounds`). The ring zeroes the
+    /// copy's tail up to it ([`crate::ring::Writes::write_constant`]).
+    pub(crate) fn copy_bound(self, length: u64) -> u64 {
+        length.next_multiple_of(self.unit)
+    }
+
+    /// A uniform view holds a `set_bytes` copy of `length` bytes: its bound rounded up to the
+    /// device's `robustUniformBufferAccessSizeAlignment`, to which the ring zeroes its tail, is
+    /// within `maxUniformBufferRange` and a ring chunk. A dispatch reaches a copy no uniform view
+    /// holds through a storage view ([`storage_constants`]).
+    fn holds_copy(self, length: u64) -> bool {
+        self.copy_bound(length).next_multiple_of(self.granule) <= self.range.min(CHUNK)
+    }
+
+    /// A `set_bytes` copy of `length` bytes into a slot that held a copy of `held` bytes changes
+    /// the dispatch's facts where a uniform view holds one of the two and not the other
+    /// ([`holds_copy`](Self::holds_copy)): the next dispatch decides its storage views again.
+    pub(crate) fn copy_changes_facts(self, held: u32, length: u64) -> bool {
+        self.holds_copy(u64::from(held)) != self.holds_copy(length)
+    }
+}
+
+/// The slots `interface` reaches through uniform views (`DeviceProfile::binds_constant_buffers`)
+/// that `slots` binds where no uniform view holds them, bit `i` slot `i`: a buffer bound at an
+/// address that is not a multiple of the uniform base alignment, at which no uniform descriptor
+/// starts, whose range from its bind address passes `maxUniformBufferRange`, or that lies in
+/// memory whose length is not a multiple of `metal2vulkan::device::CONSTANT_COPY_ALIGNMENT`
+/// ([`BufferObject::unpadded`]); a `set_bytes` copy whose bound ([`Bases::copy_bound`]) rounded up
+/// to the device's `robustUniformBufferAccessSizeAlignment` passes that range or a ring chunk.
+/// Their dispatch runs the variant that reaches them through storage views
+/// (`LoweringInputs::storage_constant_buffers`).
+fn storage_constants(slots: &[Slot], interface: &Interface, bases: Bases) -> u32 {
+    let mut mask = 0;
+    for &(slot, uniform) in &interface.views {
+        let held = !uniform
+            || match slots.get(slot as usize) {
+                Some(Slot::Buffer { buffer, offset, .. }) if buffer.length() > *offset => {
+                    let (_, at) = buffer.device_range();
+                    (at + offset) & (bases.uniform - 1) == 0
+                        && buffer.length() - offset <= bases.range
+                        && !buffer.unpadded()
+                }
+                Some(Slot::Bytes(_, length, _)) => bases.holds_copy(u64::from(*length)),
+                _ => true,
+            };
+        if !held {
+            mask |= 1 << slot;
+        }
+    }
+    mask
+}
+
+impl Drop for ComputeCommandEncoder {
+    fn drop(&mut self) {
+        self.end();
+    }
+}
+
+/// The union of two declared accesses.
+pub(crate) fn merge(a: Access, b: Access) -> Access {
+    match (a.reads() || b.reads(), a.writes() || b.writes()) {
+        (true, true) => Access::ReadWrite,
+        (false, true) => Access::Write,
+        _ => Access::Read,
+    }
+}
+
+/// A `use_resource` declaration, by resource id: its own and its id in the hazard sets; its
+/// access; the texture, where the resource is one; and the memory of the buffer, where it is one,
+/// as the copies over buffers track it (`crate::over`).
+pub(crate) type Declared = (
+    [u32; 2],
+    Access,
+    Option<Lent<Texture>>,
+    Option<Span>,
+    Option<Arc<Placement>>,
+);
+
+/// What a dispatch touches besides its pipeline's own facts.
+pub(crate) struct Accesses<'a> {
+    slots: &'a [Slot],
+    textures: &'a [Option<Lent<Texture>>],
+    declared: &'a [Declared],
+    /// An indirect dispatch's buffer: its ids in the hazard sets and its memory.
+    indirect: Option<([u32; 2], Span)>,
+}
+
+impl Accesses<'_> {
+    /// Each resource the dispatch of a kernel of `interface` touches, with its access, by its id
+    /// in the hazard sets ([`Buffer::tracked_id`], [`Texture::tracked_id`]: a heap's resources
+    /// take the heap's) and its own as bytes ([`Buffer::id`], [`Texture::hazard_id`]), the two
+    /// equal but for a resource that takes a shared id.
+    pub(crate) fn each<'b>(
+        &'b self,
+        interface: &'b Interface,
+    ) -> impl Iterator<Item = ([u32; 2], Access)> + 'b {
+        let slots = interface.buffers.iter().filter_map(move |&(slot, access)| {
+            match self.slots.get(slot as usize) {
+                Some(Slot::Buffer { buffer, .. }) => {
+                    Some(([buffer.tracked_id(), buffer.id()], access))
+                }
+                _ => None,
+            }
+        });
+        let textures = interface
+            .textures
+            .iter()
+            .filter_map(move |&(slot, access)| {
+                let texture = self.textures.get(slot as usize)?.as_ref()?;
+                Some(([texture.tracked_id(), texture.hazard_id()], access))
+            });
+        slots
+            .chain(textures)
+            .chain(
+                self.declared
+                    .iter()
+                    .map(move |&([own, tracked], access, ..)| ([tracked, own], access)),
+            )
+            .chain((self.indirect).map(|([own, tracked], _)| ([tracked, own], Access::Read)))
+    }
+
+    /// Each resource the dispatch of a kernel of `interface` reaches, as the copies over buffers
+    /// read it (`crate::over`), in [`each`](Self::each)'s order: the buffers among them where
+    /// `buffers`, and every texture; with `written`, those it writes alone.
+    pub(crate) fn overs<'b>(
+        &'b self,
+        interface: &'b Interface,
+        buffers: bool,
+        written: bool,
+    ) -> impl Iterator<Item = (Reached<'b>, Access)> + 'b {
+        let kept = move |access: Access| !written || access.writes();
+        let slots = (interface.buffers.iter())
+            .filter(move |&&(_, access)| buffers && kept(access))
+            .filter_map(move |&(slot, access)| match self.slots.get(slot as usize) {
+                Some(Slot::Buffer { buffer, .. }) => Some((Reached::Buffer(buffer.span()), access)),
+                _ => None,
+            });
+        let textures = (interface.textures.iter())
+            .filter(move |&&(_, access)| kept(access))
+            .filter_map(move |&(slot, access)| {
+                let texture = self.textures.get(slot as usize)?.as_deref()?;
+                Some((Reached::Texture(texture), access))
+            });
+        let declared = (self.declared.iter())
+            .filter(move |(_, access, texture, ..)| (buffers || texture.is_some()) && kept(*access))
+            .filter_map(|(_, access, texture, span, _)| match (texture, span) {
+                (Some(texture), _) => Some((Reached::Texture(texture), *access)),
+                (None, span) => span.map(|span| (Reached::Buffer(span), *access)),
+            });
+        let indirect = (self.indirect)
+            .filter(|_| buffers && !written)
+            .map(|(_, span)| (Reached::Buffer(span), Access::Read));
+        slots.chain(textures).chain(declared).chain(indirect)
+    }
+
+    /// Each heap placement the dispatch of a kernel of `interface` touches through its slots and
+    /// declarations, with its access: `None` for a resource in no heap (`crate::alias`).
+    pub(crate) fn places<'b>(
+        &'b self,
+        interface: &'b Interface,
+    ) -> impl Iterator<Item = (Option<&'b Arc<Placement>>, Access)> + 'b {
+        let slots = (interface.buffers.iter()).filter_map(move |&(slot, access)| {
+            match self.slots.get(slot as usize) {
+                Some(Slot::Buffer { buffer, .. }) => {
+                    Some((BufferObject::object(&**buffer).placement(), access))
+                }
+                _ => None,
+            }
+        });
+        let textures = (interface.textures.iter()).filter_map(move |&(slot, access)| {
+            let texture = self.textures.get(slot as usize)?.as_deref()?;
+            Some((TextureObject::object(texture).placement(), access))
+        });
+        let declared =
+            (self.declared.iter()).map(|(_, access, .., place)| (place.as_ref(), *access));
+        slots.chain(textures).chain(declared)
+    }
+}
+
+/// What a dispatch depends on in the hazard sets, where Metal orders it after what they hold.
+#[derive(Default)]
+struct Depends {
+    /// It reads or writes a resource written, by the resource's own id.
+    write: bool,
+    /// It writes a resource only read, by the resource's own id.
+    read: bool,
+    /// It conflicts through a shared id alone ([`HeapId`](crate::hazard::HeapId)): a heap's
+    /// resources, or an exported surface's, whose own ids find no dependency.
+    shared: bool,
+}
+
+impl Depends {
+    fn any(&self) -> bool {
+        self.write || self.read || self.shared
+    }
+}
+
+impl Building {
+    /// Places a dispatch's barrier where it needs one, and adds what it touches to the sets.
+    /// True where the dispatch writes.
+    ///
+    /// The barrier, one whatever its causes, is counted in one bucket of
+    /// [`Metrics::dispatch_hazard_barriers`](crate::Metrics::dispatch_hazard_barriers): the
+    /// dispatch's own dependency on a write or on a read where it has one, and otherwise the first
+    /// of its other causes in the buckets' order.
+    fn dispatch_hazards(
+        &mut self,
+        serial: bool,
+        interface: &Interface,
+        accesses: &Accesses<'_>,
+    ) -> Result<bool, Error> {
+        let indirect = accesses.indirect.is_some();
+        let reach = Reach::Dispatches { indirect };
+        let command = self.current_command()?;
+        let owed = self.owed();
+        // In either kind of encoder: the barriers since a write may have left indirect argument
+        // reads out.
+        let args = indirect && self.args_unordered();
+        let hazards = self.hazards();
+        // Metal orders the dispatch after what the sets hold in a serial encoder, and after what
+        // an owed barrier orders in either kind.
+        let ordered = serial || owed.is_some();
+        let mut depends = Depends::default();
+        let mut writes = false;
+        for ([tracked, own], access) in accesses.each(interface).filter(|_| ordered) {
+            writes |= access.writes();
+            let Some(on) = hazards.dependency(tracked, access) else {
+                continue;
+            };
+            let on = match own == tracked {
+                true => Some(on),
+                false => hazards.own_dependency(own, access),
+            };
+            match on {
+                Some(Dependency::Write) => depends.write = true,
+                Some(Dependency::Read) => depends.read = true,
+                None => depends.shared = true,
+            }
+        }
+        // A read through an address outside every resource may have been of anything: it orders
+        // after every write before it and before every write after it.
+        let unbound = ordered
+            && ((interface.reads_unbound && hazards.wrote())
+                || (interface.writes_unbound && hazards.touched())
+                || (writes && hazards.read_wild()));
+        let conflict = serial && (depends.any() || unbound);
+        if owed.is_some() || conflict || args {
+            let cause = if depends.write {
+                Metric::DispatchAfterWriteBarriers
+            } else if depends.read {
+                Metric::DispatchWriteAfterReadBarriers
+            } else if owed == Some(Owed::EncoderEnd) {
+                Metric::DispatchEncoderEndBarriers
+            } else if owed == Some(Owed::PassEnd) {
+                Metric::DispatchPassEndBarriers
+            } else if args {
+                Metric::DispatchIndirectBarriers
+            } else if unbound || owed == Some(Owed::Unbound) {
+                Metric::DispatchUnboundBarriers
+            } else if owed == Some(Owed::ArenaPiece) {
+                Metric::DispatchArenaPieceBarriers
+            } else if depends.shared {
+                Metric::DispatchHeapBarriers
+            } else {
+                Metric::DispatchOtherBarriers
+            };
+            self.barrier(command, reach, cause);
+            self.hazards().clear();
+        }
+        Ok(self.mark_dispatch(interface, accesses))
+    }
+
+    /// Adds what a dispatch of a kernel of `interface` touches to the hazard sets. True where it
+    /// writes.
+    fn mark_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) -> bool {
+        let hazards = self.hazards();
+        let mut wrote = false;
+        for ([tracked, own], access) in accesses.each(interface) {
+            hazards.mark(tracked, access);
+            if own != tracked {
+                hazards.mark_own(own, access);
+            }
+            wrote |= access.writes();
+        }
+        if interface.reads_unbound {
+            hazards.mark_wild_read();
+        }
+        if interface.writes_unbound {
+            hazards.mark_wild_write();
+            wrote = true;
+        }
+        if wrote {
+            self.wrote();
+            self.unseen_dispatch(interface, accesses);
+            // Only buffer writes (bound buffer slots, declared buffer resources, or unbound BDA
+            // stores) can race with subsequent BDA vertex reads on Qualcomm proprietary drivers.
+            // Texture-only compute passes (e.g. CoreAnimation blur/backdrop/compositing) do not
+            // need a full vkQueueWaitIdle drain.
+            let wrote_buffer = interface.writes_unbound
+                || interface.buffers.iter().any(|&(slot, access)| {
+                    access.writes()
+                        && matches!(accesses.slots.get(slot as usize), Some(Slot::Buffer { .. }))
+                })
+                || accesses
+                    .declared
+                    .iter()
+                    .any(|(_, access, texture, ..)| access.writes() && texture.is_none());
+            if wrote_buffer {
+                self.note_compute_write();
+            }
+        }
+        wrote
+    }
+
+    /// Keeps what a dispatch of a kernel of `interface` writes for the next render pass's first
+    /// barrier (`crate::unseen`): the textures at its slots by name, and anything else, a resource
+    /// declared beside them or one reached through an address among it, as memory.
+    fn unseen_dispatch(&mut self, interface: &Interface, accesses: &Accesses<'_>) {
+        let memory = interface.writes_unbound
+            || (interface.buffers.iter()).any(|(_, access)| access.writes())
+            || (accesses.declared.iter()).any(|(_, access, ..)| access.writes());
+        if memory {
+            self.unseen.memory();
+            return;
+        }
+        for &(slot, _) in interface.textures.iter().filter(|(_, a)| a.writes()) {
+            let Some(Some(texture)) = accesses.textures.get(slot as usize) else {
+                continue;
+            };
+            match texture.bytes_alone() {
+                Some(placed) => self.unseen.texture(texture.hazard_id(), placed),
+                None => self.unseen.memory(),
+            }
+        }
+    }
+
+    /// Binds `pipeline` where it is not bound, and set 2 where `planes` (its layout's, the
+    /// second-plane array) and the command buffer has not, writes the parameters' ring block and
+    /// its address, pushes the window, and records the dispatch, on `core`, the recording's
+    /// device.
+    fn record_dispatch(
+        &mut self,
+        core: &Core,
+        (pipeline, planes): (vk::Pipeline, bool),
+        parameters: &mut Parameters,
+        launch: &Launch<'_>,
+    ) -> Result<(), Error> {
+        let device = &core.device;
+        if let Some(at) = parameters.block_address {
+            let address = self.write_ring(&parameters.block)?;
+            let at = at as usize;
+            parameters.push[at..at + 8].copy_from_slice(&address.to_le_bytes());
+        }
+        let push = &parameters.push[..];
+        debug_assert!(push.len() <= core.translator.profile().push_window() as usize);
+        let command = self.command(Reach::Dispatches {
+            indirect: matches!(launch, Launch::Indirect(..)),
+        })?;
+        // SAFETY: the command buffer is the current segment's, recording outside any render pass;
+        // the pipeline is the device's, of its layout, and the window lies in the layout's one
+        // push range, of `PUSH_STAGES`; every buffer a view names is bound in the encoder's slots,
+        // which the command buffer keeps, or is the ring's.
+        unsafe {
+            self.bind_compute(core, command, pipeline);
+            if planes {
+                self.bind_planes(core, command, vk::PipelineBindPoint::COMPUTE)?;
+            }
+            match parameters.views.is_empty() {
+                true => self.count(Metric::AddressDispatches),
+                false => self.bind_views(core, command, &parameters.views)?,
+            }
+            if !push.is_empty() && self.push_needed(push) {
+                device.cmd_push_constants(command, core.layout, PUSH_STAGES, 0, push);
+            }
+            if let Some(trace) = self.pass_trace() {
+                trace.dispatch(
+                    device,
+                    command,
+                    match *launch {
+                        Launch::Direct(groups) => Some(groups),
+                        Launch::Indirect(..) => None,
+                    },
+                );
+            }
+            match *launch {
+                Launch::Direct(groups) => {
+                    device.cmd_dispatch(command, groups[0], groups[1], groups[2]);
+                }
+                Launch::Indirect(buffer, offset) => {
+                    let (reached, at) = buffer.device_range();
+                    device.cmd_dispatch_indirect(command, reached, at + offset);
+                }
+            }
+            if let Some(trace) = self.pass_trace() {
+                trace.end(device, command);
+            }
+        }
+        Ok(())
+    }
+}

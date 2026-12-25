@@ -1,0 +1,2179 @@
+//! What scripts/install-ctl.sh installed: the QEMU builds live in the data directory's
+//! `qemu/<build>`, each a whole install prefix (QEMU finds its data files relative to its
+//! binary), with `qemu/current` linking the newest, and `install.toml` beside them names the
+//! repository the install built from, its commit and the QEMU build. An update installs a new
+//! build beside the others and moves the link, so a running VM's binary is never written.
+//!
+//! The record is where the install's files are: an install into another data directory (an
+//! `XDG_DATA_HOME` of its own, as a scratch install has) records itself there, and leaves the
+//! user's record as it was. A reims-ctl before 2026-11-18 kept the record in the config
+//! directory, which such an install overwrote while its QEMU went elsewhere. A record there is
+//! still read where the data directory has none, and an install's record replaces it where it
+//! named a QEMU build of the same data directory ([`Install::save`]).
+//!
+//! `REIMS_CTL_QEMU` names a QEMU binary to use instead (a build tree's, such as `make qemu`'s
+//! `build/qemu/qemu-system-x86_64`); `qemu-img` is taken from beside it. A reims-ctl unpacked from
+//! a release archive (`.github/workflows/release.yml`), whose `bin/` is beside the archive's
+//! `qemu/`, runs that QEMU ([`packed_qemu`]); an install's reims-ctl, in cargo's bin, has none
+//! beside it.
+//!
+//! An operating system's package that installs that tree, as Reims OS's does, adds
+//! `packaged.toml` to its root, naming the command that updates the system's packages: such a
+//! reims-ctl builds no update of its own, and `update` names that command ([`packaged`]).
+
+use crate::host::Profile;
+use crate::paths;
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+
+/// The script that installs reims-ctl and its QEMU, by its path in the checkout, for the messages
+/// that send the user there: on Windows scripts\install.ps1, which runs scripts/install-ctl.sh in
+/// MSYS2's CLANG64 shell.
+pub const INSTALL_SCRIPT: &str = if cfg!(windows) {
+    r"scripts\install.ps1"
+} else {
+    "scripts/install-ctl.sh"
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Install {
+    /// The reims-vgpu checkout the install built from, which `update` pulls.
+    pub repo: PathBuf,
+    /// Its commit at the install.
+    #[serde(default)]
+    pub commit: String,
+    /// The QEMU build installed (a directory under the data directory's `qemu`).
+    #[serde(default)]
+    pub qemu: PathBuf,
+    #[serde(default)]
+    pub installed_at: String,
+    /// The bash that runs the install script on Windows, MSYS2's (`os::install_script`); empty
+    /// elsewhere, where `bash` is on PATH.
+    #[serde(default, skip_serializing_if = "is_empty")]
+    pub shell: PathBuf,
+}
+
+fn is_empty(p: &Path) -> bool {
+    p.as_os_str().is_empty()
+}
+
+impl Install {
+    /// The data directory's record, else, where it has none, an earlier reims-ctl's in the config
+    /// directory; `None` where neither is there. An error where one is there that this build
+    /// can't read, or can't read as the record: taken for none, the data directory's would give
+    /// the config directory's, an earlier install's, in its place, or no install at all.
+    pub fn load() -> Result<Option<Install>> {
+        for file in [paths::install_file(), paths::config_install_file()] {
+            match std::fs::read_to_string(&file) {
+                Ok(text) => {
+                    let read = toml::from_str(&text).map(Some);
+                    return read.with_context(|| format!("parse {}", file.display()));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e).with_context(|| format!("read {}", file.display())),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Writes the record into the data directory, over its file as it is, keeping what another
+    /// build of reims-ctl wrote there in its place and form ([`crate::record::text_over`]), and
+    /// refused, with the file left as it is, where this build can't read it or keep what it holds
+    /// ([`crate::record::Refused`]). The text goes into a file beside it, renamed over it, so a
+    /// write cut short leaves the record whole. Then it removes an earlier reims-ctl's record in
+    /// the config directory where that one named a QEMU build of this data directory: the same
+    /// install's, which this replaces. One of another data directory's install stays.
+    pub fn save(&self) -> Result<()> {
+        let file = paths::install_file();
+        std::fs::create_dir_all(file.parent().unwrap())?;
+        let old = crate::record::old_text(&file)?;
+        let text = crate::record::text_over(self, &file, old.as_deref(), &[])?;
+        crate::record::replace(&file, text.as_bytes())
+            .with_context(|| format!("write {}", file.display()))?;
+        let old = paths::config_install_file();
+        if let Ok(text) = std::fs::read_to_string(&old)
+            && let Ok(i) = toml::from_str::<Install>(&text)
+            && i.qemu.starts_with(paths::qemu_root())
+        {
+            let _ = std::fs::remove_file(&old);
+        }
+        Ok(())
+    }
+
+    /// Saves the record of an install whose last steps `then` runs (the arm64 VMs' firmware's
+    /// download, reims-util's install), naming its commit only once they are done: first without
+    /// it, so that where a step fails `update` finds no installed commit to call current
+    /// (`update::current`) and runs the install script again, which retries the step, where a
+    /// record naming the commit would have it answer "up to date" over the reims-util the failed
+    /// step left. Then with it.
+    pub fn save_around(mut self, then: impl FnOnce() -> Result<()>) -> Result<()> {
+        let commit = std::mem::take(&mut self.commit);
+        self.save()?;
+        then()?;
+        self.commit = commit;
+        self.save()
+    }
+}
+
+/// The QEMU binary for `profile`: `REIMS_CTL_QEMU`'s, else the release archive's this reims-ctl
+/// was unpacked from ([`packed_qemu`]), else the install's.
+pub fn qemu_binary(profile: Profile) -> Result<PathBuf> {
+    if let Some(p) = std::env::var_os("REIMS_CTL_QEMU") {
+        return Ok(paths::native(PathBuf::from(p)));
+    }
+    if let Some(p) = packed_qemu_here(profile) {
+        return Ok(p);
+    }
+    let bin = paths::qemu_root()
+        .join("current")
+        .join("bin")
+        .join(profile.qemu_binary());
+    if !bin.exists() {
+        bail!(
+            "QEMU is not installed ({} is missing): run {INSTALL_SCRIPT} in your reims-vgpu \
+             checkout, or set REIMS_CTL_QEMU to a qemu-system binary",
+            bin.display()
+        );
+    }
+    Ok(bin)
+}
+
+/// `binary` in the release archive the reims-ctl at `exe` was unpacked from, `qemu/bin/<binary>`
+/// beside the archive's `bin/reims-ctl`, where it is there.
+pub fn packed_qemu(exe: &Path, binary: &str) -> Option<PathBuf> {
+    let root = exe.parent()?.parent()?;
+    Some(root.join("qemu").join("bin").join(binary)).filter(|p| p.is_file())
+}
+
+/// [`packed_qemu`] of the running reims-ctl, for `profile`.
+fn packed_qemu_here(profile: Profile) -> Option<PathBuf> {
+    packed_qemu(&std::env::current_exe().ok()?, profile.qemu_binary())
+}
+
+/// The file an operating system's package adds at the root of the tree it installs, the release
+/// archive's (`bin/reims-ctl` beside `qemu/`), where that system's updates replace reims-ctl and
+/// its QEMU.
+pub const PACKAGED_FILE: &str = "packaged.toml";
+
+/// What [`PACKAGED_FILE`] holds: the update command, and nothing else, which it refuses.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Packaged {
+    /// The command that updates the system's packages, reims-ctl's among them, as a person runs
+    /// it: `sudo pacman -Syu`.
+    pub update: String,
+}
+
+impl Packaged {
+    /// What `update` says in place of an update.
+    pub fn note(&self) -> String {
+        format!(
+            "reims-ctl and its QEMU are packages of this system, whose updates replace them: run \
+             {} to update them",
+            self.update
+        )
+    }
+}
+
+/// The [`PACKAGED_FILE`] of the tree the reims-ctl at `exe` runs from, beside its `bin/`; None
+/// where there is none. An error where it is there and can't be read as one: an update of the
+/// reims-ctl's own would then replace a system's package.
+pub fn packaged(exe: &Path) -> Result<Option<Packaged>> {
+    let Some(root) = exe.parent().and_then(Path::parent) else {
+        return Ok(None);
+    };
+    let file = root.join(PACKAGED_FILE);
+    match std::fs::read_to_string(&file) {
+        Ok(text) => toml::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("parse {}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read {}", file.display())),
+    }
+}
+
+/// [`packaged`] of the running reims-ctl; None where its path can't be read.
+pub fn packaged_here() -> Result<Option<Packaged>> {
+    match std::env::current_exe() {
+        Ok(exe) => packaged(&exe),
+        Err(_) => Ok(None),
+    }
+}
+
+/// The QEMU binary for `profile`, or where it would be, for printing a command.
+pub fn qemu_binary_or_default(profile: Profile) -> PathBuf {
+    qemu_binary(profile).unwrap_or_else(|_| {
+        paths::qemu_root()
+            .join("current")
+            .join("bin")
+            .join(profile.qemu_binary())
+    })
+}
+
+/// `qemu-img`, beside the QEMU binary.
+pub fn qemu_img(profile: Profile) -> Result<PathBuf> {
+    let bin = qemu_binary(profile)?;
+    let img = bin.with_file_name(if cfg!(windows) {
+        "qemu-img.exe"
+    } else {
+        "qemu-img"
+    });
+    if !img.exists() {
+        bail!(
+            "{} is missing: reinstall with {INSTALL_SCRIPT}",
+            img.display()
+        );
+    }
+    Ok(img)
+}
+
+/// The audio backends `qemu` was built with (`-audiodev help`), cached per binary.
+pub fn audio_backends(qemu: &Path) -> Vec<String> {
+    backends(qemu, "-audiodev")
+}
+
+/// The display backends `qemu` was built with (`-display help`), cached per binary.
+pub fn display_backends(qemu: &Path) -> Vec<String> {
+    backends(qemu, "-display")
+}
+
+/// What `qemu <option> help` listed, by binary and option.
+type Lists = HashMap<(PathBuf, &'static str), Vec<String>>;
+
+/// What `qemu <option> help` lists, a name to a line.
+fn backends(qemu: &Path, option: &'static str) -> Vec<String> {
+    static CACHE: OnceLock<Mutex<Lists>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (qemu.to_path_buf(), option);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return v.clone();
+    }
+    let out = std::process::Command::new(qemu)
+        .args([option, "help"])
+        .output();
+    let list: Vec<String> = match out {
+        Ok(o) => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains(' ') && !l.ends_with(':'))
+            .map(String::from)
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    cache.lock().unwrap().insert(key, list.clone());
+    list
+}
+
+/// What `qemu -device NAME,help` answered, by binary and device.
+type Probes = HashMap<(PathBuf, &'static str), Option<bool>>;
+
+/// Whether `qemu` was built with the device `name` (`-device NAME,help` lists its properties,
+/// and fails for a device it does not have), cached per binary; None where it does not run.
+pub fn has_device(qemu: &Path, name: &'static str) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<Probes>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (qemu.to_path_buf(), name);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let has = std::process::Command::new(qemu)
+        .args(["-device", &format!("{name},help")])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .ok()
+        .map(|s| s.success());
+    cache.lock().unwrap().insert(key, has);
+    has
+}
+
+/// Whether `qemu`'s x86-64 CPUs have the property `name`, which `-device qemu64-x86_64-cpu,help`
+/// lists (every x86-64 CPU model has the same properties); None where QEMU does not run. A QEMU
+/// ends at its start on a `-cpu` property it does not know.
+pub fn cpu_has_property(qemu: &Path, name: &str) -> Option<bool> {
+    help_lists(qemu, "-device", "qemu64-x86_64-cpu", name)
+}
+
+/// Whether `qemu`'s object type `typename` has the property `name`, which `-object TYPE,help`
+/// lists: `whpx-accel`'s are the WHPX accelerator's, which `-accel whpx,NAME=VALUE` sets; None where
+/// QEMU does not run or has no such type. A QEMU ends at its start on an accelerator property it
+/// does not know.
+///
+/// A process asks once per type ([`help_lists`]), so a VM's start pays one more start of QEMU.
+/// Measured on the Windows host (an i7-8700B, 2026-12-07): `-object whpx-accel,help` took 140 ms
+/// (median of 15), and `reims-ctl command` 756 ms with `whpx-accel`'s probe against 625 ms without
+/// it (medians of 11, debug builds), 131 ms more.
+pub fn object_has_property(qemu: &Path, typename: &'static str, name: &str) -> Option<bool> {
+    help_lists(qemu, "-object", typename, name)
+}
+
+/// What `qemu OPTION TYPE,help` printed, by binary, its modification time, the option and the
+/// type; None where QEMU did not run or ended with an error.
+type HelpProbes = HashMap<
+    (
+        PathBuf,
+        Option<std::time::SystemTime>,
+        &'static str,
+        &'static str,
+    ),
+    Option<String>,
+>;
+
+/// Whether `qemu OPTION TYPE,help` lists the property `name` ([`lists_property`]): the
+/// properties QEMU's `-device` and `-object` print for a type. QEMU runs once per binary, its
+/// modification time (an update replaces it), option and type in a process, which asks about
+/// several properties of one type and starts several VMs; None where it does not run.
+fn help_lists(
+    qemu: &Path,
+    option: &'static str,
+    typename: &'static str,
+    name: &str,
+) -> Option<bool> {
+    static CACHE: OnceLock<Mutex<HelpProbes>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
+    let key = (qemu.to_path_buf(), mtime, option, typename);
+    let cached = cache.lock().unwrap().get(&key).cloned();
+    let out = cached.unwrap_or_else(|| {
+        let out = std::process::Command::new(qemu)
+            .args([option, &format!("{typename},help")])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
+        cache.lock().unwrap().insert(key, out.clone());
+        out
+    });
+    out.map(|o| lists_property(&o, name))
+}
+
+/// Whether `-device TYPE,help` or `-object TYPE,help`'s output lists the property `name`, on a line
+/// `  name=<type>`.
+fn lists_property(out: &str, name: &str) -> bool {
+    out.lines().any(|l| {
+        l.trim_start()
+            .strip_prefix(name)
+            .is_some_and(|r| r.starts_with("=<"))
+    })
+}
+
+/// What `qemu -smbios OPTION -version` answered, by binary, its modification time and the option.
+type SmbiosProbes = HashMap<(PathBuf, Option<std::time::SystemTime>, &'static str), bool>;
+
+/// Whether `qemu` takes `-smbios type=17`'s `memory_type`, the memory devices' SMBIOS Memory
+/// Type, which reims-vgpu's QEMU has since vendor/qemu's `0c91b471` ([`smbios_takes`]).
+pub fn smbios_takes_memory_type(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=17,memory_type=26")
+}
+
+/// Whether `qemu` takes `-smbios type=16`'s `error_correction`, the memory array's SMBIOS Memory
+/// Error Correction, which reims-vgpu's QEMU has since vendor/qemu's `d72b4ac3`
+/// ([`smbios_takes`]).
+pub fn smbios_takes_error_correction(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=16,error_correction=3")
+}
+
+/// Whether `qemu` takes `-smbios type=17`'s `slots` and `form_factor`, the memory array's empty
+/// slots and its devices' SMBIOS Form Factor, which reims-vgpu's QEMU has since vendor/qemu's
+/// `445170b5` ([`smbios_takes`]).
+pub fn smbios_takes_memory_slots(qemu: &Path) -> bool {
+    smbios_takes(qemu, "type=17,slots=4,form_factor=13")
+}
+
+/// Whether `qemu` takes `-smbios option`. A QEMU without it, upstream's or one built from an
+/// older tree (`REIMS_CTL_QEMU` names any), ends at its start on the option. QEMU takes its
+/// options in order, so it checks `-smbios` and exits with an error before `-version` prints and
+/// exits with 0. Cached per binary and option, by the binary's path and modification time; false
+/// where QEMU does not run.
+fn smbios_takes(qemu: &Path, option: &'static str) -> bool {
+    static CACHE: OnceLock<Mutex<SmbiosProbes>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let mtime = std::fs::metadata(qemu).and_then(|m| m.modified()).ok();
+    let key = (qemu.to_path_buf(), mtime, option);
+    if let Some(v) = cache.lock().unwrap().get(&key) {
+        return *v;
+    }
+    let takes = std::process::Command::new(qemu)
+        .args(["-smbios", option, "-version"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    cache.lock().unwrap().insert(key, takes);
+    takes
+}
+
+/// The audio backends that reach a host's sound server or device, in the order a VM that names
+/// none takes them ([`default_audio_backend`]).
+pub const HOST_SOUND: [&str; 3] = ["pipewire", "pa", "alsa"];
+
+/// The audio backend to use where the VM names none, decided at each start from what answers on
+/// `host` then ([`sound_answers`]), among `available`, the backends this QEMU was built with
+/// ([`audio_backends`]): PipeWire, then PulseAudio, then ALSA ([`HOST_SOUND`]), then DirectSound
+/// (Windows', which `crate::qemu::sound_routing` routes by Windows' devices), then SDL; else
+/// `none`, on which the guest's sound devices play and record silence. Where QEMU could not be
+/// asked (not installed yet), among the backends the installer's QEMU has on this host's OS.
+///
+/// A choice by what QEMU was built with alone killed the start of a QEMU with PulseAudio's on a
+/// host where no sound server runs: its `pa` exits at its start ("could not stat pidfile").
+/// Decided at each start, never stored at create, a VM made on a desktop still starts over ssh,
+/// and one made on a host with no sound gets it once a server runs there.
+pub fn default_audio_backend(available: &[String], host: &crate::os::SoundHost) -> String {
+    let usual: &[&str] = if cfg!(windows) {
+        &["dsound"]
+    } else {
+        &HOST_SOUND
+    };
+    let built = |w: &str| {
+        if available.is_empty() {
+            usual.contains(&w)
+        } else {
+            available.iter().any(|a| a == w)
+        }
+    };
+    ["pipewire", "pa", "alsa", "dsound", "sdl"]
+        .into_iter()
+        .find(|&w| built(w) && sound_answers(w, host))
+        .unwrap_or("none")
+        .into()
+}
+
+/// Whether `backend` reaches the host's sound on `host` now, as QEMU's audio backends find it at
+/// the audiodev's realize, where QEMU exits on a failure (vendor/qemu's audio/*.c, **read** from
+/// its code):
+/// - `pipewire` connects to `pipewire-0` in `XDG_RUNTIME_DIR` ("Failed to connect to PipeWire
+///   instance" where that fails). It answers where that connect succeeds: a socket left by a
+///   server that ended refuses it.
+/// - `pa` stats `pulse/pid` there ("could not stat pidfile"), then connects to the server's
+///   `pulse/native` ("could not connect to PulseAudio server"). It answers where that connect
+///   succeeds and then `pulse/pid` is there: the connect comes first, so that a server systemd
+///   holds the socket of is started before its pid file is looked for.
+/// - `alsa` opens no device there: each voice opens ALSA's `default` as it opens, the HDA
+///   codec's at QEMU's start, and a voice whose open fails is lost alone, QEMU running on. A
+///   guest whose output voice is lost so gets its output buffers back from virtio-snd only when
+///   it stops the stream (vendor/qemu's hw/audio/virtio-snd.c, `virtio_snd_pcm_flush`); what its
+///   audio does meanwhile is not measured. So it answers only where the host has a playback
+///   device this user may open (`SoundHost::may_open`), a `pcmC<card>D<device>p` node in
+///   `/dev/snd`: not in an ssh or service session of a user with no `audio` group, which the
+///   seat's ACL leaves out.
+/// - `sdl` reaches the host's sound through one of those three, and answers where one does.
+/// - Every other (`dsound`, `none`) answers.
+///
+/// A server that ends between this and QEMU's own connect gives QEMU's error, as a backend the VM
+/// names does.
+pub fn sound_answers(backend: &str, host: &crate::os::SoundHost) -> bool {
+    let at = |name: &str| host.runtime_dir.as_ref().map(|d| d.join(name));
+    let answers = |name: &str| at(name).is_some_and(|p| connects(&p));
+    match backend {
+        "pipewire" => answers("pipewire-0"),
+        "pa" => answers("pulse/native") && at("pulse/pid").is_some_and(|p| p.exists()),
+        "alsa" => alsa_playback(&host.alsa_dir, host.may_open),
+        "sdl" => HOST_SOUND.iter().any(|b| sound_answers(b, host)),
+        _ => true,
+    }
+}
+
+/// Whether a server answers on the Unix socket at `path`: a connect to it succeeds, and is closed
+/// at once. A socket that systemd holds for a server it starts on demand takes it, and starts the
+/// server.
+fn connects(path: &Path) -> bool {
+    crate::os::UnixStream::connect(path).is_ok()
+}
+
+/// Whether `dir`, ALSA's device nodes, holds a playback device, a `pcmC<card>D<device>p` node,
+/// that `may_open` says this user may open. The nodes are listed, never opened: an open would
+/// take the device.
+fn alsa_playback(dir: &Path, may_open: fn(&Path) -> bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|e| {
+        let name = e.file_name();
+        let name = name.to_string_lossy();
+        name.starts_with("pcmC") && name.ends_with('p') && may_open(&e.path())
+    })
+}
+
+/// `qemu --version`'s first line.
+pub fn qemu_version(qemu: &Path) -> Option<String> {
+    let o = std::process::Command::new(qemu)
+        .arg("--version")
+        .output()
+        .ok()?;
+    String::from_utf8_lossy(&o.stdout)
+        .lines()
+        .next()
+        .map(String::from)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A reims-ctl unpacked from a release archive finds the archive's QEMU, `qemu/bin` beside its
+    /// `bin`.
+    #[test]
+    fn an_unpacked_archive_s_qemu_is_found() {
+        let env = crate::testenv::Env::new("packed-qemu");
+        let root = env.root.join("reims-vgpu-2026-12-05.c5bc54c-linux-x86_64");
+        let exe = root.join("bin").join("reims-ctl");
+        let qemu = root.join("qemu").join("bin");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&qemu).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        for binary in ["qemu-system-x86_64", "qemu-system-aarch64.exe"] {
+            assert_eq!(packed_qemu(&exe, binary), None, "{binary} is not there yet");
+            std::fs::write(qemu.join(binary), "").unwrap();
+            assert_eq!(packed_qemu(&exe, binary), Some(qemu.join(binary)));
+        }
+    }
+
+    /// An install's reims-ctl, in cargo's bin, finds no archive's QEMU: its QEMU is the data
+    /// directory's `qemu/current`, which is no `qemu/bin` beside cargo's bin.
+    #[test]
+    fn an_install_s_reims_ctl_finds_no_packed_qemu() {
+        let env = crate::testenv::Env::new("installed-qemu");
+        let exe = env.root.join(".cargo").join("bin").join("reims-ctl");
+        let current = env
+            .root
+            .join("data")
+            .join("qemu")
+            .join("current")
+            .join("bin");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(&current).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        std::fs::write(current.join("qemu-system-x86_64"), "").unwrap();
+        assert_eq!(packed_qemu(&exe, "qemu-system-x86_64"), None);
+        // Nor does a binary at the file system's root, which has no directory above its own.
+        assert_eq!(
+            packed_qemu(Path::new("/reims-ctl"), "qemu-system-x86_64"),
+            None
+        );
+        // The tests' own binary, in cargo's target directory, has none beside it either.
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(
+            packed_qemu(&me, "qemu-system-x86_64"),
+            None,
+            "{}",
+            me.display()
+        );
+    }
+
+    /// A system's package of the archive's tree says so in packaged.toml at its root, which a
+    /// reims-ctl in its `bin` reads; an install's reims-ctl, in cargo's bin, and one with no
+    /// such file have none; and a file there that is not one, or holds more than the update
+    /// command, is an error, not taken for none.
+    #[test]
+    fn a_system_s_package_is_found_beside_its_tree() {
+        let env = crate::testenv::Env::new("packaged");
+        let root = env.root.join("opt").join("reims-vgpu");
+        let exe = root.join("bin").join("reims-ctl");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, "").unwrap();
+        assert_eq!(packaged(&exe).unwrap(), None);
+        std::fs::write(
+            root.join(PACKAGED_FILE),
+            "# Reims OS's reims-vgpu package\nupdate = \"sudo pacman -Syu\"\n",
+        )
+        .unwrap();
+        let p = packaged(&exe).unwrap().expect("the package's file");
+        assert_eq!(p.update, "sudo pacman -Syu");
+        assert!(
+            p.note().contains("run sudo pacman -Syu to update them"),
+            "{}",
+            p.note()
+        );
+        for not_one in ["update = 1\n", "update = \"x\"\nqemu = \"/usr/bin/qemu\"\n"] {
+            std::fs::write(root.join(PACKAGED_FILE), not_one).unwrap();
+            let e = packaged(&exe).unwrap_err();
+            assert!(format!("{e:#}").contains(PACKAGED_FILE), "{e:#}");
+        }
+        let cargo = env.root.join(".cargo").join("bin").join("reims-ctl");
+        assert_eq!(packaged(&cargo).unwrap(), None);
+        assert_eq!(packaged(Path::new("/reims-ctl")).unwrap(), None);
+        let me = std::env::current_exe().unwrap();
+        assert_eq!(packaged(&me).unwrap(), None, "{}", me.display());
+    }
+
+    /// The shell function `name` of scripts/install-ctl.sh, as the script defines it.
+    fn script_function(script: &str, name: &str) -> String {
+        let start = script.find(&format!("\n{name}() {{")).expect(name) + 1;
+        let len = script[start..].find("\n}\n").expect(name) + 3;
+        script[start..start + len].to_string()
+    }
+
+    /// bash, as a shell finds it on PATH: on Windows MSYS2's, which the installer runs in. A
+    /// `Command::new("bash")` there looks in System32 before PATH, and takes WSL's launcher where
+    /// WSL is installed: it ran none of these tests on GitHub's Windows runners, which have WSL
+    /// and no distribution for it (2026-12-03).
+    fn bash() -> std::process::Command {
+        #[cfg(windows)]
+        let program = (std::env::var_os("PATH").iter())
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join("bash.exe"))
+            .find(|exe| exe.is_file())
+            .unwrap_or_else(|| "bash".into());
+        #[cfg(not(windows))]
+        let program = "bash";
+        std::process::Command::new(program)
+    }
+
+    /// What the prune test runs as a QEMU: this test binary, copied into a build, idling here.
+    #[test]
+    fn idle_as_a_qemu() {
+        if std::env::var_os("REIMS_CTL_TEST_IDLE").is_some() {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+
+    /// A CPU property is found by its whole name in `-device qemu64-x86_64-cpu,help`'s lines, as
+    /// QEMU's object_property_help writes them, and not by a name it starts or ends.
+    #[test]
+    fn a_cpu_property_is_listed_by_its_whole_name() {
+        let out = "qemu64-x86_64-cpu options:\n  \
+                   avx512f=<bool>\n  \
+                   x-avx512-xstate=<bool>  - on/off (default: false)\n  \
+                   xsave=<bool>\n";
+        assert!(lists_property(out, "x-avx512-xstate"));
+        assert!(lists_property(out, "avx512f"));
+        assert!(!lists_property(out, "avx512"));
+        assert!(!lists_property(out, "avx512-xstate"));
+        assert!(!lists_property(out, "x-avx512"));
+        let none = "There are no options for qemu64-x86_64-cpu.\n";
+        assert!(!lists_property(none, "x-avx512-xstate"));
+    }
+
+    /// An accelerator's property is found by its whole name in `-object whpx-accel,help`'s lines,
+    /// which QEMU writes as it writes a device's, and not by a name it starts or ends. The lines
+    /// are reims-vgpu's QEMU's on a Windows host, as it printed them.
+    #[test]
+    fn an_accelerator_property_is_listed_by_its_whole_name() {
+        let out = "whpx-accel options:\n  \
+                   hyperv=<OnOffAuto>     - Configure Hyper-V enlightenments\n  \
+                   ignore-unknown-msr=<OnOffAuto> - Configure unknown MSR behavior\n  \
+                   intercept-msr-gp=<OnOffAuto> - Intercept #GP to log erroring MSR accesses.\n  \
+                   kernel-irqchip=<on|off|split> - Configure WHPX in-kernel irqchip\n  \
+                   nested-virt=<OnOffAuto> - Enable nested virtualization in WHPX partition\n  \
+                   ssd=<OnOffAuto>        - Separate security domain\n";
+        assert!(lists_property(out, "nested-virt"));
+        assert!(lists_property(out, "ssd"));
+        assert!(!lists_property(out, "nested"));
+        assert!(!lists_property(out, "virt"));
+        assert!(!lists_property(out, "ssd-off"));
+    }
+
+    /// A QEMU that does not run, or that refuses the probe's options, has neither a CPU property
+    /// nor an accelerator's: this test binary stands for one that refuses them, as libtest ends on
+    /// an option it does not know.
+    #[test]
+    fn a_qemu_that_refuses_the_probe_has_no_property() {
+        let missing = std::env::temp_dir().join("reims-ctl-no-such-qemu-object");
+        let refuses = std::env::current_exe().unwrap();
+        for qemu in [&missing, &refuses] {
+            assert_eq!(object_has_property(qemu, "whpx-accel", "nested-virt"), None);
+            assert_eq!(cpu_has_property(qemu, "x-avx512-xstate"), None);
+        }
+    }
+
+    /// A QEMU that does not run, or that refuses the probe's options, takes neither `memory_type`
+    /// nor `error_correction`: this test binary stands for one that refuses them, as libtest ends
+    /// on an option it does not know.
+    #[test]
+    fn a_qemu_that_refuses_the_probe_takes_no_memory_type() {
+        let missing = std::env::temp_dir().join("reims-ctl-no-such-qemu");
+        assert!(!smbios_takes_memory_type(&missing));
+        assert!(!smbios_takes_error_correction(&missing));
+        let refuses = std::env::current_exe().unwrap();
+        assert!(!smbios_takes_memory_type(&refuses));
+        assert!(!smbios_takes_error_correction(&refuses));
+        assert!(!smbios_takes_memory_slots(&missing));
+        assert!(!smbios_takes_memory_slots(&refuses));
+    }
+
+    /// A QEMU that takes the probe's options takes `memory_type`: a stand-in that ends with 0
+    /// only when it is asked for `type=17,memory_type=26`, as reims-vgpu's QEMU does. It refuses
+    /// `type=16,error_correction=3`, as a QEMU built between the two options does, and is said
+    /// not to take that one.
+    #[test]
+    fn a_qemu_that_takes_the_probe_takes_the_memory_type() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-smbios-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let takes = crate::testenv::program(
+            &d.join("qemu"),
+            "#!/bin/sh\ncase \" $* \" in *\" -smbios type=17,memory_type=26 \"*) exit 0 ;; esac\nexit 1\n",
+        );
+        let answers = (
+            smbios_takes_memory_type(&takes),
+            smbios_takes_error_correction(&takes),
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(answers, (true, false), "(memory_type, error_correction)");
+    }
+
+    /// A QEMU that takes `type=16,error_correction=3` takes the memory array's error correction:
+    /// a stand-in that ends with 0 only when asked for it.
+    #[test]
+    fn a_qemu_that_takes_the_probe_takes_the_error_correction() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-smbios16-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let takes = crate::testenv::program(
+            &d.join("qemu"),
+            "#!/bin/sh\ncase \" $* \" in *\" -smbios type=16,error_correction=3 \"*) exit 0 ;; esac\nexit 1\n",
+        );
+        let answer = smbios_takes_error_correction(&takes);
+        let _ = std::fs::remove_dir_all(&d);
+        assert!(answer, "a QEMU that takes error_correction is said not to");
+    }
+
+    /// A QEMU that takes `type=17,slots=4,form_factor=13` takes the memory array's slots: a
+    /// stand-in that ends with 0 only when asked for them. It refuses `memory_type`, as no QEMU
+    /// does, and is said not to take that one: each option is asked of QEMU on its own.
+    #[test]
+    fn a_qemu_that_takes_the_probe_takes_the_memory_slots() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-smbios17-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let takes = crate::testenv::program(
+            &d.join("qemu"),
+            "#!/bin/sh\ncase \" $* \" in *\" -smbios type=17,slots=4,form_factor=13 \"*) exit 0 ;; esac\nexit 1\n",
+        );
+        let answers = (
+            smbios_takes_memory_slots(&takes),
+            smbios_takes_memory_type(&takes),
+        );
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(answers, (true, false), "(slots, memory_type)");
+    }
+
+    /// The installer's prune keeps a build older than the newest three while a QEMU runs from
+    /// it, started as reims-ctl starts it, through `qemu/current`, which a newer build then
+    /// took; and removes the old builds nothing runs. The test runs on Linux alone, whose /proc
+    /// names each process's executable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_installers_prune_keeps_a_build_a_running_qemu_executes() {
+        // The crate's directory, which cargo and nextest give a test process: read at run time, so
+        // the test is the same binary in every worktree (docs/development.md, "Building through
+        // kache").
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let functions: String = ["qemu_executables", "prune_qemu"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        let root = std::env::temp_dir().join(format!("reims-ctl-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let qemu = root.join("qemu");
+        let builds = [
+            "20260101-000000-a",
+            "20260102-000000-b",
+            "20260103-000000-c",
+        ]
+        .into_iter()
+        .chain(["20260104-000000-d", "20260105-000000-e"])
+        .collect::<Vec<_>>();
+        for b in &builds {
+            std::fs::create_dir_all(qemu.join(b).join("bin")).unwrap();
+        }
+        let bin = "bin/qemu-system-test";
+        std::fs::copy(
+            std::env::current_exe().unwrap(),
+            qemu.join(builds[0]).join(bin),
+        )
+        .unwrap();
+        let link = |b: &str| {
+            let _ = std::fs::remove_file(qemu.join("current"));
+            std::os::unix::fs::symlink(b, qemu.join("current")).unwrap();
+        };
+        link(builds[0]);
+        let spawn = || {
+            std::process::Command::new(qemu.join("current").join(bin))
+                .args(["--exact", "install::tests::idle_as_a_qemu"])
+                .env("REIMS_CTL_TEST_IDLE", "1")
+                .stdout(std::process::Stdio::null())
+                .spawn()
+        };
+        // The copy is busy for as long as a process another test forked before its copy closed
+        // holds it open, until that process execs: Linux refuses to exec it then (ETXTBSY).
+        let mut tries = 0;
+        let mut running = loop {
+            match spawn() {
+                Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy && tries < 200 => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                r => break r.unwrap(),
+            }
+        };
+        link(builds[4]);
+        let pruned = bash()
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{functions}prune_qemu \"$1\""))
+            .arg("prune")
+            .arg(&qemu)
+            .status();
+        let _ = running.kill();
+        let _ = running.wait();
+        assert!(pruned.unwrap().success());
+        let left: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(left, [&builds[0], &builds[2], &builds[3], &builds[4]]);
+    }
+
+    /// On Windows the installer's prune removes no build while a QEMU runs from the QEMU
+    /// directory, as reims-ctl starts it, through `qemu/current`, a junction there: Windows names
+    /// a running program by the path it started from, which a newer build then took. With none
+    /// running it keeps the newest three.
+    #[cfg(windows)]
+    #[test]
+    fn the_installers_prune_keeps_every_build_while_a_qemu_runs_on_windows() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let text = std::fs::read_to_string(&script).unwrap();
+        let functions: String = ["qemu_executables", "prune_qemu"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        let root = std::env::temp_dir().join(format!("reims-ctl-prune-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let qemu = root.join("qemu");
+        let builds = [
+            "20260101-000000-a",
+            "20260102-000000-b",
+            "20260103-000000-c",
+            "20260104-000000-d",
+            "20260105-000000-e",
+        ];
+        for b in &builds {
+            std::fs::create_dir_all(qemu.join(b).join("bin")).unwrap();
+        }
+        let bin = "bin/qemu-system-test.exe";
+        std::fs::copy(
+            std::env::current_exe().unwrap(),
+            qemu.join(builds[2]).join(bin),
+        )
+        .unwrap();
+        let current = qemu.join("current");
+        let link = |b: &str| {
+            let _ = std::process::Command::new("cmd")
+                .args(["/c", "rmdir"])
+                .arg(&current)
+                .output();
+            let made = std::process::Command::new("cmd")
+                .args(["/c", "mklink", "/J"])
+                .arg(&current)
+                .arg(qemu.join(b))
+                .output()
+                .unwrap();
+            assert!(made.status.success(), "{made:?}");
+        };
+        link(builds[2]);
+        let mut running = std::process::Command::new(current.join(bin))
+            .args(["--exact", "install::tests::idle_as_a_qemu"])
+            .env("REIMS_CTL_TEST_IDLE", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        link(builds[4]);
+        let prune = || {
+            bash()
+                .arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\nWINDOWS=1\n{functions}prune_qemu \"$(cygpath -u \"$1\")\""
+                ))
+                .arg("prune")
+                .arg(&qemu)
+                .env("MSYSTEM", "CLANG64")
+                .status()
+        };
+        let pruned_running = prune();
+        let left_running: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
+        let _ = running.kill();
+        let _ = running.wait();
+        let pruned = prune();
+        let left: Vec<_> = builds.iter().filter(|b| qemu.join(b).exists()).collect();
+        let _ = std::process::Command::new("cmd")
+            .args(["/c", "rmdir"])
+            .arg(&current)
+            .output();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(pruned_running.unwrap().success());
+        assert_eq!(left_running, builds.iter().collect::<Vec<_>>());
+        assert!(pruned.unwrap().success());
+        assert_eq!(left, [&builds[2], &builds[3], &builds[4]]);
+    }
+
+    /// QEMU's configure gets the library's pkg-config directory first and the shell's own
+    /// PKG_CONFIG_PATH after it (pull request 186): where pkg-config finds the host's libraries
+    /// only through that variable (NixOS in a nix-shell), a configure handed the library's
+    /// directory alone found no glib-2.0 and stopped. With none in the shell, the library's
+    /// directory alone, with no empty entry. The script's configure line is the one after its
+    /// "Configuring QEMU" message, run here with a configure that prints what it was handed.
+    #[test]
+    fn qemus_configure_keeps_the_shells_pkg_config_path_after_the_librarys() {
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&manifest).join("../../scripts/install-ctl.sh"))
+                .unwrap();
+        let at = text
+            .find("say \"Configuring QEMU\"\n")
+            .expect("the script's configure step");
+        let line = text[at..].lines().nth(1).expect("the configure line");
+        assert!(line.contains("\"${CONFIGURE[@]}\""), "{line}");
+        let configure = |shell: Option<&str>| {
+            let mut bash = bash();
+            bash.arg("-c")
+                .arg(format!(
+                    "set -euo pipefail\nBUILD=.\nPC=/dist/lib/pkgconfig\n\
+                     CONFIGURE=(printenv PKG_CONFIG_PATH)\n{line}\n"
+                ))
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            match shell {
+                Some(path) => bash.env("PKG_CONFIG_PATH", path),
+                None => bash.env_remove("PKG_CONFIG_PATH"),
+            };
+            let out = bash.output().unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap()
+        };
+        assert_eq!(
+            configure(Some("/nix/store/glib/lib/pkgconfig")),
+            "/dist/lib/pkgconfig:/nix/store/glib/lib/pkgconfig\n"
+        );
+        assert_eq!(configure(None), "/dist/lib/pkgconfig\n");
+    }
+
+    /// On Windows every C and C++ part of an install builds with CLANG64's clang and llvm-ar,
+    /// whatever compiler the environment names (bd239b6dd): a user's CC named Visual Studio's
+    /// cl.exe, and SDL3's CMake build took it and stopped. The exports of the script's Windows
+    /// toolchain block (the one that sets RUSTUP_TOOLCHAIN) run here over an environment that
+    /// names cl.exe.
+    #[test]
+    fn a_windows_install_builds_c_with_clang_whatever_cc_names() {
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&manifest).join("../../scripts/install-ctl.sh"))
+                .unwrap();
+        let start = text
+            .find("if [[ $WINDOWS == 1 ]]; then\n  CHANNEL=")
+            .expect("the script's Windows toolchain block");
+        let end = start + text[start..].find("\nfi\n").expect("the block's end");
+        // Its exports but RUSTUP_TOOLCHAIN's, each with the lines it goes on to.
+        let mut exports = String::new();
+        let mut going = false;
+        for l in text[start..end].lines() {
+            let export = l.trim_start().starts_with("export ") && !l.contains("RUSTUP_TOOLCHAIN");
+            if going || export {
+                exports.push_str(l);
+                exports.push('\n');
+                going = l.ends_with('\\');
+            }
+        }
+        // Each variable, then its form for the Windows target, which cc-rs and the cmake crate take
+        // first.
+        let want: Vec<(String, &str)> = [
+            ("CC", "clang"),
+            ("CXX", "clang++"),
+            ("AR", "llvm-ar"),
+            ("CMAKE_GENERATOR", "MSYS Makefiles"),
+        ]
+        .into_iter()
+        .flat_map(|(n, v)| {
+            [
+                (n.to_owned(), v),
+                (format!("{n}_x86_64_pc_windows_gnullvm"), v),
+            ]
+        })
+        .collect();
+        let names: Vec<&str> = want.iter().map(|(n, _)| n.as_str()).collect();
+        let print = format!(
+            "for n in {}; do printf '%s=%s\\n' \"$n\" \"${{!n-}}\"; done\n",
+            names.join(" ")
+        );
+        let mut bash = bash();
+        bash.arg("-c")
+            .arg(format!("set -euo pipefail\n{exports}{print}"))
+            .env("MSYSTEM", "CLANG64")
+            .env("CHERE_INVOKING", "1");
+        for (n, _) in &want {
+            bash.env(
+                n,
+                if n.starts_with("AR") {
+                    "lib.exe"
+                } else {
+                    "cl.exe"
+                },
+            );
+        }
+        let out = bash.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let said: String = want.iter().map(|(n, v)| format!("{n}={v}\n")).collect();
+        assert_eq!(String::from_utf8(out.stdout).unwrap(), said);
+    }
+
+    /// Runs `body` in bash with the installer's `set_aside` and `put_back` defined, in `dir`;
+    /// returns its standard output.
+    fn with_set_aside(dir: &Path, body: &str) -> String {
+        let manifest = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&manifest).join("../../scripts/install-ctl.sh"))
+                .unwrap();
+        let functions: String = ["set_aside", "put_back"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        let out = bash()
+            .arg("-c")
+            .arg(format!("set -euo pipefail\n{functions}{body}"))
+            .current_dir(dir)
+            // On Windows, MSYS2's bash, as the installer runs in.
+            .env("MSYSTEM", "CLANG64")
+            .env("CHERE_INVOKING", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    /// The installer's set-aside of a program it is about to install over: the program renamed
+    /// to the first free `NAME.old-N` and a copy of it left at its path; after the install, the
+    /// original put back where the install failed and left the copy or nothing, and kept aside
+    /// where it wrote a new program; nothing for a program not installed yet.
+    #[test]
+    fn the_installer_sets_a_program_aside_and_puts_it_back_where_the_install_wrote_none() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-aside-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let read = |n: &str| std::fs::read_to_string(d.join(n)).ok();
+        std::fs::write(d.join("prog.exe"), "one").unwrap();
+
+        // An install that failed and left the copy: the original goes back.
+        assert_eq!(with_set_aside(&d, "set_aside prog.exe"), "prog.exe.old-0");
+        assert_eq!(read("prog.exe").as_deref(), Some("one"));
+        assert_eq!(read("prog.exe.old-0").as_deref(), Some("one"));
+        with_set_aside(&d, "put_back prog.exe prog.exe.old-0");
+        assert_eq!(read("prog.exe").as_deref(), Some("one"));
+        assert_eq!(read("prog.exe.old-0"), None);
+
+        // An install that wrote a new program: the original stays aside, for a start to remove.
+        let aside = with_set_aside(
+            &d,
+            "a=$(set_aside prog.exe); echo two >prog.exe; \
+             put_back prog.exe \"$a\"; printf %s \"$a\"",
+        );
+        assert_eq!(aside, "prog.exe.old-0");
+        assert_eq!(read("prog.exe").as_deref(), Some("two\n"));
+        assert_eq!(read("prog.exe.old-0").as_deref(), Some("one"));
+
+        // An install that removed the program and failed: the original goes back, under the next
+        // free name while the last is still aside.
+        let aside = with_set_aside(
+            &d,
+            "a=$(set_aside prog.exe); rm prog.exe; \
+             put_back prog.exe \"$a\"; printf %s \"$a\"",
+        );
+        assert_eq!(aside, "prog.exe.old-1");
+        assert_eq!(read("prog.exe").as_deref(), Some("two\n"));
+        assert_eq!(read("prog.exe.old-1"), None);
+        assert_eq!(read("prog.exe.old-0").as_deref(), Some("one"));
+
+        // A program not installed yet: nothing set aside.
+        assert_eq!(with_set_aside(&d, "set_aside none.exe"), "");
+        assert!(!d.join("none.exe").exists());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Windows refuses to replace a running program's file on NTFS, as cargo install renames its
+    /// new build over it ("Access is denied"; a ReFS Dev Drive allows it), and lets the
+    /// installer's set-aside rename it: the install then replaces the copy, the running program
+    /// keeps running the file set aside, and a start removes that file once the program has
+    /// ended.
+    #[cfg(windows)]
+    #[test]
+    fn a_running_program_set_aside_on_windows_is_replaced_and_removed_once_it_ends() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-aside-win-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let prog = d.join("reims-ctl.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &prog).unwrap();
+        let mut running = std::process::Command::new(&prog)
+            .args(["--exact", "install::tests::idle_as_a_qemu"])
+            .env("REIMS_CTL_TEST_IDLE", "1")
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .unwrap();
+        let aside = with_set_aside(&d, "set_aside reims-ctl.exe");
+        // cargo install's rename of its new build over the program.
+        let new = d.join("reims-ctl.exe.new");
+        std::fs::write(&new, "new").unwrap();
+        let replaced = std::fs::rename(&new, &prog);
+        with_set_aside(&d, &format!("put_back reims-ctl.exe {aside}"));
+        let kept = std::fs::read(&prog).ok();
+        // The file set aside is the one the program runs: on NTFS, the same rename over it is
+        // refused.
+        let control = d.join("control.exe");
+        std::fs::write(&control, "control").unwrap();
+        let refused = std::fs::rename(&control, d.join(&aside));
+        crate::update::remove_set_aside(&d);
+        let still_running = running.try_wait().unwrap().is_none();
+        let _ = running.kill();
+        let _ = running.wait();
+        // Windows lets go of an ended program's file a moment after the process ends.
+        let start = std::time::Instant::now();
+        while d.join(&aside).exists() && start.elapsed() < std::time::Duration::from_secs(10) {
+            crate::update::remove_set_aside(&d);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let aside_after = d.join(&aside).exists();
+        let _ = std::fs::remove_dir_all(&d);
+        if let Err(e) = &refused {
+            assert_eq!(e.kind(), std::io::ErrorKind::PermissionDenied, "{e}");
+        }
+        assert_eq!(aside, "reims-ctl.exe.old-0");
+        replaced.unwrap();
+        assert_eq!(kept.as_deref(), Some(&b"new"[..]));
+        assert!(still_running, "the set-aside ended the running program");
+        assert!(!aside_after);
+    }
+
+    /// The installer's --skip-qemu keeps the installed QEMU: with none installed it ends at
+    /// once, before it builds or installs anything, saying what to do. On a host reims-ctl has
+    /// no VMs for (an Intel Mac) it ends before that, saying where it runs them.
+    #[test]
+    fn the_installer_skips_qemu_only_where_one_is_installed() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let script = Path::new(&dir).join("../../scripts/install-ctl.sh");
+        let root = std::env::temp_dir().join(format!("reims-ctl-skip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let out = bash()
+            .arg(&script)
+            .arg("--skip-qemu")
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_CACHE_HOME", root.join("cache"))
+            // On Windows the script runs in MSYS2's CLANG64 shell, which builds QEMU there.
+            .env("MSYSTEM", "CLANG64")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{err}");
+        if cfg!(any(
+            all(any(target_os = "linux", windows), target_arch = "x86_64"),
+            all(
+                any(target_os = "linux", target_os = "macos"),
+                target_arch = "aarch64"
+            )
+        )) {
+            assert!(
+                err.contains("--skip-qemu keeps the installed QEMU, and none is installed")
+                    && err.contains("run this without --skip-qemu, which builds it"),
+                "{err}"
+            );
+        } else {
+            assert!(err.contains(crate::host::UNSUPPORTED), "{err}");
+        }
+    }
+
+    /// What the installer says of the QEMU build --skip-qemu keeps: nothing where it was built
+    /// from what this checkout builds it from, which a change to reims-ctl alone leaves as it
+    /// was; else that QEMU or the library changed since its commit, or that the checkout lacks
+    /// that commit.
+    #[test]
+    fn the_installer_says_when_the_qemu_it_keeps_is_not_this_checkouts() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let function = script_function(&text, "kept_qemu");
+        let repo = std::env::temp_dir().join(format!("reims-ctl-kept-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let git = |args: &[&str]| {
+            let out = crate::update::git_command(&repo)
+                .args([
+                    "-c",
+                    "user.name=t",
+                    "-c",
+                    "user.email=t@t",
+                    "-c",
+                    "commit.gpgsign=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {out:?}");
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        let commit = |file: &str| {
+            let path = repo.join(file);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            std::fs::write(&path, text + "x\n").unwrap();
+            git(&["add", file]);
+            git(&["commit", "-q", "-m", file]);
+            git(&["rev-parse", "--short", "HEAD"])
+        };
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&["init", "-q"]);
+        commit("vendor/qemu/configure");
+        let built = commit("crates/reims-vgpu/src/lib.rs");
+        commit("crates/reims-ctl/src/main.rs");
+        commit("docs/qemu.md");
+        let kept = |build: &str| {
+            let mut bash = bash();
+            for v in crate::update::GIT_REPOSITORY_ENV {
+                bash.env_remove(v);
+            }
+            let out = bash
+                .arg("-c")
+                .arg(format!("set -euo pipefail\n{function}kept_qemu \"$1\""))
+                .arg("kept")
+                .arg(format!("/data/reims-ctl/qemu/{build}"))
+                .env("ROOT", &repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let this = kept(&format!("20261107-120000-{built}"));
+        let unknown = kept("20261107-120000-0000000");
+        commit("crates/reims-vgpu/src/lib.rs");
+        let changed = kept(&format!("20261107-120000-{built}"));
+        let _ = std::fs::remove_dir_all(&repo);
+        assert_eq!(this, "");
+        assert_eq!(
+            unknown,
+            "the installed QEMU was built at 0000000, which this checkout does not have: run this \
+             without --skip-qemu to build this checkout's\n"
+        );
+        assert_eq!(
+            changed,
+            format!(
+                "the installed QEMU was built at {built}, and QEMU or the library it links changed \
+                 since: run this without --skip-qemu to build this checkout's\n"
+            )
+        );
+    }
+
+    /// What the installer says where vendor/qemu has another commit checked out than the one the
+    /// checkout's commit names (its `qemu_moved`), as a git pull by hand leaves it: both commits,
+    /// and how to check out the named one, from which QEMU builds otherwise; nothing where they
+    /// are one.
+    #[test]
+    fn the_installer_says_when_vendor_qemu_is_not_the_checkouts_commit() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let function = script_function(&text, "qemu_moved");
+        let d = std::env::temp_dir().join(format!("reims-ctl-moved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let (qemu, repo) = (d.join("qemu"), d.join("repo"));
+        for r in [&qemu, &repo] {
+            std::fs::create_dir_all(r).unwrap();
+            scratch_git(r, &["init", "-q"]);
+        }
+        let named = scratch_commit(&qemu, "configure", "one");
+        let other = scratch_commit(&qemu, "configure", "two");
+        // The checkout names the first commit, which its vendor/qemu has checked out.
+        let q = qemu.to_str().unwrap();
+        scratch_git(&repo, &["submodule", "add", "-q", q, "vendor/qemu"]);
+        scratch_git(&repo.join("vendor/qemu"), &["checkout", "-q", &named]);
+        scratch_git(&repo, &["add", "vendor/qemu"]);
+        scratch_git(&repo, &["commit", "-q", "-m", "qemu"]);
+        let moved = || {
+            let mut bash = bash();
+            for v in crate::update::GIT_REPOSITORY_ENV {
+                bash.env_remove(v);
+            }
+            let out = bash
+                .arg("-c")
+                .arg(format!("set -euo pipefail\n{function}qemu_moved"))
+                .env("ROOT", &repo)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{out:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let same = moved();
+        scratch_git(&repo.join("vendor/qemu"), &["checkout", "-q", &other]);
+        let after = moved();
+        let _ = std::fs::remove_dir_all(&d);
+        assert_eq!(same, "");
+        let (n, o) = (&named[..10], &other[..10]);
+        assert_eq!(
+            after,
+            format!(
+                "vendor/qemu has {o} checked out, and this checkout names {n}: QEMU builds from \
+                 {o} (git submodule update vendor/qemu checks out {n})\n"
+            )
+        );
+    }
+
+    /// The PowerShell install.ps1 runs in: on Windows, Windows PowerShell, by its path, which a
+    /// new PowerShell window runs `irm ... | iex` in; elsewhere PowerShell 7, pwsh, from PATH,
+    /// for the tests ignored there. git in it works on the repository each test names alone.
+    fn powershell() -> std::process::Command {
+        #[cfg(windows)]
+        let program = {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            Path::new(&root).join(r"System32\WindowsPowerShell\v1.0\powershell.exe")
+        };
+        #[cfg(not(windows))]
+        let program = PathBuf::from("pwsh");
+        let mut c = std::process::Command::new(program);
+        c.args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+        ]);
+        for v in crate::update::GIT_REPOSITORY_ENV {
+            c.env_remove(v);
+        }
+        c.stdin(std::process::Stdio::null());
+        c
+    }
+
+    /// The PowerShell function `name` of scripts/install.ps1, as the script defines it: its one
+    /// line, or its lines to the first `}` that starts a line.
+    fn ps_function(script: &str, name: &str) -> String {
+        let start = script.find(&format!("\nfunction {name}(")).expect(name) + 1;
+        let line = script[start..].find('\n').expect(name) + 1;
+        let len = if script[start..start + line].trim_end().ends_with('}') {
+            line
+        } else {
+            script[start..].find("\n}\n").expect(name) + 3
+        };
+        script[start..start + len].to_string()
+    }
+
+    /// git in `dir`, as a test makes a repository there, its output trimmed.
+    fn scratch_git(dir: &Path, args: &[&str]) -> String {
+        let out = crate::update::git_command(dir)
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "protocol.file.allow=always",
+            ])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{args:?}: {out:?}");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// Commits `text` as `file` in `dir`, giving the commit.
+    fn scratch_commit(dir: &Path, file: &str, text: &str) -> String {
+        let path = dir.join(file);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+        scratch_git(dir, &["add", file]);
+        scratch_git(dir, &["commit", "-q", "-m", file]);
+        scratch_git(dir, &["rev-parse", "HEAD"])
+    }
+
+    /// In `d`: `origin`, a repository whose master holds scripts/install-ctl.sh, this tree's
+    /// scripts/install.ps1, a Cargo.lock, a file and vendor/qemu, a submodule of `qemu` in `d`
+    /// at the first of its two commits; and `clone`, a clone of that master with vendor/qemu
+    /// checked out, as install.ps1 and install-ctl.sh leave one. Gives the two and qemu's two
+    /// commits.
+    fn scratch_clone(d: &Path) -> (PathBuf, PathBuf, String, String) {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let ps1 =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install.ps1")).unwrap();
+        let _ = std::fs::remove_dir_all(d);
+        let (qemu, origin, clone) = (d.join("qemu"), d.join("origin"), d.join("clone"));
+        for r in [&qemu, &origin] {
+            std::fs::create_dir_all(r).unwrap();
+            scratch_git(r, &["init", "-q", "-b", "master"]);
+        }
+        let named = scratch_commit(&qemu, "configure", "one");
+        let other = scratch_commit(&qemu, "configure", "two");
+        scratch_commit(&origin, "scripts/install-ctl.sh", "#!/bin/bash\n");
+        scratch_commit(&origin, "scripts/install.ps1", &ps1);
+        scratch_commit(&origin, "Cargo.lock", "committed\n");
+        let q = qemu.to_str().unwrap();
+        scratch_git(&origin, &["submodule", "add", "-q", q, "vendor/qemu"]);
+        scratch_git(&origin.join("vendor/qemu"), &["checkout", "-q", &named]);
+        scratch_git(&origin, &["add", "vendor/qemu"]);
+        scratch_commit(&origin, "file", "one");
+        let (o, c) = (origin.to_str().unwrap(), clone.to_str().unwrap());
+        scratch_git(d, &["clone", "-q", "-b", "master", o, c]);
+        scratch_git(
+            &clone,
+            &["submodule", "update", "-q", "--init", "vendor/qemu"],
+        );
+        (origin, clone, named, other)
+    }
+
+    /// install.ps1 run from no checkout (`irm ... | iex`) brings a clone an earlier run made up
+    /// to date (its `Test-CloneUpdate`) where the clone has the channel's branch checked out
+    /// with no changes of its own and the remote's branch has its commit: it says the commits
+    /// it moves from and to, or that the clone is up to date, and has install-ctl.sh run with
+    /// --update, which moves it. The build's Cargo.lock and vendor/qemu at another commit or
+    /// with untracked files are no changes. Anywhere else it says why in one line and builds
+    /// the clone as it is: another branch or none, changes (vendor/qemu's tracked files too),
+    /// no remote branch, a remote it cannot fetch, commits the remote lacks. It moves nothing
+    /// itself, and a dry run moves no ref.
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "runs install.ps1's PowerShell, which Windows has: elsewhere run it with \
+                  --ignored where pwsh is on PATH"
+    )]
+    fn the_one_line_installer_updates_a_clean_clone_and_says_why_it_does_not() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install.ps1")).unwrap();
+        let d = std::env::temp_dir().join(format!("reims-ctl-ps1-{}", std::process::id()));
+        let (origin, clone, named, other) = scratch_clone(&d);
+        let driver = d.join("run.ps1");
+        std::fs::write(
+            &driver,
+            format!(
+                "param([string]$dir, [string]$branch, [string]$mode)\n\
+                 $ErrorActionPreference = \"Stop\"\n{}{}\
+                 $r = Test-CloneUpdate $dir $branch ($mode -eq \"dry\")\n\
+                 Write-Host \"returned $r\"\n",
+                ps_function(&text, "Say"),
+                ps_function(&text, "Test-CloneUpdate")
+            ),
+        )
+        .unwrap();
+        let c = clone.to_str().unwrap().to_string();
+        // What the function returned, and the one line it said.
+        let run = |branch: &str, mode: &str| {
+            let out = powershell()
+                .arg("-File")
+                .arg(&driver)
+                .args([c.as_str(), branch, mode])
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let said: Vec<&str> = text
+                .lines()
+                .filter_map(|l| l.strip_prefix("==> "))
+                .collect();
+            assert_eq!(said.len(), 1, "{text}");
+            let update = text.lines().any(|l| l == "returned True");
+            assert!(
+                update || text.lines().any(|l| l == "returned False"),
+                "{text}"
+            );
+            (update, said[0].to_string())
+        };
+        let at = |r: &str| scratch_git(&clone, &["rev-parse", r]);
+        let first = at("HEAD");
+        let f = &first[..10];
+        let up_to_date = (
+            true,
+            format!("{c} is up to date: master is at {f}, as origin's is"),
+        );
+        assert_eq!(run("master", "wet"), up_to_date);
+        // The build's Cargo.lock, and vendor/qemu at another commit with a file git does not
+        // track, which the update's fetch moves past.
+        std::fs::write(clone.join("Cargo.lock"), "built\n").unwrap();
+        scratch_git(&clone.join("vendor/qemu"), &["checkout", "-q", &other]);
+        std::fs::write(clone.join("vendor/qemu/build.log"), "x").unwrap();
+        assert_eq!(run("master", "wet"), up_to_date);
+
+        // A commit on the remote: a dry run reads it and moves no ref; a run fetches it, and
+        // leaves the move to install-ctl.sh --update.
+        let second = scratch_commit(&origin, "file", "two");
+        let s = &second[..10];
+        assert_eq!(
+            run("master", "dry"),
+            (
+                true,
+                format!(
+                    "{c}'s master is at {f}, and origin's at {s}: the install would bring it to \
+                     {s} where that is a fast-forward"
+                )
+            )
+        );
+        assert_eq!(at("origin/master"), first);
+        assert_eq!(
+            run("master", "wet"),
+            (
+                true,
+                format!("Bringing {c} up to date: master moves from {f} to {s}")
+            )
+        );
+        assert_eq!(
+            (at("HEAD"), at("origin/master")),
+            (first.clone(), second.clone())
+        );
+
+        // Changes of the user's: a tracked file, an untracked one, vendor/qemu's tracked files.
+        let changes = (
+            false,
+            format!("{c} has changes of its own, which git status lists: building it as it is"),
+        );
+        std::fs::write(clone.join("file"), "mine").unwrap();
+        assert_eq!(run("master", "wet"), changes);
+        scratch_git(&clone, &["checkout", "-q", "--", "file"]);
+        std::fs::write(clone.join("notes"), "mine").unwrap();
+        assert_eq!(run("master", "wet"), changes);
+        std::fs::remove_file(clone.join("notes")).unwrap();
+        std::fs::write(clone.join("vendor/qemu/configure"), "mine").unwrap();
+        assert_eq!(run("master", "wet"), changes);
+        scratch_git(
+            &clone.join("vendor/qemu"),
+            &["checkout", "-q", "--", "configure"],
+        );
+        scratch_git(&clone.join("vendor/qemu"), &["checkout", "-q", &named]);
+
+        // Another branch, the other channel's, and none.
+        scratch_git(&clone, &["switch", "-q", "-c", "other"]);
+        assert_eq!(
+            run("master", "wet"),
+            (
+                false,
+                format!(
+                    "{c} is on other, not master: building it as it is (reims-ctl update \
+                     --channel stable switches it to master)"
+                )
+            )
+        );
+        scratch_git(&clone, &["switch", "-q", "master"]);
+        assert_eq!(
+            run("development", "wet"),
+            (
+                false,
+                format!(
+                    "{c} is on master, not development: building it as it is (reims-ctl update \
+                     --channel development switches it to development)"
+                )
+            )
+        );
+        scratch_git(&clone, &["switch", "-q", "--detach"]);
+        assert_eq!(
+            run("master", "wet"),
+            (
+                false,
+                format!(
+                    "{c} is on no branch, not master: building it as it is (reims-ctl update \
+                     --channel stable switches it to master)"
+                )
+            )
+        );
+        scratch_git(&clone, &["switch", "-q", "master"]);
+
+        // No remote branch, and a remote that cannot be fetched (no network).
+        scratch_git(&clone, &["branch", "--unset-upstream"]);
+        assert_eq!(
+            run("master", "wet"),
+            (
+                false,
+                format!("{c}'s master tracks no remote branch: building it as it is")
+            )
+        );
+        scratch_git(&clone, &["branch", "--set-upstream-to=origin/master"]);
+        let gone = d.join("gone");
+        scratch_git(
+            &clone,
+            &["remote", "set-url", "origin", gone.to_str().unwrap()],
+        );
+        let unfetched = (
+            false,
+            "Could not fetch master from origin: building it as it is".to_string(),
+        );
+        assert_eq!(run("master", "wet"), unfetched);
+        assert_eq!(run("master", "dry"), unfetched);
+        scratch_git(
+            &clone,
+            &["remote", "set-url", "origin", origin.to_str().unwrap()],
+        );
+
+        // A commit of the clone's own, which the remote lacks.
+        scratch_commit(&clone, "file", "mine");
+        assert_eq!(
+            run("master", "wet"),
+            (
+                false,
+                format!("{c}'s master has commits origin's lacks: building it as it is")
+            )
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// install.ps1's dry run: run from no checkout, as `irm ... | iex` runs it (here a script
+    /// block of its text, which takes its parameters), it says it would run install-ctl.sh with
+    /// --update in a clone the remote is ahead of, and moves no ref; run from that clone's own
+    /// copy, it says it builds the clone as it is, and would run install-ctl.sh without it.
+    #[test]
+    #[cfg_attr(
+        not(windows),
+        ignore = "runs install.ps1's PowerShell, which Windows has: elsewhere run it with \
+                  --ignored where pwsh is on PATH"
+    )]
+    fn the_installers_dry_run_updates_only_a_clone_it_does_not_run_from() {
+        let d = std::env::temp_dir().join(format!("reims-ctl-ps1-dry-{}", std::process::id()));
+        let (origin, clone, _, _) = scratch_clone(&d);
+        let first = scratch_git(&clone, &["rev-parse", "HEAD"]);
+        let second = scratch_commit(&origin, "file", "two");
+        let (c, msys2) = (clone.to_str().unwrap(), d.join("msys64"));
+        let ps1 = clone.join("scripts").join("install.ps1");
+        // The host's checks of the hypervisor platform skipped, and an MSYS2 that is missing,
+        // which the dry run says it would install. pwsh has no PROCESSOR_ARCHITECTURE.
+        let dry = |cmd: &mut std::process::Command| {
+            let out = cmd
+                .env("REIMS_INSTALL_SKIP_HOST_CHECKS", "1")
+                .env("PROCESSOR_ARCHITECTURE", "AMD64")
+                .output()
+                .unwrap();
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            assert!(
+                out.status.success(),
+                "{text}{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            text
+        };
+        let command = format!(
+            "& ([scriptblock]::Create([IO.File]::ReadAllText('{}'))) -DryRun -Checkout '{c}' \
+             -Msys2 '{}'",
+            ps1.display(),
+            msys2.display()
+        );
+        let mut one_line = powershell();
+        one_line.arg("-Command").arg(command);
+        let one_line = dry(&mut one_line);
+        let (f, s) = (&first[..10], &second[..10]);
+        let ahead = format!(
+            "==> {c}'s master is at {f}, and origin's at {s}: the install would bring it to {s} \
+             where that is a fast-forward"
+        );
+        let update = format!(
+            "==> would run scripts/install-ctl.sh --update in MSYS2's CLANG64 shell, in {c}"
+        );
+        assert!(one_line.lines().any(|l| l == ahead), "{one_line}");
+        assert!(one_line.lines().any(|l| l == update), "{one_line}");
+        assert_eq!(
+            scratch_git(&clone, &["rev-parse", "HEAD", "origin/master"]),
+            format!("{first}\n{first}")
+        );
+        let mut own = powershell();
+        own.arg("-File")
+            .arg(&ps1)
+            .args(["-DryRun", "-Msys2"])
+            .arg(&msys2);
+        let own = dry(&mut own);
+        for said in [
+            "; run from a checkout, this builds it as it is",
+            "==> would run scripts/install-ctl.sh in MSYS2's CLANG64 shell, in ",
+        ] {
+            assert!(own.contains(said), "{own}");
+        }
+        assert!(
+            !own.contains("--update") && !own.contains("origin's"),
+            "{own}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// What the installer says last (its `check_note`): how to check the host with the
+    /// reims-ctl it installed and, where the user's shell won't run that one as reims-ctl, what
+    /// puts the directory it installed into first on PATH, naming that directory. Cargo's home's
+    /// bin is put first by rustup's env file there (`$HOME/.cargo/env`, or CARGO_HOME's);
+    /// CARGO_INSTALL_ROOT's bin by nothing of rustup's, where the installer named the default
+    /// env file all the same. Where the shell runs it first, nothing. On Windows, a new window
+    /// has no CARGO_INSTALL_ROOT's bin on its PATH, so the check runs reims-ctl by its full path.
+    #[test]
+    fn the_installers_path_advice_names_the_directory_it_installed_into() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let functions: String = ["shown", "check_note"]
+            .iter()
+            .map(|f| script_function(&text, f))
+            .collect();
+        // check_note for `bin` in a shell whose PATH was `start`, with `env` and the script's
+        // WINDOWS; what it writes to its standard output and error. Its cygpath writes /c/x/y as
+        // Windows writes it, C:\x\y.
+        let note = |windows: bool, env: &[(&str, &str)], bin: &str, start: &str| {
+            // The script goes to bash on its standard input, not as a `-c` argument: on Windows
+            // an argument passes through the command line's quoting, which MSYS2's bash reads
+            // back otherwise for the quotes in the installer's text.
+            let script = format!(
+                "set -euo pipefail\nwarn() {{ printf 'warning: %s\\n' \"$*\" >&2; }}\n\
+                 cygpath() {{ local p=\"${{2#/c}}\"; printf 'C:%s' \"${{p//\\//\\\\}}\"; }}\n\
+                 {functions}WINDOWS={} START_PATH=\"$1\"\ncheck_note \"$2\"\n",
+                u8::from(windows)
+            );
+            let mut bash = bash();
+            bash.arg("-s")
+                .arg(start)
+                .arg(bin)
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .env("HOME", "/home/u")
+                .env_remove("CARGO_HOME")
+                .env_remove("CARGO_INSTALL_ROOT")
+                // On Windows, MSYS2's bash, as the installer runs in.
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            for (k, v) in env {
+                bash.env(k, v);
+            }
+            let mut child = bash.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            let err = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{err}");
+            (String::from_utf8(out.stdout).unwrap(), err)
+        };
+        let checked = |bin: &str| format!("Check this host:\n  {bin} doctor\n");
+        let start = "/usr/bin:/bin";
+
+        let bin = "/opt/ctl/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[("CARGO_INSTALL_ROOT", "/opt/ctl")], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /opt/ctl/bin, CARGO_INSTALL_ROOT's bin, is not first on your PATH, and \
+                 a new terminal won't put it there: add it in your shell's profile, as with: \
+                 export PATH=\"/opt/ctl/bin:$PATH\"\n"
+                    .to_string()
+            )
+        );
+        let bin = "/home/u/.cargo/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /home/u/.cargo/bin is not first on your PATH: open a new terminal, or \
+                 run: . \"$HOME/.cargo/env\"\n"
+                    .to_string()
+            )
+        );
+        let bin = "/opt/cargo/bin/reims-ctl";
+        assert_eq!(
+            note(false, &[("CARGO_HOME", "/opt/cargo")], bin, start),
+            (
+                checked(bin) + "\n",
+                "warning: /opt/cargo/bin is not first on your PATH: open a new terminal, or run: \
+                 . \"/opt/cargo/env\"\n"
+                    .to_string()
+            )
+        );
+        #[cfg(unix)]
+        {
+            let root = std::env::temp_dir().join(format!("reims-ctl-path-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(root.join("bin")).unwrap();
+            let ctl = crate::testenv::program(&root.join("bin/reims-ctl"), "#!/bin/sh\n");
+            let (root_s, ctl_s) = (root.to_str().unwrap(), ctl.to_str().unwrap());
+            let first = format!("{root_s}/bin:{start}");
+            let said = note(false, &[("CARGO_INSTALL_ROOT", root_s)], ctl_s, &first);
+            let _ = std::fs::remove_dir_all(&root);
+            assert_eq!(said, (checked(ctl_s), String::new()));
+        }
+
+        let window = "Check this host, in a new PowerShell or Windows Terminal window:\n";
+        assert_eq!(
+            note(
+                true,
+                &[("CARGO_INSTALL_ROOT", "C:\\ctl")],
+                "/c/ctl/bin/reims-ctl.exe",
+                start
+            ),
+            (
+                format!("{window}  & 'C:\\ctl\\bin\\reims-ctl.exe' doctor\n\n"),
+                "warning: C:\\ctl\\bin, CARGO_INSTALL_ROOT's bin, is on no PATH rustup set: add \
+                 it to your PATH (Windows' \"Edit environment variables for your account\") to \
+                 run reims-ctl by its name\n"
+                    .to_string()
+            )
+        );
+        assert_eq!(
+            note(true, &[], "/c/Users/u/.cargo/bin/reims-ctl.exe", start),
+            (format!("{window}  reims-ctl doctor\n"), String::new())
+        );
+    }
+
+    /// The installer's pacman on Windows (`pacman_tries`): an install that fails is run again,
+    /// after 5 seconds, up to three tries in all, each failed try saying so on a line of its own
+    /// after pacman's; the third try's failure stops the script with pacman's exit status. Here
+    /// a stand-in pacman, first on PATH, fails its first runs with exit 7, and `sleep` says
+    /// what it was asked to wait instead of waiting.
+    #[test]
+    fn the_installers_pacman_tries_three_times_and_stops_on_the_third_failure() {
+        let dir = std::env::var_os("CARGO_MANIFEST_DIR")
+            .expect("CARGO_MANIFEST_DIR: run the tests with cargo");
+        let text =
+            std::fs::read_to_string(Path::new(&dir).join("../../scripts/install-ctl.sh")).unwrap();
+        let function = script_function(&text, "pacman_tries");
+        // The install of git where pacman fails its first `fails` runs: the exit code, standard
+        // output and standard error. The stand-in writes each run's arguments to `runs`, which
+        // the script prints as it exits; it refuses to start with any other pacman first on PATH.
+        let install = |fails: u32| {
+            let script = r#"set -euo pipefail
+red= off=
+warn() { printf 'warning: %s\n' "$*" >&2; }
+sleep() { echo "sleep $*"; }
+d=$(mktemp -d)
+: > "$d/runs"
+trap 'sed "s/^/pacman ran: /" "$d/runs"; rm -rf "$d"' EXIT
+cat > "$d/pacman" <<EOF
+#!/bin/sh
+echo "\$*" >> "$d/runs"
+[ \$((\$(wc -l < "$d/runs"))) -gt FAILS ] && exit 0
+echo "error: failed to commit transaction (unexpected error)" >&2
+exit 7
+EOF
+chmod +x "$d/pacman"
+PATH="$d:$PATH"
+[ "$(command -v pacman)" = "$d/pacman" ] ||
+  { echo "the stand-in pacman is not first on PATH" >&2; exit 99; }
+FUNCTION
+pacman_tries -S --needed --noconfirm git
+echo installed
+"#
+            .replace("FAILS", &fails.to_string())
+            .replace("FUNCTION\n", &function);
+            let mut bash = bash();
+            bash.arg("-s")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                // On Windows, MSYS2's bash, as the installer runs in.
+                .env("MSYSTEM", "CLANG64")
+                .env("CHERE_INVOKING", "1");
+            let mut child = bash.spawn().unwrap();
+            std::io::Write::write_all(&mut child.stdin.take().unwrap(), script.as_bytes()).unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code(),
+                String::from_utf8(out.stdout).unwrap(),
+                String::from_utf8(out.stderr).unwrap(),
+            )
+        };
+        let ran = |n: usize| "pacman ran: -S --needed --noconfirm git\n".repeat(n);
+        let pacmans = "error: failed to commit transaction (unexpected error)\n";
+        let again = |n: u32| {
+            let w = format!("pacman failed (try {n} of 3, exit 7): trying again in 5 seconds");
+            format!("{pacmans}warning: {w}\n")
+        };
+        assert_eq!(
+            install(0),
+            (Some(0), format!("installed\n{}", ran(1)), String::new())
+        );
+        assert_eq!(
+            install(2),
+            (
+                Some(0),
+                format!("sleep 5\nsleep 5\ninstalled\n{}", ran(3)),
+                again(1) + &again(2)
+            )
+        );
+        assert_eq!(
+            install(3),
+            (
+                Some(7),
+                format!("sleep 5\nsleep 5\n{}", ran(3)),
+                again(1)
+                    + &again(2)
+                    + pacmans
+                    + "error: pacman failed (try 3 of 3, exit 7): stopping\n"
+            )
+        );
+    }
+
+    /// An install's record names its commit only once its last steps are done: a step that
+    /// fails, as reims-util's cargo install can, leaves the record without it, which `update`
+    /// takes for no current install and so runs the install script again, where a record naming
+    /// it had `update` answer "up to date" over the reims-util the failed step left.
+    #[test]
+    fn an_install_names_its_commit_only_once_its_last_steps_are_done() {
+        let env = crate::testenv::Env::new("install-record-steps");
+        let record = |commit: &str| Install {
+            repo: env.root.join("repo"),
+            commit: commit.into(),
+            qemu: paths::qemu_root().join(format!("20261205-000000-{commit}")),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        record("aaaaaaa").save().unwrap();
+        let failed = record("bbbbbbb").save_around(|| bail!("cargo install failed"));
+        assert!(failed.is_err());
+        let left = Install::load().unwrap().unwrap();
+        assert_eq!(left.commit, "");
+        assert_eq!(left.qemu, record("bbbbbbb").qemu);
+        record("bbbbbbb").save_around(|| Ok(())).unwrap();
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
+    }
+
+    /// The install's record is in the data directory, beside the QEMU builds it names: an
+    /// install into a scratch data directory records itself there, and the user's record stays
+    /// as it was, an earlier reims-ctl's in the config directory too, which the user's own
+    /// reims-ctl still reads; the user's next install moves that one to the data directory.
+    #[test]
+    fn an_install_is_recorded_beside_its_qemu_builds() {
+        let env = crate::testenv::Env::new("install-record");
+        let record = |commit: &str| Install {
+            repo: env.root.join("repo"),
+            commit: commit.into(),
+            qemu: paths::qemu_root().join(format!("20261118-000000-{commit}")),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        let own = env.root.join("data");
+        let old = paths::config_install_file();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, toml::to_string_pretty(&record("aaaaaaa")).unwrap()).unwrap();
+        let old_text = std::fs::read(&old).unwrap();
+        assert_eq!(Install::load().unwrap().unwrap().commit, "aaaaaaa");
+
+        let scratch = env.root.join("scratch");
+        env.set("REIMS_CTL_DATA_DIR", &scratch);
+        record("bbbbbbb").save().unwrap();
+        assert!(scratch.join("install.toml").is_file());
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
+        assert_eq!(std::fs::read(&old).unwrap(), old_text);
+
+        env.set("REIMS_CTL_DATA_DIR", &own);
+        assert_eq!(Install::load().unwrap().unwrap().commit, "aaaaaaa");
+        record("ccccccc").save().unwrap();
+        assert!(!old.exists());
+        assert!(own.join("install.toml").is_file());
+        assert_eq!(Install::load().unwrap().unwrap().commit, "ccccccc");
+        env.set("REIMS_CTL_DATA_DIR", &scratch);
+        assert_eq!(Install::load().unwrap().unwrap().commit, "bbbbbbb");
+    }
+
+    /// The install's save over a record this build can't read, as one that isn't UTF-8 or that its
+    /// mode keeps from the user, is refused, naming the file, and leaves the file byte for byte.
+    #[test]
+    fn the_install_s_save_over_a_record_this_build_cannot_read_leaves_it() {
+        let env = crate::testenv::Env::new("unreadable-install-record");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        crate::record::assert_unreadable_refused(&paths::install_file(), &|| record.save());
+    }
+
+    /// An install's record this build can't read, one that isn't UTF-8 or that isn't the record,
+    /// is not taken for none: its load is an error naming the file, not an earlier reims-ctl's
+    /// record in the config directory nor no install, and the file is left byte for byte.
+    #[test]
+    fn an_install_record_this_build_cannot_read_is_not_taken_for_none() {
+        let env = crate::testenv::Env::new("unreadable-install-load");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: String::new(),
+            shell: PathBuf::new(),
+        };
+        let old = paths::config_install_file();
+        std::fs::create_dir_all(old.parent().unwrap()).unwrap();
+        std::fs::write(&old, toml::to_string_pretty(&record).unwrap()).unwrap();
+        let file = paths::install_file();
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let held: [&[u8]; 2] = [b"commit = \"\xff\"\n", b"commit = 7\n"];
+        for held in held {
+            std::fs::write(&file, held).unwrap();
+            let e = format!("{:#}", Install::load().unwrap_err());
+            assert!(e.contains(&file.display().to_string()), "{e}");
+            assert_eq!(std::fs::read(&file).unwrap(), held);
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(Install::load().unwrap(), Some(record));
+    }
+
+    /// The install's record keeps what a newer reims-ctl wrote into it: a key of its own and a
+    /// table of its own stay as written, byte for byte, as an install records another commit,
+    /// whose line is all that changes.
+    #[test]
+    fn the_install_record_keeps_what_a_newer_build_wrote() {
+        let env = crate::testenv::Env::new("newer-install-record");
+        let record = Install {
+            repo: env.root.join("repo"),
+            commit: "aaaaaaa".into(),
+            qemu: paths::qemu_root().join("20261118-000000-aaaaaaa"),
+            installed_at: "2026-12-03 10:00:00 -0800".into(),
+            shell: PathBuf::new(),
+        };
+        record.save().unwrap();
+        let file = paths::install_file();
+        let ours = std::fs::read_to_string(&file).unwrap();
+        let line = "commit = \"aaaaaaa\"\n";
+        let newer = ours.replacen(line, &format!("{line}channel = \"development\"\n"), 1)
+            + "\n[library]\nmetal2vulkan = \"0123abc\"\n";
+        assert!(newer.contains("channel = "), "{newer}");
+        std::fs::write(&file, &newer).unwrap();
+        let mut i = Install::load().unwrap().unwrap();
+        assert_eq!(i, record);
+        i.commit = "bbbbbbb".into();
+        i.save().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&file).unwrap(),
+            newer.replacen(line, "commit = \"bbbbbbb\"\n", 1)
+        );
+    }
+
+    /// Backend names, as `audio_backends` lists them.
+    fn names(s: &[&str]) -> Vec<String> {
+        s.iter().map(|x| x.to_string()).collect()
+    }
+
+    /// A host's sound in `dir`, which holds no sound server's socket and no ALSA device: its
+    /// runtime directory, `run` (with PulseAudio's `run/pulse`), and its ALSA devices, `snd`,
+    /// each of which the user may open.
+    fn sound_host(dir: &Path) -> crate::os::SoundHost {
+        let host = crate::os::SoundHost {
+            runtime_dir: Some(dir.join("run")),
+            alsa_dir: dir.join("snd"),
+            may_open: |_| true,
+        };
+        std::fs::create_dir_all(dir.join("run").join("pulse")).unwrap();
+        std::fs::create_dir_all(&host.alsa_dir).unwrap();
+        host
+    }
+
+    /// A QEMU built with PulseAudio's and ALSA's backends, on a host where no sound server runs
+    /// and that has no ALSA device, gets `none`: its `pa` exits at QEMU's start there ("could
+    /// not stat pidfile"), which a VM that names no backend met where the backend was chosen by
+    /// what QEMU was built with alone. So does one with PipeWire's too, and one on a host whose
+    /// runtime directory is not set.
+    #[test]
+    fn a_qemu_with_pulse_on_a_host_with_no_sound_gets_none() {
+        let dir = crate::testenv::SocketDir::new("snd-none");
+        let host = sound_host(&dir.0);
+        let pulse = names(&["none", "alsa", "pa"]);
+        assert_eq!(default_audio_backend(&pulse, &host), "none");
+        let all = names(&["none", "alsa", "pa", "pipewire"]);
+        assert_eq!(default_audio_backend(&all, &host), "none");
+        let unset = crate::os::SoundHost {
+            runtime_dir: None,
+            ..host
+        };
+        assert_eq!(default_audio_backend(&all, &unset), "none");
+    }
+
+    /// ALSA answers only where the user may open a listed playback node: a QEMU with ALSA's and
+    /// PulseAudio's backends, on a host with no sound server whose playback nodes the user can't
+    /// open (an ssh or service session of a user with no `audio` group, which the seat's ACL
+    /// leaves out), gets `none`, and the start says so; where it may open one of them, `alsa`.
+    #[test]
+    fn alsa_answers_only_with_a_playback_node_the_user_may_open() {
+        let dir = crate::testenv::SocketDir::new("snd-alsa");
+        let host = sound_host(&dir.0);
+        for node in ["pcmC0D3p", "pcmC1D0p"] {
+            std::fs::write(host.alsa_dir.join(node), "").unwrap();
+        }
+        let built = names(&["none", "alsa", "pa"]);
+        let shut = crate::os::SoundHost {
+            may_open: |_| false,
+            ..host.clone()
+        };
+        let chosen = default_audio_backend(&built, &shut);
+        assert_eq!(chosen, "none");
+        assert!(crate::qemu::silent_note(&chosen, &built).is_some());
+        let one = crate::os::SoundHost {
+            may_open: |p| p.ends_with("pcmC1D0p"),
+            ..host.clone()
+        };
+        assert_eq!(default_audio_backend(&built, &one), "alsa");
+        assert_eq!(default_audio_backend(&built, &host), "alsa");
+    }
+
+    /// Leaves at `path` the socket of a server that ended: a socket file on which nothing
+    /// listens. A datagram socket's, so that a child another test forks meanwhile, holding a copy
+    /// of it until its exec, still takes no stream's connect, as a listener's copy would.
+    #[cfg(unix)]
+    fn left_behind(path: &Path) {
+        drop(std::os::unix::net::UnixDatagram::bind(path).unwrap());
+        assert!(path.exists());
+    }
+
+    /// The default backend is the first this QEMU has whose server or device answers: PipeWire's
+    /// socket, then PulseAudio's with its pid file, then an ALSA playback device. A socket whose
+    /// server ended is passed over, as is PulseAudio's without its pid file, and ALSA's capture
+    /// and control nodes are no playback device. Where QEMU could not be asked, the installer's
+    /// QEMU's backends are taken.
+    #[cfg(unix)]
+    #[test]
+    fn audio_backend_is_the_first_that_answers() {
+        use crate::os::UnixListener;
+        let dir = crate::testenv::SocketDir::new("snd");
+        let host = sound_host(&dir.0);
+        let run = host.runtime_dir.clone().unwrap();
+        let native = run.join("pulse").join("native");
+        let pick = |built: &[&str]| default_audio_backend(&names(built), &host);
+        let all = ["none", "alsa", "pa", "pipewire"];
+        for node in ["controlC0", "pcmC0D0c"] {
+            std::fs::write(host.alsa_dir.join(node), "").unwrap();
+        }
+        assert_eq!(pick(&all), "none");
+        std::fs::write(host.alsa_dir.join("pcmC0D3p"), "").unwrap();
+        assert_eq!(pick(&all), "alsa");
+
+        let pulse = UnixListener::bind(&native).unwrap();
+        assert_eq!(pick(&all), "alsa", "no pulse/pid");
+        std::fs::write(run.join("pulse").join("pid"), "1\n").unwrap();
+        assert_eq!(pick(&all), "pa");
+
+        left_behind(&run.join("pipewire-0"));
+        assert_eq!(pick(&all), "pa");
+        // PulseAudio's server ends, its socket and pid file left behind.
+        drop(pulse);
+        std::fs::remove_file(&native).unwrap();
+        left_behind(&native);
+        assert_eq!(pick(&all), "alsa");
+
+        std::fs::remove_file(run.join("pipewire-0")).unwrap();
+        let _pipewire = UnixListener::bind(run.join("pipewire-0")).unwrap();
+        assert_eq!(pick(&all), "pipewire");
+        assert_eq!(pick(&["none", "alsa", "pa"]), "alsa");
+        assert_eq!(pick(&["none", "sdl"]), "sdl");
+        assert_eq!(pick(&["none", "dbus"]), "none");
+        let installer = if cfg!(windows) { "dsound" } else { "pipewire" };
+        assert_eq!(pick(&[]), installer);
+    }
+}

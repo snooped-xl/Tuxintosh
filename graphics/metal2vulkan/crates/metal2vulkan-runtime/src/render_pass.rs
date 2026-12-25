@@ -1,0 +1,1230 @@
+//! Render pass objects: how a device without the attachment feedback loop renders a pass.
+//!
+//! Such a device (`Core::feedback_loop` false) renders every pass through a core render pass
+//! object of one subpass (`vkCmdBeginRenderPass2`), with a framebuffer of its views, in place of
+//! dynamic rendering, and makes every render pipeline against a render pass object of its
+//! attachments' formats and samples ([`RenderPasses::compat`]), in one of two forms:
+//!
+//! - Own inputs: the drawing subpass takes each colour attachment below
+//!   [`IN_PLACE_COLORS`], but a second plane, as the
+//!   input attachment of the same index too, in the general layout, the one Vulkan leaves a colour
+//!   and input attachment of one subpass (`VUID-VkSubpassDescription2-layout-02528`), and depends
+//!   on itself, from colour attachment writes to input attachment reads, by region, so a barrier
+//!   may be recorded inside it. A single-sample pass of this form with one or more colour
+//!   attachments prepends an empty subpass 0 that references the pass's attachments and feeds the
+//!   drawing subpass (subpass 1) through a by-region dependency, so attachment loads complete in
+//!   subpass 0 and tile-based renderers stay on their on-chip tile path across load and input
+//!   attachment reads; single-sample passes carry no resolve attachments, so render pass
+//!   compatibility across both subpasses holds (Vulkan 1.4, section 8.3). A pass takes it where
+//!   each colour it attaches below that bound is its own input ([`own_input`]): its view takes the
+//!   input attachment usage and the pass renders it in place. A draw of it reads such a colour at
+//!   its own pixel in place (`crate::render_encoder`).
+//! - No inputs: the subpass takes no input attachment and has no dependency. Every other pass
+//!   takes it, and a draw of it reads an attachment through the copy form.
+//!
+//! Each render pipeline content makes its `VkPipeline`s against both forms' objects of its
+//! formats (`crate::render`), and a draw takes the one of its pass's form ([`Begun::inputs`]). So
+//! the object a pipeline is made against is a function of the attachments' formats and samples and
+//! of the form alone, which the pipeline state knows ([`Form`]): one `VkPipeline` of each form
+//! serves every pass of those formats, by Vulkan's render pass compatibility (Vulkan 1.4, section
+//! 8.3), which compares the attachment references' formats and samples, and ignores the
+//! attachments' layouts, their load and store operations and, of one subpass, its resolves. The
+//! pass's object and the pipeline's lay the colours, the second planes and the depth and stencil
+//! attachment first, in the same order, with the same input references and dependency, so they
+//! are otherwise identical, as that section asks; a pass's resolves come after them, which render
+//! passes of one subpass may differ in. Each input reference names its colour attachment itself,
+//! so the input attachments of both alias the same colour slots.
+//!
+//! A pass's begin names its own render pass object, of its attachments' load and store operations,
+//! layouts and resolves, and, where the encoder ends its rendering early and begins it again, that
+//! object's twin that loads every attachment, made at the first such end ([`Begun::resume`]); a
+//! framebuffer of the pass's views, made with its own object; and the clear values. Each command
+//! buffer keeps what its passes began through until it retires. The device keeps the last [`KEPT`]
+//! render pass objects its passes began, and the last [`KEPT`] framebuffers ([`Framed`]): a
+//! framebuffer names its views and was made with an object, and a texture frees its views as it
+//! goes, after which Vulkan may give another view a freed one's handle, and "once an object is
+//! freed or destroyed it must not be accessed again, either directly or via access through another
+//! object" (vkspec 1.4.366, 3.3.1, Object Lifetime). So a kept framebuffer is begun again only
+//! where its object and every view are alive and the pass's own, which [`Framed::matches`] holds,
+//! and one whose object or a view is gone matches no pass and goes at the next miss. It may
+//! outlive them, as Vulkan destroys objects in any order but a parent after its children, and "when
+//! destroying or freeing an object, implementations must not access any memory or other objects
+//! that may otherwise be accessed when the object is accessed" (the same section). A pass with a
+//! view no texture's list holds (a plane's stand-in, a resolve image's view) makes a framebuffer of
+//! its own. A command buffer keeps each framebuffer it began a pass through until it retires,
+//! whether or not the device's list still holds it, so none is freed while pending work names it.
+//! An imageless framebuffer, which names no view, is not taken: it states each attachment's format
+//! list, at least the attachment's format (`VUID-VkFramebufferCreateInfo-flags-03205`), equal to the
+//! list its image was made with (`VUID-VkRenderPassBeginInfo-framebuffer-03214`), and a drawable's
+//! swapchain may make its images with none. A depth or stencil format's aspect the pass does not
+//! attach is loaded and not stored (`VK_ATTACHMENT_STORE_OP_NONE`), so its texels stay as they
+//! were, as a dynamic rendering without that attachment leaves them.
+
+use crate::counters::Gauge;
+use crate::device::{lock, Core};
+use crate::error::Error;
+use crate::pass::{DiscardMask, Pass, RenderPassDescriptor, Target};
+use crate::reaper::{Free, Job};
+use crate::texture::AttachmentView;
+use ash::vk;
+use metal2vulkan::pipeline::IN_PLACE_COLORS;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
+
+/// The most render pass objects, and the most framebuffers, the device keeps for its recent
+/// passes.
+pub(crate) const KEPT: usize = 64;
+
+#[cfg(test)]
+thread_local! {
+    /// The framebuffers this thread's passes made (`vkCreateFramebuffer`), which a test reads.
+    pub(crate) static FRAMEBUFFERS_MADE: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The attachments' formats and samples of a pass, which a render pipeline knows: what a render
+/// pass object it is made against holds, and what Vulkan's render pass compatibility compares.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Form {
+    /// Each colour attachment's format by index, `UNDEFINED` for none, and past them the second
+    /// planes of the colours Metal holds in two planes.
+    pub(crate) colors: Vec<vk::Format>,
+    /// How many of `colors`' last entries are second planes, which are no input attachments.
+    pub(crate) planes: usize,
+    /// The depth and the stencil attachment's formats, `UNDEFINED` for none: one attachment of
+    /// the format, where both are set.
+    pub(crate) depth: vk::Format,
+    pub(crate) stencil: vk::Format,
+    pub(crate) samples: vk::SampleCountFlags,
+}
+
+/// An attachment of a render pass object: of `format` and `samples`, loaded and stored by its
+/// operations, in `layout` from its pass's begin to its end, as every reference names it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct Described {
+    format: vk::Format,
+    samples: vk::SampleCountFlags,
+    load: vk::AttachmentLoadOp,
+    store: vk::AttachmentStoreOp,
+    stencil_load: vk::AttachmentLoadOp,
+    stencil_store: vk::AttachmentStoreOp,
+    layout: vk::ImageLayout,
+}
+
+impl Described {
+    /// A colour attachment's.
+    fn color(
+        format: vk::Format,
+        samples: vk::SampleCountFlags,
+        (load, store): (vk::AttachmentLoadOp, vk::AttachmentStoreOp),
+        layout: vk::ImageLayout,
+    ) -> Described {
+        Described {
+            format,
+            samples,
+            load,
+            store,
+            stencil_load: vk::AttachmentLoadOp::DONT_CARE,
+            stencil_store: vk::AttachmentStoreOp::DONT_CARE,
+            layout,
+        }
+    }
+}
+
+/// A render pass object of one subpass: its attachments, and the attachments its subpass
+/// references, each by its place in `attachments`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) struct Shape {
+    attachments: Vec<Described>,
+    /// Each colour attachment's, by index, then each second plane's; `None` for an index the pass
+    /// does not attach.
+    colors: Vec<Option<u32>>,
+    /// Of the own inputs form, each input attachment's, by its `InputAttachmentIndex`: its colour
+    /// attachment's. `None` for the no inputs form, whose subpass takes none and has no
+    /// dependency.
+    inputs: Option<Vec<Option<u32>>>,
+    /// Each colour attachment's resolve, as `colors`; empty where none resolves.
+    resolves: Vec<Option<u32>>,
+    depth_stencil: Option<u32>,
+    /// The depth and stencil attachment's resolve, with its depth and its stencil mode.
+    depth_stencil_resolve: Option<(u32, vk::ResolveModeFlags, vk::ResolveModeFlags)>,
+}
+
+impl Shape {
+    /// The object a pipeline of `form` is made against, of the own inputs form where `inputs`,
+    /// else of the no inputs form: its attachments loaded and stored, the colours of the own
+    /// inputs form in the general layout, and the rest in the attachment layout.
+    pub(crate) fn of(form: &Form, inputs: bool) -> Shape {
+        let mut attachments = Vec::new();
+        let ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::STORE);
+        let layout = match inputs {
+            true => vk::ImageLayout::GENERAL,
+            false => vk::ImageLayout::ATTACHMENT_OPTIMAL,
+        };
+        let colors: Vec<Option<u32>> = (form.colors.iter())
+            .map(|&format| {
+                (format != vk::Format::UNDEFINED).then(|| {
+                    attachments.push(Described::color(format, form.samples, ops, layout));
+                    attachments.len() as u32 - 1
+                })
+            })
+            .collect();
+        let inputs = inputs.then(|| colors[..colors.len().min(IN_PLACE_COLORS as usize)].to_vec());
+        let format = match form.depth {
+            vk::Format::UNDEFINED => form.stencil,
+            depth => depth,
+        };
+        let depth_stencil = (format != vk::Format::UNDEFINED).then(|| {
+            attachments.push(Described {
+                format,
+                samples: form.samples,
+                load: ops.0,
+                store: ops.1,
+                stencil_load: ops.0,
+                stencil_store: ops.1,
+                layout: vk::ImageLayout::ATTACHMENT_OPTIMAL,
+            });
+            attachments.len() as u32 - 1
+        });
+        Shape {
+            attachments,
+            colors,
+            inputs,
+            resolves: Vec::new(),
+            depth_stencil,
+            depth_stencil_resolve: None,
+        }
+    }
+
+    /// Store operations do not participate in render pass compatibility. Colour slots may
+    /// have holes, whereas attachment descriptions are packed.
+    pub(crate) fn discarding(&self, mask: DiscardMask) -> Shape {
+        let mut shape = self.clone();
+        for (i, at) in self.colors.iter().enumerate() {
+            if let Some(at) = at.filter(|_| mask.color(i)) {
+                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+            }
+        }
+        if let Some(at) = self.depth_stencil {
+            if mask.depth {
+                shape.attachments[at as usize].store = vk::AttachmentStoreOp::DONT_CARE;
+            }
+            if mask.stencil {
+                shape.attachments[at as usize].stencil_store = vk::AttachmentStoreOp::DONT_CARE;
+            }
+        }
+        shape
+    }
+
+    /// The same object with every attachment but a resolve's loaded: a pass's begin again after
+    /// its encoder ended its rendering early, which loads what it stored. A resolve's attachment,
+    /// which each resolve writes whole, keeps its load.
+    pub(crate) fn resumed(&self) -> Shape {
+        let mut shape = self.clone();
+        for a in &mut shape.attachments {
+            a.load = vk::AttachmentLoadOp::LOAD;
+            a.stencil_load = vk::AttachmentLoadOp::LOAD;
+        }
+        let resolves = (self.resolves.iter().flatten())
+            .chain((self.depth_stencil_resolve.iter()).map(|(at, _, _)| at));
+        for &at in resolves {
+            shape.attachments[at as usize] = self.attachments[at as usize];
+        }
+        shape
+    }
+
+    /// Whether this render pass object prepends an empty subpass 0 before its drawing subpass:
+    /// a single-sample pass of the own inputs form with one or more colour attachments.
+    ///
+    /// Single-sample passes have no resolve attachments, so a pipeline's compatibility object and
+    /// each pass's object keep identical attachment references across both subpasses (Vulkan 1.4,
+    /// section 8.3). Separating attachment loads (subpass 0) from in-place input attachment reads
+    /// (subpass 1) through a by-region dependency keeps tile-based renderers on their on-chip tile
+    /// path across load and `subpassLoad`.
+    pub(crate) fn two_subpasses(&self) -> bool {
+        self.inputs.is_some()
+            && self.colors.iter().flatten().count() >= 1
+            && self.resolves.is_empty()
+            && self.depth_stencil_resolve.is_none()
+            && (self.attachments.iter()).all(|a| a.samples == vk::SampleCountFlags::TYPE_1)
+    }
+
+    /// The drawing subpass's self-dependency (`dstAccessMask`, `dependencyFlags`), identical
+    /// between a pipeline's compatibility render pass ([`Shape::of`]) and every active render pass
+    /// of the same form so Vulkan render pass compatibility (`VUID-vkCmdDraw-renderPass-02684`)
+    /// holds before and after `feedback_moves`.
+    ///
+    /// - When `self.inputs.is_some()`, covers `INPUT_ATTACHMENT_READ` by region.
+    /// - When `feedback_loop` holds on a pass with colour attachments, includes `SHADER_READ` and
+    ///   `VK_DEPENDENCY_FEEDBACK_LOOP_BIT_EXT` by region on both own-inputs and no-inputs forms.
+    pub(crate) fn self_dependency(
+        &self,
+        feedback_loop: bool,
+    ) -> Option<(vk::AccessFlags, vk::DependencyFlags)> {
+        let feedback = feedback_loop && self.colors.iter().any(Option::is_some);
+        if self.inputs.is_none() && !feedback {
+            return None;
+        }
+        let mut dst_access = vk::AccessFlags::empty();
+        if self.inputs.is_some() {
+            dst_access |= vk::AccessFlags::INPUT_ATTACHMENT_READ;
+        }
+        if feedback {
+            dst_access |= vk::AccessFlags::SHADER_READ;
+        }
+        let mut dep_flags = vk::DependencyFlags::BY_REGION;
+        if feedback {
+            dep_flags |= vk::DependencyFlags::FEEDBACK_LOOP_EXT;
+        }
+        Some((dst_access, dep_flags))
+    }
+
+    /// Makes the render pass object on `core`'s device.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    fn make(&self, core: &Arc<Core>) -> Result<Arc<Object>, Error> {
+        let reference = |at: Option<u32>, layout, aspect| {
+            vk::AttachmentReference2::default()
+                .attachment(at.unwrap_or(vk::ATTACHMENT_UNUSED))
+                .layout(match at {
+                    Some(at) => self.attachments[at as usize].layout,
+                    None => layout,
+                })
+                .aspect_mask(aspect)
+        };
+        let attachments: Vec<vk::AttachmentDescription2> = (self.attachments.iter())
+            .map(|a| {
+                vk::AttachmentDescription2::default()
+                    .format(a.format)
+                    .samples(a.samples)
+                    .load_op(a.load)
+                    .store_op(a.store)
+                    .stencil_load_op(a.stencil_load)
+                    .stencil_store_op(a.stencil_store)
+                    .initial_layout(a.layout)
+                    .final_layout(a.layout)
+            })
+            .collect();
+        let none = vk::ImageAspectFlags::empty();
+        let general = vk::ImageLayout::GENERAL;
+        let colors: Vec<_> = (self.colors.iter())
+            .map(|&at| reference(at, general, none))
+            .collect();
+        let inputs: Vec<_> = (self.inputs.iter().flatten())
+            .map(|&at| reference(at, general, vk::ImageAspectFlags::COLOR))
+            .collect();
+        let resolves: Vec<_> = (self.resolves.iter())
+            .map(|&at| reference(at, general, none))
+            .collect();
+        let depth_stencil = self
+            .depth_stencil
+            .map(|at| reference(Some(at), general, none));
+        let depth_stencil_resolved =
+            (self.depth_stencil_resolve).map(|(at, _, _)| reference(Some(at), general, none));
+        let mut resolve = vk::SubpassDescriptionDepthStencilResolve::default();
+        let mut subpass = vk::SubpassDescription2::default()
+            .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+            .color_attachments(&colors)
+            .input_attachments(&inputs);
+        // Only the own inputs form can read colours through input attachments. Order those
+        // reads after the colour writes of earlier primitives in the same draw.
+        let ordered = self.inputs.is_some() && core.raster_order;
+        if ordered {
+            subpass = subpass.flags(
+                vk::SubpassDescriptionFlags::RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_EXT,
+            );
+        }
+        if !resolves.is_empty() {
+            subpass = subpass.resolve_attachments(&resolves);
+        }
+        if let Some(depth_stencil) = &depth_stencil {
+            subpass = subpass.depth_stencil_attachment(depth_stencil);
+        }
+        if let (Some(resolved), Some((_, depth, stencil))) =
+            (&depth_stencil_resolved, self.depth_stencil_resolve)
+        {
+            resolve = resolve
+                .depth_resolve_mode(depth)
+                .stencil_resolve_mode(stencil)
+                .depth_stencil_resolve_attachment(resolved);
+            subpass = subpass.push_next(&mut resolve);
+        }
+        let two_subpasses = core.adreno_two_subpasses && self.two_subpasses();
+        let active = u32::from(two_subpasses);
+        let mut subpasses = Vec::with_capacity(if two_subpasses { 2 } else { 1 });
+        if two_subpasses {
+            let mut load_subpass = vk::SubpassDescription2::default()
+                .pipeline_bind_point(vk::PipelineBindPoint::GRAPHICS)
+                .color_attachments(&colors);
+            if let Some(depth_stencil) = &depth_stencil {
+                load_subpass = load_subpass.depth_stencil_attachment(depth_stencil);
+            }
+            subpasses.push(load_subpass);
+        }
+        subpasses.push(subpass);
+        // Self-dependency on the drawing subpass (`Shape::self_dependency`), kept identical between
+        // pipeline compatibility passes and active passes (`VUID-vkCmdDraw-renderPass-02684`), and
+        // kept with the rasterization-order flag too so an in-subpass barrier stays legal
+        // (`VUID-vkCmdPipelineBarrier2-None-07889`).
+        let mut dependencies = match self.self_dependency(core.feedback_loop) {
+            Some((dst_access, dep_flags)) => vec![vk::SubpassDependency2::default()
+                .src_subpass(active)
+                .dst_subpass(active)
+                .src_stage_mask(vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT)
+                .dst_stage_mask(vk::PipelineStageFlags::FRAGMENT_SHADER)
+                .src_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .dst_access_mask(dst_access)
+                .dependency_flags(dep_flags)],
+            None => Vec::new(),
+        };
+        if two_subpasses {
+            let mut src_stage = vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            let mut dst_stage = vk::PipelineStageFlags::FRAGMENT_SHADER
+                | vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT;
+            let mut src_access =
+                vk::AccessFlags::COLOR_ATTACHMENT_READ | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+            let mut dst_access = vk::AccessFlags::INPUT_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_READ
+                | vk::AccessFlags::COLOR_ATTACHMENT_WRITE;
+            if depth_stencil.is_some() {
+                let ds_stage = vk::PipelineStageFlags::EARLY_FRAGMENT_TESTS
+                    | vk::PipelineStageFlags::LATE_FRAGMENT_TESTS;
+                src_stage |= ds_stage;
+                dst_stage |= ds_stage;
+                src_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+                dst_access |= vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_READ
+                    | vk::AccessFlags::DEPTH_STENCIL_ATTACHMENT_WRITE;
+            }
+            dependencies.push(
+                vk::SubpassDependency2::default()
+                    .src_subpass(0)
+                    .dst_subpass(1)
+                    .src_stage_mask(src_stage)
+                    .dst_stage_mask(dst_stage)
+                    .src_access_mask(src_access)
+                    .dst_access_mask(dst_access)
+                    .dependency_flags(vk::DependencyFlags::BY_REGION),
+            );
+        }
+        let info = vk::RenderPassCreateInfo2::default()
+            .attachments(&attachments)
+            .subpasses(&subpasses)
+            .dependencies(&dependencies);
+        // SAFETY: the info is valid: each attachment's layout suits each reference to it, a colour
+        // attachment that is an input attachment too in the general layout, and every dependency
+        // uses framebuffer-space stages by region.
+        let pass = unsafe { core.device.create_render_pass2(&info, None) }
+            .map_err(Error::vulkan("vkCreateRenderPass2"))?;
+        // SAFETY: `pass` is a valid render pass created on `core.device`.
+        let granularity = unsafe { core.device.get_render_area_granularity(pass) };
+        core.counters.rise(Gauge::RenderPasses);
+        Ok(Arc::new(Object {
+            core: Arc::clone(core),
+            pass,
+            ordered,
+            subpass: active,
+            granularity,
+        }))
+    }
+}
+
+/// A render pass object, freed through the reaper once no pipeline, framebuffer, command buffer
+/// or the device's list holds it: after the pipelines made against it, whose frees its holder gave
+/// the reaper first.
+pub(crate) struct Object {
+    core: Arc<Core>,
+    pass: vk::RenderPass,
+    /// The subpass orders colour input attachment reads within a draw
+    /// (`VK_SUBPASS_DESCRIPTION_RASTERIZATION_ORDER_ATTACHMENT_COLOR_ACCESS_BIT_EXT`): a pipeline
+    /// made against it that reads input attachments takes the blend flag that orders its reads
+    /// (`RenderCompiled::create`), and one that reads none takes none.
+    pub(crate) ordered: bool,
+    subpass: u32,
+    granularity: vk::Extent2D,
+}
+
+impl Object {
+    pub(crate) fn handle(&self) -> vk::RenderPass {
+        self.pass
+    }
+
+    pub(crate) fn subpass(&self) -> u32 {
+        self.subpass
+    }
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        (self.core.reaper).give(Job::Free(Free::RenderPass(self.pass)));
+    }
+}
+
+/// A framebuffer of a pass's views, freed through the reaper once neither the device's list nor
+/// a command buffer not yet retired holds it. Each pass that begins through it holds the render
+/// pass object it was made with ([`BegunHeld`]).
+struct Framebuffer {
+    core: Arc<Core>,
+    framebuffer: vk::Framebuffer,
+}
+
+impl Drop for Framebuffer {
+    fn drop(&mut self) {
+        (self.core.reaper).give(Job::Free(Free::Framebuffer(self.framebuffer)));
+    }
+}
+
+/// The last [`KEPT`] values made, by key, each with the number of its last use.
+pub(crate) struct Kept<K, V> {
+    entries: Vec<(K, V, u64)>,
+    uses: u64,
+}
+
+impl<K: PartialEq, V: Clone> Kept<K, V> {
+    pub(crate) fn find(&mut self, key: &K) -> Option<V> {
+        self.find_by(|k| k == key)
+    }
+}
+
+impl<K, V: Clone> Kept<K, V> {
+    pub(crate) const fn new() -> Kept<K, V> {
+        Kept {
+            entries: Vec::new(),
+            uses: 0,
+        }
+    }
+
+    /// The value of the first key `matches` takes, now the most recently used.
+    fn find_by(&mut self, matches: impl Fn(&K) -> bool) -> Option<V> {
+        self.uses += 1;
+        let uses = self.uses;
+        let (_, value, used) = self.entries.iter_mut().find(|(k, _, _)| matches(k))?;
+        *used = uses;
+        Some(value.clone())
+    }
+
+    /// Forgets every value whose key `keep` does not take.
+    fn retain(&mut self, keep: impl Fn(&K) -> bool) {
+        self.entries.retain(|(k, _, _)| keep(k));
+    }
+
+    /// Keeps `value` under `key`, in place of the least recently used past [`KEPT`].
+    pub(crate) fn keep(&mut self, key: K, value: V) {
+        if self.entries.len() >= KEPT {
+            let least = (self.entries.iter().enumerate())
+                .min_by_key(|(_, (_, _, used))| *used)
+                .map(|(at, _)| at);
+            if let Some(at) = least {
+                self.entries.swap_remove(at);
+            }
+        }
+        self.uses += 1;
+        self.entries.push((key, value, self.uses));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+    }
+}
+
+/// What a framebuffer the device keeps was made of: the render pass object it was made with, its
+/// render area and layers, and each of its views as its texture's list holds it, by its place in
+/// the object's attachments. Each is held weakly, so a kept framebuffer keeps no object or view
+/// alive: a `Weak` keeps only its allocation, which no other object or view can then take.
+struct Framed {
+    pass: Weak<Object>,
+    reach: [u32; 2],
+    layers: u32,
+    views: Vec<Weak<AttachmentView>>,
+}
+
+impl Framed {
+    /// Whether the framebuffer is the one a pass of `p` begins through `pass` and the views of
+    /// `laid`: of the same object and the same views, by address, and of the same render area and
+    /// layers. The pass holds `pass` and each view by an `Arc`, so each is alive, and a view is not
+    /// evicted from its texture's list while a hold of it lives (`crate::texture::AttachmentView`),
+    /// so its handle is valid. A `Weak` of the same address is of that same allocation, as a
+    /// `Weak` keeps its allocation, and no other object or view takes it while the `Weak` lives:
+    /// so a match is a framebuffer made with that live object and those live views, and one whose
+    /// object or a view is gone, which Vulkan forbids beginning ("must not be accessed again ...
+    /// via access through another object"), matches no pass. No `Weak` is upgraded: the pass's own
+    /// holds prove them alive.
+    fn matches(&self, pass: &Arc<Object>, p: &Pass, laid: &[Laid]) -> bool {
+        let same = |w: &Weak<AttachmentView>, l: &Laid| {
+            (l.held).is_some_and(|held| Weak::as_ptr(w) == Arc::as_ptr(held))
+        };
+        Weak::as_ptr(&self.pass) == Arc::as_ptr(pass)
+            && self.reach == p.reach
+            && self.layers == p.layers
+            && self.views.len() == laid.len()
+            && self.views.iter().zip(laid).all(|(w, l)| same(w, l))
+    }
+
+    /// Whether its object and each of its views are alive, so a pass may match it.
+    fn lives(&self) -> bool {
+        self.pass.strong_count() > 0 && self.views.iter().all(|v| v.strong_count() > 0)
+    }
+}
+
+/// The render pass objects and framebuffers a device without the feedback loop keeps for its
+/// recent passes.
+struct Keeps {
+    passes: Kept<Shape, Arc<Object>>,
+    framebuffers: Kept<Framed, Arc<Framebuffer>>,
+}
+
+impl Keeps {
+    /// The render pass object of `shape`: the one the device keeps, else a new one, which it
+    /// keeps.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    fn pass(&mut self, core: &Arc<Core>, shape: &Shape) -> Result<Arc<Object>, Error> {
+        if let Some(kept) = self.passes.find(shape) {
+            return Ok(kept);
+        }
+        let made = shape.make(core)?;
+        self.passes.keep(shape.clone(), Arc::clone(&made));
+        Ok(made)
+    }
+
+    /// The framebuffer of `p`'s views, `laid`, made with `pass`: the one the device keeps
+    /// ([`Framed::matches`]), else a new one, which it keeps in place of every one it keeps whose
+    /// object or a view is gone. Where a view is held by no texture's list, a new one of the
+    /// pass's alone: such a view may be freed while the framebuffer lives, and its handle given
+    /// to another view.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    fn framebuffer(
+        &mut self,
+        core: &Arc<Core>,
+        pass: &Arc<Object>,
+        p: &Pass,
+        laid: &[Laid],
+    ) -> Result<Arc<Framebuffer>, Error> {
+        if laid.iter().any(|l| l.held.is_none()) {
+            return framebuffer(core, pass, laid, p);
+        }
+        if let Some(kept) = self.framebuffers.find_by(|f| f.matches(pass, p, laid)) {
+            return Ok(kept);
+        }
+        let made = framebuffer(core, pass, laid, p)?;
+        self.framebuffers.retain(Framed::lives);
+        let framed = Framed {
+            pass: Arc::downgrade(pass),
+            reach: p.reach,
+            layers: p.layers,
+            views: (laid.iter())
+                .filter_map(|l| l.held.map(Arc::downgrade))
+                .collect(),
+        };
+        self.framebuffers.keep(framed, Arc::clone(&made));
+        Ok(made)
+    }
+}
+
+/// A render pass object pipelines are made against: of `form`, of the own inputs form where
+/// `inputs`, else of the no inputs form.
+struct Compat {
+    form: Form,
+    inputs: bool,
+    object: Weak<Object>,
+}
+
+/// The render pass objects a device without the feedback loop keeps.
+pub(crate) struct RenderPasses {
+    /// The render pass objects pipelines are made against, held by the pipeline contents made
+    /// against each.
+    compat: Mutex<Vec<Compat>>,
+    kept: Mutex<Keeps>,
+}
+
+impl RenderPasses {
+    pub(crate) fn new() -> RenderPasses {
+        RenderPasses {
+            compat: Mutex::new(Vec::new()),
+            kept: Mutex::new(Keeps {
+                passes: Kept::new(),
+                framebuffers: Kept::new(),
+            }),
+        }
+    }
+
+    /// The render pass object a render pipeline of `form` is made against, of the own inputs
+    /// form where `inputs`, else of the no inputs form: the one the device holds of them while a
+    /// pipeline content holds it, else a new one.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    pub(crate) fn compat(
+        &self,
+        core: &Arc<Core>,
+        form: &Form,
+        inputs: bool,
+    ) -> Result<Arc<Object>, Error> {
+        let mut compat = lock(&self.compat);
+        if let Some(held) = (compat.iter())
+            .find(|c| c.form == *form && c.inputs == inputs)
+            .and_then(|c| c.object.upgrade())
+        {
+            return Ok(held);
+        }
+        compat.retain(|c| c.object.strong_count() > 0);
+        let made = Shape::of(form, inputs).make(core)?;
+        compat.push(Compat {
+            form: form.clone(),
+            inputs,
+            object: Arc::downgrade(&made),
+        });
+        Ok(made)
+    }
+
+    /// Forgets every render pass object and framebuffer the device keeps: at its teardown, as
+    /// each holds the core.
+    pub(crate) fn clear(&self) {
+        let mut kept = lock(&self.kept);
+        kept.framebuffers.clear();
+        kept.passes.clear();
+        drop(kept);
+        lock(&self.compat).clear();
+    }
+}
+
+/// What a render pass object's subpass references, each by its attachment's format and samples,
+/// `None` for none: its colour attachments, its input attachments (`None` for the no inputs
+/// form's), its resolves and its depth and stencil attachment. Two objects are compatible where
+/// these are equal but for the resolves of one subpass (Vulkan's render pass compatibility).
+#[cfg(test)]
+pub(crate) type References = (
+    [Vec<Option<(vk::Format, vk::SampleCountFlags)>>; 3],
+    Option<Vec<Option<(vk::Format, vk::SampleCountFlags)>>>,
+);
+
+#[cfg(test)]
+impl Shape {
+    pub(crate) fn references(&self) -> References {
+        let of = |at: &Option<u32>| {
+            at.map(|at| {
+                let a = &self.attachments[at as usize];
+                (a.format, a.samples)
+            })
+        };
+        (
+            [
+                self.colors.iter().map(of).collect(),
+                self.resolves.iter().map(of).collect(),
+                vec![of(&self.depth_stencil)],
+            ],
+            (self.inputs.as_ref()).map(|inputs| inputs.iter().map(of).collect()),
+        )
+    }
+
+    /// Whether each input reference names its colour attachment of the same index.
+    pub(crate) fn inputs_are_colors(&self) -> bool {
+        (self.inputs.iter().flatten().enumerate()).all(|(at, input)| self.colors[at] == *input)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_resolve(mut self, color_index: usize) -> Shape {
+        let color_at = self.colors[color_index].expect("a colour attachment to resolve");
+        let color = self.attachments[color_at as usize];
+        let resolve_at = self.attachments.len() as u32;
+        self.attachments.push(Described::color(
+            color.format,
+            vk::SampleCountFlags::TYPE_1,
+            (
+                vk::AttachmentLoadOp::DONT_CARE,
+                vk::AttachmentStoreOp::STORE,
+            ),
+            color.layout,
+        ));
+        if self.resolves.is_empty() {
+            self.resolves = vec![None; self.colors.len()];
+        }
+        self.resolves[color_index] = Some(resolve_at);
+        self
+    }
+
+    pub(crate) fn stores(&self) -> Vec<vk::AttachmentStoreOp> {
+        self.attachments.iter().map(|a| a.store).collect()
+    }
+
+    pub(crate) fn stencil_stores(&self) -> Vec<vk::AttachmentStoreOp> {
+        self.attachments.iter().map(|a| a.stencil_store).collect()
+    }
+
+    /// Each attachment's load and its stencil load.
+    pub(crate) fn loads(&self) -> Vec<(vk::AttachmentLoadOp, vk::AttachmentLoadOp)> {
+        (self.attachments.iter())
+            .map(|a| (a.load, a.stencil_load))
+            .collect()
+    }
+}
+
+/// Whether `t`, a colour attachment below [`IN_PLACE_COLORS`], is its subpass's own input
+/// attachment in a pass of the own inputs form: its view takes the input attachment usage, and the
+/// pass renders it in place, not through a stand-in.
+pub(crate) fn own_input(t: &Target) -> bool {
+    t.stand_in.is_none()
+        && t.attachment.aspects == vk::ImageAspectFlags::COLOR
+        && t.attachment.input()
+}
+
+/// Whether `pass` renders through the own inputs form: each colour attachment (including any
+/// second plane) below [`IN_PLACE_COLORS`] is its own input ([`own_input`]).
+pub(crate) fn own_inputs(pass: &Pass) -> bool {
+    let bound = IN_PLACE_COLORS as usize;
+    let metal = pass.colors.len();
+    let colors_ok = (pass.colors.iter().take(bound)).flatten().all(own_input);
+    let planes_ok = (pass.planes.iter().enumerate())
+        .take_while(|&(j, _)| metal + j < bound)
+        .all(|(_, t)| own_input(t));
+    colors_ok && planes_ok
+}
+
+/// What a pass's begins name: its render pass object, and the twin that loads every attachment,
+/// made at the encoder's first early end of the rendering; its framebuffer; its clear values, by
+/// attachment; and its form. A command buffer keeps what it holds until it retires
+/// ([`Begun::held`]).
+pub(crate) struct Begun {
+    held: Arc<BegunHeld>,
+    clears: Vec<vk::ClearValue>,
+    inputs: bool,
+}
+
+/// The objects of a pass's begins that its command buffer keeps.
+pub(crate) struct BegunHeld {
+    begin: Arc<Object>,
+    /// The shape of `begin`, of which the twin is made ([`Begun::resume`]): here, out of the
+    /// render encoder, which holds the pass inline (`tests::command`'s bound on its size).
+    shape: Shape,
+    /// The twin that loads every attachment, once the encoder ended the rendering early.
+    resume: OnceLock<Arc<Object>>,
+    /// An uninterrupted pass may omit the final stores of these memoryless attachments.
+    discard: Option<(Arc<Object>, DiscardMask)>,
+    framebuffer: Arc<Framebuffer>,
+}
+
+impl Begun {
+    /// The objects its command buffer keeps until it retires.
+    pub(crate) fn held(&self) -> &Arc<BegunHeld> {
+        &self.held
+    }
+
+    /// Whether the pass renders through the own inputs form ([`own_inputs`]): its draws take
+    /// their contents' `VkPipeline`s of that form, and read its colours below
+    /// [`IN_PLACE_COLORS`] in place; else of the no inputs form, reading by the copy form.
+    pub(crate) fn inputs(&self) -> bool {
+        self.inputs
+    }
+
+    /// The twin of the pass's object that loads every attachment, which a begin again after the
+    /// encoder ended the rendering early names: the one the device keeps, else a new one, which
+    /// it keeps; the pass's own object where it loads every attachment already. Made where it is
+    /// not yet, before the rendering ends, so a failed make leaves the pass as it was.
+    ///
+    /// Err: [`Error::Vulkan`] where it cannot be made.
+    pub(crate) fn resume(&self, core: &Arc<Core>) -> Result<(), Error> {
+        let held = &self.held;
+        if held.resume.get().is_some() {
+            return Ok(());
+        }
+        let resumed = held.shape.resumed();
+        let twin = match resumed == held.shape {
+            true => Arc::clone(&held.begin),
+            false => lock(&core.render_passes.kept).pass(core, &resumed)?,
+        };
+        // Only the pass's encoder sets it, and it found it empty above.
+        held.resume.get_or_init(|| twin);
+        Ok(())
+    }
+
+    /// Records `vkCmdBeginRenderPass2` of `pass` into `command`; `resumed`, again after the
+    /// encoder ended it early, through the twin that loads every attachment, which
+    /// [`resume`](Self::resume) made.
+    ///
+    /// # Safety
+    ///
+    /// As [`Pass::begin`]'s.
+    pub(crate) unsafe fn begin(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pass: &Pass,
+        resumed: bool,
+    ) {
+        let held = &self.held;
+        let object = match resumed {
+            true => (held.resume.get())
+                .expect("the twin is made before the rendering ends early (`Begun::resume`)"),
+            false => &held.begin,
+        };
+        // SAFETY: the caller records inline commands in this rendering.
+        unsafe {
+            self.begin_with(
+                device,
+                command,
+                pass,
+                object,
+                DiscardMask::EMPTY,
+                vk::SubpassContents::INLINE,
+            )
+        }
+    }
+
+    /// Record only the drawing subpass. Its pipeline and framebuffer are compatible with
+    /// either set of stores, so the choice can wait until the encoder ends or is interrupted.
+    pub(crate) fn inheritance(&self) -> Option<vk::CommandBufferInheritanceInfo<'static>> {
+        self.held.discard.as_ref()?;
+        Some(
+            vk::CommandBufferInheritanceInfo::default()
+                .render_pass(self.held.begin.pass)
+                .subpass(self.held.begin.subpass)
+                .framebuffer(self.held.framebuffer.framebuffer),
+        )
+    }
+
+    /// Begin the primary inline with the discarding variant when one exists, for a drawless
+    /// final rendering that owes a clear or resolve. Return the omitted store mask.
+    ///
+    /// # Safety
+    /// As for [`begin`](Self::begin).
+    pub(crate) unsafe fn begin_inline_discard(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pass: &Pass,
+    ) -> DiscardMask {
+        let (object, mask) = match &self.held.discard {
+            Some((object, mask)) => (object, *mask),
+            None => (&self.held.begin, DiscardMask::EMPTY),
+        };
+        // SAFETY: the caller records inline commands in this final rendering.
+        unsafe { self.begin_with(device, command, pass, object, mask, vk::SubpassContents::INLINE) };
+        mask
+    }
+
+    /// Begin the primary for the recorded drawing subpass. Return the omitted store mask.
+    ///
+    /// # Safety
+    /// As for begin. Only execute a secondary recorded with this pass's inheritance.
+    pub(crate) unsafe fn begin_secondary(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pass: &Pass,
+        final_store: bool,
+    ) -> DiscardMask {
+        let (object, mask) = match &self.held.discard {
+            Some((object, mask)) if final_store => (object, *mask),
+            _ => (&self.held.begin, DiscardMask::EMPTY),
+        };
+        // SAFETY: the caller records only the matching secondary in the drawing subpass.
+        unsafe {
+            self.begin_with(
+                device,
+                command,
+                pass,
+                object,
+                mask,
+                vk::SubpassContents::SECONDARY_COMMAND_BUFFERS,
+            )
+        };
+        mask
+    }
+
+    unsafe fn begin_with(
+        &self,
+        device: &ash::Device,
+        command: vk::CommandBuffer,
+        pass: &Pass,
+        object: &Object,
+        discard: DiscardMask,
+        contents: vk::SubpassContents,
+    ) {
+        let held = &self.held;
+        let area = crate::pass::align_render_area(
+            pass.area_for_stores(discard),
+            object.granularity,
+            pass.reach,
+        );
+        let info = vk::RenderPassBeginInfo::default()
+            .render_pass(object.pass)
+            .framebuffer(held.framebuffer.framebuffer)
+            .render_area(area)
+            .clear_values(&self.clears);
+        let contents = vk::SubpassBeginInfo::default().contents(contents);
+        // SAFETY: as the caller states; the framebuffer was made with a render pass object
+        // compatible with both, of the pass's views; the render area is the framebuffer's.
+        unsafe {
+            if object.subpass == 0 {
+                device.cmd_begin_render_pass2(command, &info, &contents);
+            } else {
+                let empty = vk::SubpassBeginInfo::default().contents(vk::SubpassContents::INLINE);
+                device.cmd_begin_render_pass2(command, &info, &empty);
+                device.cmd_next_subpass2(command, &contents, &vk::SubpassEndInfo::default());
+            }
+        }
+    }
+}
+
+/// The depth a depth target clears to.
+fn depth_clear(t: &Target) -> f32 {
+    // SAFETY: a depth target's clear value is a depth and stencil one (`Pass::check`).
+    unsafe { t.clear.depth_stencil.depth }
+}
+
+/// The stencil a stencil target clears to.
+fn stencil_clear(t: &Target) -> u32 {
+    // SAFETY: a stencil target's clear value is a depth and stencil one (`Pass::check`).
+    unsafe { t.clear.depth_stencil.stencil }
+}
+
+/// One attachment of a pass as its render pass object takes it: its description, its view, the
+/// view as its texture's list holds it (`None` for a stand-in's and a resolve image's, which no
+/// list holds) and its clear value.
+struct Laid<'a> {
+    described: Described,
+    view: vk::ImageView,
+    held: Option<&'a Arc<AttachmentView>>,
+    clear: vk::ClearValue,
+}
+
+/// A colour attachment `t` of `pass`, in place or through its stand-in.
+fn color(t: &Target) -> Laid<'_> {
+    let a = &t.attachment;
+    let ops = (t.load, t.store);
+    match &t.stand_in {
+        Some(s) => Laid {
+            described: Described::color(a.format, a.samples, ops, s.layout),
+            view: s.view,
+            held: None,
+            clear: t.clear,
+        },
+        None => Laid {
+            described: Described::color(a.format, a.samples, ops, t.layout),
+            view: a.view,
+            held: a.held.as_ref(),
+            clear: t.clear,
+        },
+    }
+}
+
+/// A resolve `r` of a pass, in place or through its stand-in: written whole by each resolve as the
+/// rendering ends.
+fn resolved(r: &crate::pass::Resolve) -> Laid<'_> {
+    let ops = (
+        vk::AttachmentLoadOp::DONT_CARE,
+        vk::AttachmentStoreOp::STORE,
+    );
+    let a = &r.attachment;
+    let (view, layout, held) = match &r.stand_in {
+        Some(s) => (s.view, s.layout, None),
+        None => (a.view, r.layout, a.held.as_ref()),
+    };
+    let mut described = Described::color(a.format, a.samples, ops, layout);
+    if a.aspects != vk::ImageAspectFlags::COLOR {
+        (described.stencil_load, described.stencil_store) = ops;
+    }
+    Laid {
+        described,
+        view,
+        held,
+        clear: vk::ClearValue::default(),
+    }
+}
+
+/// Whether a pass on `adreno_two_subpasses` may defer choosing the two-subpass `own_inputs` form
+/// until a draw actually reads a colour attachment in place.
+///
+/// Single-sample passes without resolves or visibility buffers (including passes with discardable
+/// memoryless attachments) avoid Adreno's two-subpass GMEM binning penalty whenever no draw uses
+/// framebuffer fetch or own-pixel attachment reads. Passes with a visibility result buffer keep
+/// `own_inputs` upfront so an active query never blocks an upgrade.
+pub(crate) fn can_defer_own_inputs(core: &Core, pass: &Pass, desc: &RenderPassDescriptor) -> bool {
+    core.adreno_two_subpasses
+        && !desc.prefer_own_inputs
+        && own_inputs(pass)
+        && pass.samples == vk::SampleCountFlags::TYPE_1
+        && !pass.resolving
+        && pass.colors.iter().flatten().count() >= 1
+        && desc.visibility_result_buffer.is_none()
+}
+
+/// What a pass's begins name, on `core`'s device using render pass input attachments.
+///
+/// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
+pub(crate) fn begun(core: &Arc<Core>, pass: &Pass) -> Result<Begun, Error> {
+    begun_form(core, pass, true, own_inputs(pass))
+}
+
+/// What a pass's begins name, in the explicit `inputs` form (`own_inputs` when true, `no_inputs`
+/// when false), with optional memoryless store discards when `allow_discard` is true.
+///
+/// Err: [`Error::Vulkan`] where a render pass object or a framebuffer cannot be made.
+pub(crate) fn begun_for(
+    core: &Arc<Core>,
+    pass: &Pass,
+    inputs: bool,
+    allow_discard: bool,
+) -> Result<Begun, Error> {
+    begun_form(core, pass, allow_discard, inputs)
+}
+
+fn begun_form(
+    core: &Arc<Core>,
+    pass: &Pass,
+    allow_discard: bool,
+    inputs: bool,
+) -> Result<Begun, Error> {
+    let passes = &core.render_passes;
+    let mut laid: Vec<Laid> = Vec::new();
+    let mut push = |l| {
+        laid.push(l);
+        laid.len() as u32 - 1
+    };
+    let metal = pass.colors.len();
+    let mut colors: Vec<Option<u32>> = Vec::with_capacity(metal + pass.planes.len());
+    for t in &pass.colors {
+        colors.push(t.as_ref().map(|t| push(color(t))));
+    }
+    for t in &pass.planes {
+        colors.push(Some(push(color(t))));
+    }
+    // One depth and stencil attachment: the depth target's view, which the stencil target's is
+    // where both are set (`Pass::check`). An aspect of its format the pass does not attach is
+    // loaded and not stored, so its texels stay.
+    let kept_ops = (vk::AttachmentLoadOp::LOAD, vk::AttachmentStoreOp::NONE);
+    let unused = (
+        vk::AttachmentLoadOp::DONT_CARE,
+        vk::AttachmentStoreOp::DONT_CARE,
+    );
+    let depth_stencil = match (&pass.depth, &pass.stencil) {
+        (None, None) => None,
+        (depth, stencil) => {
+            let t = depth.as_ref().or(stencil.as_ref()).expect("one is set");
+            let a = &t.attachment;
+            let aspect = |target: &Option<Target>, flag| match target {
+                Some(t) => (t.load, t.store),
+                None if a.aspects.contains(flag) => kept_ops,
+                None => unused,
+            };
+            let (load, store) = aspect(depth, vk::ImageAspectFlags::DEPTH);
+            let (stencil_load, stencil_store) = aspect(stencil, vk::ImageAspectFlags::STENCIL);
+            let clear = vk::ClearValue {
+                depth_stencil: vk::ClearDepthStencilValue {
+                    depth: depth.as_ref().map_or(0.0, depth_clear),
+                    stencil: stencil.as_ref().map_or(0, stencil_clear),
+                },
+            };
+            Some(push(Laid {
+                described: Described {
+                    format: a.format,
+                    samples: a.samples,
+                    load,
+                    store,
+                    stencil_load,
+                    stencil_store,
+                    layout: t.layout,
+                },
+                view: a.view,
+                held: a.held.as_ref(),
+                clear,
+            }))
+        }
+    };
+    let mut resolve = |r| push(resolved(r));
+    let resolves: Vec<Option<u32>> =
+        match (pass.colors.iter().flatten()).any(|t| t.resolve.is_some()) {
+            true => (pass.colors.iter())
+                .map(|t| {
+                    t.as_ref()
+                        .and_then(|t| t.resolve.as_deref())
+                        .map(&mut resolve)
+                })
+                .chain(pass.planes.iter().map(|_| None))
+                .collect(),
+            false => Vec::new(),
+        };
+    let depth_resolve = pass.depth.as_ref().and_then(|t| t.resolve.as_deref());
+    let stencil_resolve = pass.stencil.as_ref().and_then(|t| t.resolve.as_deref());
+    let depth_stencil_resolve = depth_resolve.or(stencil_resolve).map(|r| {
+        (
+            resolve(r),
+            depth_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
+            stencil_resolve.map_or(vk::ResolveModeFlags::NONE, |r| r.mode),
+        )
+    });
+    // Of the own inputs form, each colour attachment (and second plane) below the bound is its own input.
+    let bound = colors.len().min(IN_PLACE_COLORS as usize);
+    let input_refs = inputs.then(|| colors[..bound].to_vec());
+    let mut kept = lock(&passes.kept);
+    let shape = Shape {
+        attachments: laid.iter().map(|l| l.described).collect(),
+        colors,
+        inputs: input_refs,
+        resolves,
+        depth_stencil,
+        depth_stencil_resolve,
+    };
+    let begin = kept.pass(core, &shape)?;
+    let framebuffer = kept.framebuffer(core, &begin, pass, &laid)?;
+    let mask = if allow_discard {
+        pass.discard
+    } else {
+        DiscardMask::EMPTY
+    };
+    let discard = if !mask.is_empty() {
+        // This variant is optional. The regular pass is still valid if it cannot be made.
+        kept.pass(core, &shape.discarding(mask))
+            .ok()
+            .map(|object| (object, mask))
+    } else {
+        None
+    };
+    drop(kept);
+    Ok(Begun {
+        held: Arc::new(BegunHeld {
+            begin,
+            shape,
+            resume: OnceLock::new(),
+            discard,
+            framebuffer,
+        }),
+        clears: laid.iter().map(|l| l.clear).collect(),
+        inputs,
+    })
+}
+
+/// A framebuffer of the views of `laid`, made with `pass`, at `p`'s render area and layers.
+///
+/// Err: [`Error::Vulkan`] where it cannot be made.
+fn framebuffer(
+    core: &Arc<Core>,
+    pass: &Object,
+    laid: &[Laid],
+    p: &Pass,
+) -> Result<Arc<Framebuffer>, Error> {
+    let [width, height] = p.reach;
+    let views: Vec<vk::ImageView> = laid.iter().map(|l| l.view).collect();
+    let info = vk::FramebufferCreateInfo::default()
+        .render_pass(pass.pass)
+        .attachments(&views)
+        .width(width)
+        .height(height)
+        .layers(p.layers);
+    // SAFETY: the info is valid: each view is of one level with the identity swizzle, of its
+    // attachment's format and samples and of the usage its references need, its level at least
+    // the render area, which lies inside the smallest attachment's level, and its layers at least
+    // the pass's (`VUID-VkFramebufferCreateInfo-flags-04533` to `-04535`).
+    let made = unsafe { core.device.create_framebuffer(&info, None) }
+        .map_err(Error::vulkan("vkCreateFramebuffer"))?;
+    core.counters.rise(Gauge::Framebuffers);
+    #[cfg(test)]
+    FRAMEBUFFERS_MADE.with(|made| made.set(made.get() + 1));
+    Ok(Arc::new(Framebuffer {
+        core: Arc::clone(core),
+        framebuffer: made,
+    }))
+}
