@@ -1,6 +1,17 @@
-# Tuxintosh
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="logo-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="logo-light.png">
+    <img src="logo-light.png" alt="Tuxintosh logo" width="192">
+  </picture>
+</p>
 
-Tuxintosh is an experimental macOS compatibility desktop for Linux, based on Apfelkern and iDroid. It runs macOS userspace through a compatibility kernel and translates Metal work to Vulkan. Application support, rendering and stability are incomplete.
+<h1 align="center">Tuxintosh</h1>
+<p align="center"><strong>macOS Tahoe on Linux</strong></p>
+
+Tuxintosh is an experimental macOS compatibility desktop for Linux, building on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern). It runs macOS userspace through a compatibility kernel and translates Metal work to Vulkan. Application support, rendering and stability are incomplete.
+
+The long-term goal is a full desktop environment, offering an alternative to GNOME or KDE where macOS and Linux applications can run side by side in one desktop. For now, the project runs inside the fullscreen Tuxintosh application. Linux application integration and a standalone desktop session are future work.
 
 The current accelerated launcher targets x86-64 Linux with an NVIDIA GPU and NVIDIA's Vulkan driver. It was developed on an RTX 2070. AMD and Intel GPU support has not been established. The desktop uses X11 through Qt's XCB backend.
 
