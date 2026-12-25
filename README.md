@@ -13,7 +13,7 @@ Tuxintosh is an experimental macOS compatibility desktop for Linux, building on 
 
 The long-term goal is a full desktop environment, offering an alternative to GNOME or KDE where macOS and Linux applications can run side by side in one desktop. For now, the project runs inside the fullscreen Tuxintosh application. Linux application integration and a standalone desktop session are future work.
 
-The current accelerated launcher targets x86-64 Linux with an NVIDIA GPU and NVIDIA's Vulkan driver. It was developed on an RTX 2070. AMD and Intel GPU support has not been established. The desktop uses X11 through Qt's XCB backend.
+The current accelerated launcher targets x86-64 Linux with an NVIDIA GPU and NVIDIA's Vulkan driver. It was developed on an RTX 2070. AMD and Intel GPU support has not yet been established but is planned. The desktop uses X11 through Qt's XCB backend.
 
 ## Requirements
 
