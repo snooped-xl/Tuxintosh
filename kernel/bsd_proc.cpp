@@ -261,14 +261,14 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         memcpy(&target, reinterpret_cast<const uint8_t*>(buf) + (want - 32) + 20, 4);
       }
       const bool terminate = call == 7 || call == 0x12 || call == 0x14;
-      if (terminate) return proc::process_activity(c, target, 0, 0, true);
+      if (terminate) return proc::process_activity(c, target, 0, 0, true, call);
       const int sig = flavor;
       if (target <= 0 || sig < 0 || sig > 31) return Sys::fail(d::EINVAL_);
       const uint64_t k[3] = {static_cast<uint64_t>(target), static_cast<uint64_t>(sig), 0};
-      return proc::kill(c, k);
+      return proc::kill(c, k, call);
     }
     case 8:   // Apfelkern: DIRTYCONTROL
-      return proc::process_activity(c, pid, flavor, static_cast<uint32_t>(a[3]), false);
+      return proc::process_activity(c, pid, flavor, static_cast<uint32_t>(a[3]), false, 8);
     case 5:   // SETCONTROL
     case 0xf: // SET_DYLD_IMAGES
     case 0xe: // UDATA_INFO

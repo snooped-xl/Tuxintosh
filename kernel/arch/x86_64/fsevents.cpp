@@ -225,6 +225,10 @@ void* watcher(void*) {
   }
   for (const char* top : {"/Applications", "/Volumes", "/private/tmp"}) watch(root + top, 0, false, false);
   // The shared folder: the user changes its files from the host.
+  if (*path::linux_host()) {
+    watch(path::linux_host(), 0, false, false);
+    watch(std::string(path::linux_host()) + "/home", 2, false, false);
+  }
   if (path::share_host()[0]) watch(path::share_host(), 8, false, false);
 
   alignas(inotify_event) char buffer[16384];

@@ -88,24 +88,6 @@ static void write_file(const char* path, const char* part, const char* text, usi
   else unlink(part);
 }
 
-// Apfelkern: this helper already runs AppKit as the signed-in GUI user.
-// A solo Super tap requests only the installed Spotlight app. In particular,
-// never evaluate or read the marker as text, a URL or a command.
-static void open_spotlight(void) {
-  id workspace = send0(get_class("NSWorkspace"), "sharedWorkspace");
-  id path = send1(get_class("NSString"), "stringWithUTF8String:",
-                  "/System/Library/CoreServices/Spotlight.app");
-  id url = send1(get_class("NSURL"), "fileURLWithPath:", path);
-  signed char (*open_url)(id, void*, id) = (signed char (*)(id, void*, id))message;
-  if (workspace && url && open_url(workspace, selector("openURL:"), url)) return;
-  // Tahoe registers this URL with Spotlight. Use it only if LaunchServices
-  // explicitly rejects the application URL, avoiding a second toggle.
-  id apps = send1(get_class("NSString"), "stringWithUTF8String:", "spotlight://apps");
-  url = send1(get_class("NSURL"), "URLWithString:", apps);
-  if (!workspace || !url || !open_url(workspace, selector("openURL:"), url))
-    dprintf(2, "apfelkern-session: Spotlight could not be opened\n");
-}
-
 int clipboard_run(const char* home) {
   void* objc = dlopen("/usr/lib/libobjc.A.dylib", 1);
   void* appkit = dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", 1);
@@ -123,8 +105,6 @@ int clipboard_run(const char* home) {
   static char folder[1024], to_guest[1100], to_host[1100], to_host_part[1100], caches[1024];
   snprintf(caches, sizeof caches, "%s/Library/Caches", home);
   snprintf(folder, sizeof folder, "%s/%s", home, kClipboardFolder);
-  static char spotlight[1100];
-  snprintf(spotlight, sizeof spotlight, "%s/open-spotlight", folder);
   snprintf(to_guest, sizeof to_guest, "%s/to-guest", folder);
   snprintf(to_host, sizeof to_host, "%s/to-host", folder);
   snprintf(to_host_part, sizeof to_host_part, "%s/to-host.part", folder);
@@ -167,16 +147,7 @@ int clipboard_run(const char* home) {
       }
     }
     pool_pop(turn);
-    // Check the one-shot request promptly without polling the pasteboard
-    // more often. This helper runs even when clipboard sharing is off.
-    for (int i = 0; i < 4; ++i) {
-      if (unlink(spotlight) == 0) {
-        void* scope = pool_push();
-        open_spotlight();
-        pool_pop(scope);
-      }
-      usleep(75000);
-    }
+    usleep(300000);
   }
   pool_pop(pool);
   return 0;

@@ -2449,8 +2449,8 @@ fn linked_functions_decode_once_per_module_and_defer_their_errors() {
 /// `vertexAttributeAccessBeyondStride` for a fixed-function attribute ending past its stride.
 /// The Khronos reader takes them from MoltenVK's capture (which withholds `samplerMipLodBias`);
 /// a device without the subset neither lists nor needs them. Where the subset withholds one, the
-/// requirements never name it (the blend under an empty mask is dropped, a per-bind stride left
-/// to the binder), so they stay within the profile, and a static stride's attribute past its
+/// requirements never name it (the blend under an empty mask is dropped, a per-bind stride read
+/// by the shader), so they stay within the profile, and a static stride's attribute past its
 /// stride is pulled. The pipelines compile under the identity domains, the
 /// runtime's, the only ones where an attribute is fetched in fixed function.
 #[test]
@@ -2529,20 +2529,17 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
     let (features, vi) = compile(&without(beyond), &d).expect("withheld");
     assert!(!features.contains(&beyond) && !fixed(&vi));
 
-    // A per-bind stride is the bind's: the pipeline relies on the feature where the device has
-    // it, and where the subset withholds it the binder pulls a stride below the attribute's end,
-    // so the requirements do not name it.
+    // Apfelkern: a per-bind layout reads in the shader. It does not use
+    // vertexAttributeAccessBeyondStride, even on a profile offering it.
     let mut per_bind = d.clone();
     if let Some(vd) = per_bind.vertex_descriptor.as_mut() {
         vd.layouts
             .insert(1, VertexBufferLayoutDescriptor::new(None));
     }
-    let (features, vi) = compile(&mvk, &per_bind).expect("moltenvk-m3");
-    assert!(features.contains(&beyond) && fixed(&vi));
-    let (features, vi) = compile(&without(beyond), &per_bind).expect("withheld");
-    assert!(!features.contains(&beyond) && fixed(&vi));
-    let (features, _) = compile(&lavapipe, &per_bind).expect("lavapipe");
-    assert!(!features.contains(&beyond));
+    for profile in [&mvk, &without(beyond), &lavapipe] {
+        let (features, vi) = compile(profile, &per_bind).expect("per-bind input");
+        assert!(!features.contains(&beyond) && !fixed(&vi));
+    }
 }
 
 /// A multisampled render pipeline's requirements name the framebuffer sample counts its

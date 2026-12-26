@@ -1884,7 +1884,8 @@ pub fn views_without_usage(pf: PixelFormat, view: PixelFormat) -> bool {
 }
 
 /// Whether Metal views a texture of `pf` made with `PixelFormatView` usage as `view`: as
-/// [`views_without_usage`], or both uncompressed color formats whose images hold Metal's bytes
+/// [`views_without_usage`], the three measured BC signedness pairs, or both uncompressed
+/// color formats whose images hold Metal's bytes
 /// ([`byte_format`]) with the same bytes a texel (Apple's `makeTextureView(pixelFormat:)`: "All
 /// 8-, 16-, 32-, 64-, and 128-bit color formats are compatible with other formats with the same
 /// bit length").
@@ -1894,7 +1895,20 @@ pub fn views_with_usage(pf: PixelFormat, view: PixelFormat) -> bool {
         let color = block.texels == 1 && block.color.is_some();
         (color && block.depth.is_none() && block.stencil.is_none()).then_some(block.size)
     };
-    views_without_usage(pf, view) || color(pf).is_some_and(|size| color(view) == Some(size))
+    // Apfelkern: the compressed-views recordings on the M3 Max, including validation,
+    // permit these pairs with PixelFormatView. Block size alone would admit other codecs.
+    use PixelFormat as P;
+    views_without_usage(pf, view)
+        || matches!(
+            (pf, view),
+            (P::BC4RUnorm, P::BC4RSnorm)
+                | (P::BC4RSnorm, P::BC4RUnorm)
+                | (P::BC5RGUnorm, P::BC5RGSnorm)
+                | (P::BC5RGSnorm, P::BC5RGUnorm)
+                | (P::BC6HRGBFloat, P::BC6HRGBUfloat)
+                | (P::BC6HRGBUfloat, P::BC6HRGBFloat)
+        )
+        || color(pf).is_some_and(|size| color(view) == Some(size))
 }
 
 /// The bit width of each channel of integer format `f`, red to alpha (a channel `f` lacks takes

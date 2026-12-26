@@ -3,6 +3,7 @@
 #include "darwin.h"
 
 #include <fcntl.h>
+#include <sys/file.h>  // Apfelkern: persist the volume ID high-water mark.
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -137,6 +138,10 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
   if (S_ISLNK(st.st_mode)) return 0;  // symlink modes do not matter on Linux
+  if (path::is_linux_dev(st.st_dev)) {
+    if (mode & 07000) return EPERM_;
+    return (fd >= 0 ? fchmod(fd, mode & 0777) : chmod(host_path, mode & 0777)) ? err(errno) : 0;
+  }
   uint32_t perms = mode & 07777;
   uint32_t host_perms = perms | (S_ISDIR(st.st_mode) ? 0700 : 0600);
   r = fd >= 0 ? fchmod(fd, host_perms) : chmod(host_path, host_perms);
@@ -154,6 +159,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 
 constexpr const char* kOwnerAttr = "user.idroid.owner";
 constexpr const char* kFlagsAttr = "user.idroid.flags";
+constexpr const char* kDocumentAttr = "user.idroid.docid";  // Apfelkern: legacy ID.
 
 // Apfelkern: the Mac's top-level Applications directory belongs to root:admin.
 // Its contents have individual owners and modes on the Data volume.
@@ -218,25 +224,119 @@ bool is_immutable_system_path(const char* host_path) {
          match("/bin", 4) || match("/sbin", 5);
 }
 
+// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// An inode can be reused immediately after unlink. A new document must
+// never inherit the old one's revision history. Allocate IDs only when
+// tracking starts, under a lock shared even between independent boots of
+// the same tree. A gap after an interrupted allocation is harmless.
+static int new_document_id(uint32_t* document) {
+  constexpr const char* last = "user.idroid.lastdocid";
+  int root = open(path::root(), O_RDONLY | O_CLOEXEC | O_DIRECTORY);
+  if (root < 0) return err(errno);
+  int e = 0;
+  // Avoid waiting indefinitely for a guest that has itself locked "/".
+  for (int tries = 0; flock(root, LOCK_EX | LOCK_NB); ++tries) {
+    if (errno != EWOULDBLOCK || tries == 16) { e = err(errno); break; }
+    usleep(1000);
+  }
+  if (!e) {
+    uint32_t id = 0;
+    ssize_t n = fgetxattr(root, last, &id, sizeof id);
+    if (n < 0 && errno != ENODATA) e = err(errno);
+    else if (n >= 0 && n != sizeof id) e = EIO_;
+    else if (id == UINT32_MAX) e = ENOSPC_;
+    else {
+      ++id;
+      if (fsetxattr(root, last, &id, sizeof id, 0)) e = err(errno);
+      // Apfelkern: persist the allocator before publishing an ID on another inode.
+      // A writeback error can leave a gap but must never make a duplicate.
+      else if (fsync(root)) e = err(errno);
+      else *document = id;
+    }
+  }
+  close(root);
+  return e;
+}
+
+// A four-byte value is the original flags format. Keep a tracked ID in
+// the same xattr as its flag so a failed write cannot publish half a pair.
+struct FileFlags {
+  uint32_t flags, id;
+};
+
+// During replacement either process can die at any instruction, including
+// after renameat2 returned but before the first cleanup write. The host
+// rename is the commit point. Only singly linked files are staged.
+struct SaveFlags {
+  FileFlags before, after;
+  uint64_t dev, parent;
+  char name[256];
+};
+
+static int save_name(const char* proc, SaveFlags& record) {
+  char file[4096];
+  ssize_t n = readlink(proc, file, sizeof file);
+  if (n < 0) return err(errno);
+  if (n == sizeof file) return ENAMETOOLONG_;
+  file[n] = 0;
+  char* slash = strrchr(file, '/');
+  if (!slash || strlen(slash + 1) >= sizeof record.name) return EIO_;
+  strcpy(record.name, slash + 1);
+  slash[1] = 0;
+  struct ::stat parent;
+  if (stat(file, &parent)) return err(errno);
+  record.dev = parent.st_dev;
+  record.parent = parent.st_ino;
+  return 0;
+}
+
+int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next) {
+  SaveFlags record{};
+  record.before = {flags, id};
+  record.after = {next ? flags | UF_TRACKED_ : flags & ~UF_TRACKED_, next};
+  if (int e = save_name(proc, record)) return e;
+  return setxattr(proc, kFlagsAttr, &record, sizeof record, 0) ? err(errno) : 0;
+}
+
+static int write_flags(const char* host_path, int fd, bool follow, FileFlags value) {
+  size_t size = value.id ? sizeof value : sizeof value.flags;
+  int r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &value, size, 0)
+                  : follow ? setxattr(host_path, kFlagsAttr, &value, size, 0)
+                           : lsetxattr(host_path, kFlagsAttr, &value, size, 0);
+  if (r != 0 && (g_macos_ssv || (errno != ENOTSUP && errno != EOPNOTSUPP))) return err(errno);
+  return 0;
+}
+
+int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
+                        uint32_t desired, uint32_t* actual) {
+  if (int e = read_guest_flags(file, -1, true, actual, nullptr)) return e;
+  if (uid && (uid != owner || ((desired ^ *actual) & 0xffff0000u))) return EPERM_;
+  if (*actual != expected) return 0;
+  if (*actual == desired && !(g_macos_ssv && (desired & UF_TRACKED_))) return 0;
+  return set_guest_flags(file, -1, desired);
+}
+
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
   struct ::stat st;
   int r = fd >= 0 ? fstat(fd, &st) : (follow ? stat(host_path, &st) : lstat(host_path, &st));
   if (r != 0) return err(errno);
-  // Linux forbids user.* xattrs (EPERM) on anything other than regular files and directories
-  // (sockets, FIFOs, symlinks, device nodes).
   if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return 0;
-  if (flags == 0) {
+  uint32_t document = 0;
+  if (g_macos_ssv && (flags & UF_TRACKED_)) {
+    uint32_t before;
+    if (int e = read_guest_flags(host_path, fd, follow, &before, &document)) return e;
+    if (!document) {
+      if (int e = new_document_id(&document)) return e;
+    } else if (flags == before) return 0;
+  }
+  if (flags == 0 && !g_macos_ssv) {
     if (fd >= 0) fremovexattr(fd, kFlagsAttr);
     else if (follow) removexattr(host_path, kFlagsAttr);
     else lremovexattr(host_path, kFlagsAttr);
     return 0;
   }
-  r = fd >= 0 ? fsetxattr(fd, kFlagsAttr, &flags, 4, 0)
-              : (follow ? setxattr(host_path, kFlagsAttr, &flags, 4, 0)
-                        : lsetxattr(host_path, kFlagsAttr, &flags, 4, 0));
-  if (r != 0 && errno != ENOTSUP && errno != EOPNOTSUPP) return err(errno);
-  return 0;
+  return write_flags(host_path, fd, follow, {flags, document});
 }
 
 bool g_macos_ssv = false;
@@ -279,25 +379,102 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow) {
-  char fd_buf[4096];
+// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
+                     uint32_t* document, bool finish, bool* readable) {
+  if (readable) *readable = true;
+  *flags = 0;
+  if (document) *document = 0;
+  char fd_buf[4096], proc[32];
   const char* p = host_path;
-  if (!p && fd >= 0) {
-    char proc[32];
+  if (fd >= 0) {
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
-    ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
-    if (n > 0) {
-      fd_buf[n] = 0;
-      p = fd_buf;
+    if (!p) {
+      ssize_t n = readlink(proc, fd_buf, sizeof fd_buf - 1);
+      if (n > 0) {
+        fd_buf[n] = 0;
+        p = fd_buf;
+      }
     }
   }
-  if (p && is_macos_sealed_host_path(p)) return 0x00080000u;  // SF_RESTRICTED
+  if (p && is_macos_sealed_host_path(p)) {
+    *flags = 0x00080000u;  // SF_RESTRICTED
+    return 0;
+  }
   if (p && is_immutable_system_path(p)) return 0;
-  uint32_t flags = 0;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kFlagsAttr, &flags, 4)
-                      : (follow ? getxattr(host_path, kFlagsAttr, &flags, 4)
-                                : lgetxattr(host_path, kFlagsAttr, &flags, 4));
-  return n == 4 ? flags : 0;
+  auto read = [&](const char* key, void* data, size_t size) -> ssize_t {
+    if (fd < 0) return follow ? getxattr(host_path, key, data, size) : lgetxattr(host_path, key, data, size);
+    ssize_t n = fgetxattr(fd, key, data, size);
+    if (n >= 0 || errno != EBADF) return n;
+    // O_PATH pins the inode but cannot read xattrs directly.
+    struct ::stat st;
+    if (fstat(fd, &st)) return -1;
+    if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)) return getxattr(proc, key, data, size);
+    errno = ENODATA;
+    return -1;
+  };
+  SaveFlags record;
+  ssize_t n = read(kFlagsAttr, &record, sizeof record);
+  if (n < 0 && errno == EACCES && finish && fd >= 0) {
+    // The parent can permit unlink or rename even when umask left the
+    // file write-only. Linux can list the keys without reading values.
+    // Never treat a failed listing or an unreadable save as untracked.
+    char names[4096];
+    ssize_t bytes = listxattr(proc, names, sizeof names);
+    if (bytes < 0) return err(errno);
+    for (const char* key = names; key < names + bytes; key += strlen(key) + 1)
+      if (!strcmp(key, kFlagsAttr)) return EACCES_;
+    // Absence permits a move or unlink, but a new record would be unreadable.
+    if (readable) *readable = false;
+    return 0;
+  }
+  if (n < 0) return errno == ENODATA ? 0 : err(errno);
+  if (n == sizeof(uint32_t)) {
+    *flags = record.before.flags;
+    // Legacy Data trees can have a separate ID, or only UF_TRACKED.
+    if (!document || !g_macos_ssv || !(*flags & UF_TRACKED_)) return 0;
+    uint32_t old;
+    n = read(kDocumentAttr, &old, sizeof old);
+    if (n < 0) return errno == ENODATA ? 0 : err(errno);
+    if (n != sizeof old || !old) return EIO_;
+    *document = old;
+    return 0;
+  }
+  bool staged = n == sizeof record;
+  if (!staged && n != sizeof(FileFlags)) return EIO_;
+  FileFlags value = record.before;
+  if (staged) {
+    // Resolve by the actual pinned name, even for an already open file.
+    if (fd < 0) {
+      int pin = open(host_path, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW));
+      if (pin < 0) return err(errno);
+      int e = read_guest_flags(nullptr, pin, true, flags, document, finish, readable);
+      close(pin);
+      return e;
+    }
+    struct ::stat st;
+    if (fstat(fd, &st)) return err(errno);
+    SaveFlags now{};
+    if (st.st_nlink) {
+      if (int e = save_name(proc, now)) return e;
+    }
+    if (!st.st_nlink || now.dev != record.dev || now.parent != record.parent ||
+        strncmp(now.name, record.name, sizeof now.name)) value = record.after;
+  }
+  if (!!(value.flags & UF_TRACKED_) != !!value.id) return EIO_;
+  // A later move must not change the interpretation of an interrupted save.
+  if (staged && finish) {
+    if (int e = write_flags(proc, -1, true, value)) return e;
+  }
+  *flags = value.flags;
+  if (document) *document = value.id;
+  return 0;
+}
+
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow, uint32_t* document) {
+  uint32_t flags;
+  read_guest_flags(host_path, fd, follow, &flags, document);
+  return flags;
 }
 
 // Without a recorded owner: the mobile user's home is mobile's (501), the rest root's.
@@ -323,6 +500,11 @@ uint32_t default_owner(const char* host_path, int fd) {
 
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow, bool is_new) {
   if (host_path ? is_macos_sealed_host_path(host_path) : is_macos_sealed_fd(fd)) return EROFS_;
+  if (*path::linux_host()) {
+    struct ::stat st{};
+    if (path::in_linux(host_path) || (fd >= 0 && fstat(fd, &st) == 0 && path::is_linux_dev(st.st_dev)))
+      return is_new ? 0 : EPERM_;
+  }
   uint32_t v[2] = {uid, gid};
   // Apfelkern: an explicit chown to root:wheel must override root:admin.
   const bool apps = mac_applications_dir(host_path, fd);
@@ -354,6 +536,11 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
 
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow,
                       bool need_owner, bool need_mode) {
+  if (path::is_linux_dev(st.st_dev)) {
+    if (need_owner && st.st_uid == geteuid()) st.st_uid = 501;
+    if (need_owner && st.st_gid == getegid()) st.st_gid = 20;
+    return;
+  }
   // WebKit counts a body once while its Blobs entry has at least one record link.
   if (host_path && st.st_nlink && S_ISREG(st.st_mode) && strstr(host_path, "/Blobs/.idroid/")) {
     uint32_t links;
@@ -366,10 +553,32 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     if (need_owner) st.st_uid = st.st_gid = 0;
     return;
   }
+  // Apfelkern: an event-only Darwin handle is O_PATH. Only retry the
+  // unsupported fd operation, with the same inode and without opening data.
+  auto read_metadata = [&](const char* key, void* dest, size_t size) -> ssize_t {
+    if (fd < 0) return follow ? getxattr(host_path, key, dest, size)
+                              : lgetxattr(host_path, key, dest, size);
+    ssize_t n = fgetxattr(fd, key, dest, size);
+    if (n >= 0 || errno != EBADF || !g_macos_ssv ||
+        (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode))) return n;
+    char path[40];
+    snprintf(path, sizeof path, "/proc/self/fd/%d", fd);
+    const int pin = open(path, O_PATH | O_CLOEXEC);
+    if (pin < 0) return -1;
+    struct ::stat current{};
+    if (!fstat(pin, &current) && current.st_dev == st.st_dev && current.st_ino == st.st_ino &&
+        (current.st_mode & S_IFMT) == (st.st_mode & S_IFMT)) {
+      snprintf(path, sizeof path, "/proc/self/fd/%d", pin);
+      n = getxattr(path, key, dest, size);
+    } else errno = EBADF;
+    const int saved = errno;
+    close(pin);
+    errno = saved;
+    return n;
+  };
   if (need_owner) {
     uint32_t own[2];
-    ssize_t on = fd >= 0 ? fgetxattr(fd, kOwnerAttr, own, 8)
-                         : (follow ? getxattr(host_path, kOwnerAttr, own, 8) : lgetxattr(host_path, kOwnerAttr, own, 8));
+    ssize_t on = read_metadata(kOwnerAttr, own, 8);
     if (on == 8) {
       st.st_uid = own[0];
       st.st_gid = own[1];
@@ -383,8 +592,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
   }
   if (!need_mode || S_ISLNK(st.st_mode)) return;
   uint16_t v;
-  ssize_t n = fd >= 0 ? fgetxattr(fd, kModeAttr, &v, 2)
-                      : (follow ? getxattr(host_path, kModeAttr, &v, 2) : lgetxattr(host_path, kModeAttr, &v, 2));
+  ssize_t n = read_metadata(kModeAttr, &v, 2);
   if (n == 2) st.st_mode = (st.st_mode & S_IFMT) | (v & 07777);
 }
 }  // namespace idroid::darwin

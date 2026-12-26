@@ -8,6 +8,7 @@ import fcntl
 import os
 from pathlib import Path
 import secrets
+import shutil
 import contextlib
 import runpy
 import signal
@@ -17,7 +18,8 @@ import tempfile
 import threading
 import time
 
-HERE = Path(__file__).resolve().parent.parent / "build" / "metal"
+PROJECT = Path(__file__).resolve().parents[1]
+HERE = PROJECT / "build/metal"
 APP = HERE.parent / "runtime" / "bin" / "apfelkern"
 KERNEL = HERE / "kernel" / "ikernel"
 DEFAULT_ROOT = Path.home() / ".local/share/Apfelkern/root"
@@ -89,11 +91,19 @@ class SpeakerClient:
         self.watcher.join()
 
 
-def begin_gpu(addr, verbose):
+def begin_gpu(addr, verbose, portal_dir=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
     env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
                VK_DRIVER_FILES=ICD, VK_ICD_FILENAMES=ICD, REIMS_VGPU_LOG="info")
+    if portal_dir is not None:
+        env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
+                   VK_INSTANCE_LAYERS="VK_LAYER_APFELKERN_portal",
+                   APFELKERN_PORTAL_LAYER="1",
+                   APFELKERN_PORTAL_DIRECT=os.environ.get("TUX_DIRECT","1"),
+                   APFELKERN_PORTAL_DIR=str(portal_dir))
+        if verbose:
+            env["APFELKERN_PORTAL_TRACE"] = "1"
     for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT"):
         env.pop(name, None)
     cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
@@ -188,7 +198,8 @@ def main():
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
-    host = window = audio = radio = disks = speaker_dir = None
+    host = window = audio = mic = radio = disks = speaker_dir = apps = portal_dir = None
+    desktop=None
     resources = contextlib.ExitStack()
     boot_directory = pc = None
     def request_close(sig, frame):
@@ -199,6 +210,32 @@ def main():
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, request_close)
     try:
+        manager = HERE / "bin/linux-apps"
+        if (not (args.display_only or args.software) and manager.is_file()
+                and (DEFAULT_ROOT / "Library/TuxMetadata").is_file()
+                and os.environ.get("TUX_DESKTOP", "1") != "0"):
+            try:
+                portals = STATE / ("portals-" + secrets.token_hex(6))
+                if len(os.fsencode(portals / "2147483647.sock.out")) > 107:
+                    portals = Path("/tmp") / f"apfelkern-portals-{os.getuid()}-{secrets.token_hex(6)}"
+                portals.mkdir(mode=0o700, parents=True)
+                portals.chmod(0o700)
+                portal_dir = portals
+                setup = subprocess.run(
+                    ["/usr/bin/python3", "-I", str(manager), "sync", "--root", str(DEFAULT_ROOT),
+                     "--package", str(HERE.parent)], stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True)
+                if setup.returncode != 0:
+                    note(f"Linux application setup failed: {(setup.stderr or setup.stdout).strip()[-300:]}")
+                    shutil.rmtree(portal_dir, ignore_errors=True)
+                    portal_dir = None
+                elif setup.stdout.strip():
+                    note(setup.stdout.strip())
+            except OSError as exc:
+                note(f"Linux application setup unavailable: {exc}")
+                if portal_dir is not None:
+                    shutil.rmtree(portal_dir, ignore_errors=True)
+                    portal_dir = None
         if not (args.display_only or args.software):
             addr = "@apfelkern-" + secrets.token_hex(16)
             try:
@@ -206,7 +243,7 @@ def main():
                     raise RuntimeError("NVIDIA Vulkan driver unavailable")
                 if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
                     raise RuntimeError("Metal driver missing from the Mac")
-                host = begin_gpu(addr, args.diagnostic)
+                host = begin_gpu(addr, args.diagnostic, portal_dir)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
@@ -241,6 +278,29 @@ def main():
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
                 note("Metal via Reims and NVIDIA Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
+                if portal_dir is not None and manager.is_file():
+                    if os.environ.get("TUX_LINUX_FILES","1")!="0":
+                        try:
+                            desktop=runpy.run_path(str(HERE/"bin/desktop.py"))["Desktop"](HERE/"bin", DEFAULT_ROOT, STATE)
+                            mount=desktop.start()
+                            env["TUX_SESSION_DIR"]=str(desktop.run)
+                            cmd.extend(["--kernel-arg=--linux-volume","--kernel-arg="+str(mount)])
+                            note("Filtered Linux volume and search service started.")
+                        except (OSError,RuntimeError,ValueError,subprocess.SubprocessError) as exc:
+                            if desktop: desktop.close()
+                            desktop=None
+                            note("Linux volume unavailable. Mac storage remains available ("+type(exc).__name__+").")
+                    try:
+                        apps = subprocess.Popen(
+                            ["/usr/bin/python3", "-I", str(manager), "serve",
+                             "--root", str(DEFAULT_ROOT), "--package", str(HERE.parent),
+                             "--socket-dir", str(portal_dir), "--panel", args.size,
+                             "--rate", str(args.rate), "--watch-pid", str(os.getpid())],
+                            env=dict(os.environ,TUX_SESSION_DIR=str(desktop.run) if desktop else "",
+                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""),
+                            stdin=subprocess.DEVNULL)
+                    except OSError as exc:
+                        note(f"Linux application service unavailable: {exc}")
         player = HERE / "bin/apfelkern-audio"
         if player.is_file() and host is not None:
             try:
@@ -254,6 +314,13 @@ def main():
                 audio = SpeakerClient(player, socket_path)
             except OSError as exc:
                 note(f"Audio output unavailable: {exc}")
+        bridge = HERE / "bin/microphone.py"
+        if bridge.is_file() and host is not None and os.environ.get("TUX_MIC_SOURCE"):
+            try:
+                mic = subprocess.Popen(["/usr/bin/python3", "-I", bridge, "--root", DEFAULT_ROOT,
+                                        "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
+            except OSError as exc:
+                note(f"Microphone input unavailable: {exc}")
         links = HERE / "bin/host-connectivity.py"
         if links.is_file() and host is not None:
             try:
@@ -281,6 +348,15 @@ def main():
                     note("Read-only disk images enabled.")
             except OSError as exc:
                 note(f"Disk image support unavailable: {exc}")
+        # The Qt child and forked Mac processes inherit this process-local policy.
+        # Keep the existing Linux policy for the separate Vulkan service and fallbacks.
+        if host is not None and os.environ.get("APFELKERN_DEFAULT_PAGES") != "1":
+            try:
+                libc = c.CDLL(None, use_errno=True)
+                if libc.prctl(41, 1, 0, 0, 0) or libc.prctl(42, 0, 0, 0, 0) != 1:
+                    note("Could not confirm the per-process small-page setting.")
+            except (AttributeError, OSError) as exc:
+                note(f"Per-process small pages unavailable: {exc}")
         window = subprocess.Popen(cmd, env=env)
         if boot_directory is not None:
             try:
@@ -301,9 +377,14 @@ def main():
         return window.wait()
     finally:
         stop(window)
+        stop(apps)
+        if desktop:desktop.close()
         stop(host)
+        if portal_dir is not None:
+            shutil.rmtree(portal_dir, ignore_errors=True)
         if audio is not None:
             audio.close()
+        stop(mic)
         stop(radio)
         stop(disks)
         if speaker_dir is not None:

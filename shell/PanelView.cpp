@@ -109,6 +109,9 @@ quint32 capturedUsage(const QKeyEvent* e) {
 PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent)
     : QWidget(parent), unpaced_(unpaced), link_(link) {
   setAcceptDrops(true);
+  spotlightTimer_.setSingleShot(true);
+  spotlightTimer_.setTimerType(Qt::PreciseTimer);
+  connect(&spotlightTimer_, &QTimer::timeout, this, &PanelView::advanceSpotlight);
   noticeTimer_.setSingleShot(true);
   connect(&noticeTimer_, &QTimer::timeout, this, [this] {
     if (notice_) notice_->hide();
@@ -411,6 +414,15 @@ void PanelView::pointer(QMouseEvent* e) {
   if (e->buttons() & Qt::LeftButton) buttons |= kPointerLeft;
   if (e->buttons() & Qt::RightButton) buttons |= kPointerRight;
   if (e->buttons() & Qt::MiddleButton) buttons |= kPointerMiddle;
+  if (buttons || pointerButtons_) {
+    spotlightCandidate_ = 0;
+    endSpotlight(true);
+  }
+  if (relative_.locked()) {
+    if (buttons != pointerButtons_) link_->sendPointer(pointerX_,pointerY_,buttons);
+    pointerButtons_=buttons;
+    return;
+  }
   const QPointF pos = e->position();
   const bool on = r.contains(pos);
   setHostCursorHidden(on && on_ && isActiveWindow());
@@ -421,7 +433,6 @@ void PanelView::pointer(QMouseEvent* e) {
   inside_ = true;
   const float x = static_cast<float>(qBound(0.0, (pos.x() - r.x()) / r.width(), 1.0));
   const float y = static_cast<float>(qBound(0.0, (pos.y() - r.y()) / r.height(), 1.0));
-  if (buttons || pointerButtons_) spotlightCandidate_ = 0;
   pointerX_ = x;
   pointerY_ = y;
   pointerButtons_ = buttons;
@@ -439,6 +450,7 @@ void PanelView::mouseReleaseEvent(QMouseEvent* e) { pointer(e); }
 
 void PanelView::wheelEvent(QWheelEvent* e) {
   spotlightCandidate_ = 0;
+  endSpotlight(true);
   // One wheel notch (120 units) is 10 scroll units. Positive scrolls down, as the link says.
   link_->sendWheel(static_cast<float>(-e->angleDelta().y()) / 12.0f);
 }
@@ -459,8 +471,42 @@ void PanelView::captureNotice(const QString& text) {
   noticeTimer_.start(1900);
 }
 
+// Opening the Spotlight app through LaunchServices can succeed without
+// displaying its search field. Send the same paced HID shortcut as a real
+// keyboard. The physical Command press has already reached the guest.
+void PanelView::advanceSpotlight() {
+  if (!spotlightCommand_) return;
+  if (!capture_.active() || !hasFocus() || !isActiveWindow() || !on_ || !link_->connected()) {
+    endSpotlight(false);
+    return;
+  }
+  if (spotlightStep_ == SpotlightStep::ReleaseCommand) {
+    endSpotlight(false);
+    return;
+  }
+  const bool press = spotlightStep_ == SpotlightStep::PressSpace;
+  link_->sendKey(7, 0x2c, press);
+  spotlightStep_ = press ? SpotlightStep::ReleaseSpace : SpotlightStep::ReleaseCommand;
+  spotlightTimer_.start(42);
+}
+
+void PanelView::endSpotlight(bool finishTap) {
+  if (!spotlightCommand_) return;
+  spotlightTimer_.stop();
+  // If the user starts typing immediately, drain the shortcut before that
+  // input. A cancelled handoff only releases keys that were actually sent.
+  if (finishTap && spotlightStep_ == SpotlightStep::PressSpace) {
+    link_->sendKey(7, 0x2c, true);
+    spotlightStep_ = SpotlightStep::ReleaseSpace;
+  }
+  if (spotlightStep_ == SpotlightStep::ReleaseSpace) link_->sendKey(7, 0x2c, false);
+  link_->sendKey(7, spotlightCommand_, false);
+  spotlightCommand_ = 0;
+}
+
 void PanelView::key(QKeyEvent* e, bool down) {
   const int key = e->key();
+  if (!e->isAutoRepeat()) endSpotlight(key != Qt::Key_F6);
   if (key == Qt::Key_F5 || key == Qt::Key_F6) {
     // Consume the press, synthetic repeats and release entirely on the host.
     e->accept();
@@ -491,17 +537,21 @@ void PanelView::key(QKeyEvent* e, bool down) {
   if (down) {
     if (keysDown_.contains(usage)) return;
     if (capture_.active() && (usage == 0xe3 || usage == 0xe7) &&
-        keysDown_.isEmpty() && !pointerButtons_) spotlightCandidate_ = usage;
+        keysDown_.isEmpty() && !pointerButtons_) {
+      spotlightCandidate_ = usage;
+      spotlightHeld_.start();
+    }
     keysDown_.insert(usage);
   } else {
     if (!keysDown_.remove(usage)) return;
-    // The Intel guest has no reliable Command-Space hotkey listener.
-    // Release Command before the Aqua session opens Spotlight directly.
     const bool spotlight = spotlightCandidate_ == usage && capture_.active();
     spotlightCandidate_ = 0;
     if (spotlight) {
-      link_->sendKey(7, usage, false);
-      emit spotlightRequested();
+      spotlightCommand_ = usage;
+      spotlightStep_ = SpotlightStep::PressSpace;
+      const auto delay = 80 - spotlightHeld_.elapsed();
+      if (delay > 0) spotlightTimer_.start(int(delay));
+      else advanceSpotlight();
       return;
     }
   }
@@ -509,6 +559,8 @@ void PanelView::key(QKeyEvent* e, bool down) {
 }
 
 void PanelView::releaseInput() {
+  endSpotlight(false);
+  relative_.cancel();
   capture_.end();
   f5Down_ = f6Down_ = false;
   spotlightCandidate_ = 0;

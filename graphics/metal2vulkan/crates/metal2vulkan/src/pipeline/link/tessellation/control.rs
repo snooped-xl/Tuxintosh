@@ -66,8 +66,10 @@
 //! `factor_offset_2` on an M4), so the stage reads the `half`s from an even byte: the words from
 //! the one that holds it to the one that holds the last factor's byte, each holding two `half`s,
 //! low half first, the first `half` that word's high one where the address is 2 past a multiple of
-//! 4. The binder refuses an odd offset or stride. Nothing contains the read: as Metal's own, a
-//! read past the buffer reads whatever memory is there. Edge `k` is Vulkan's outer
+//! 4. The binder refuses an odd offset or stride. For unscaled per-instance and scaled constant steps the stage
+//! instead loads the exact half words. It first checks the complete record against the remaining
+//! bytes of the logical factor buffer. An incomplete record culls that patch without loading.
+//! Other steps keep the unchecked word path described above. Edge `k` is Vulkan's outer
 //! level `k` and inside factor `k` its inner level `k` (Metal's edge 0 is the edge `u = 0`, 1
 //! `v = 0`, 2 `u = 1` or `w = 0`, 3 `v = 1`, as Vulkan's outer levels; SPIRV-Cross maps them lane
 //! for lane too). Then, as Metal states:
@@ -77,7 +79,7 @@
 //! 2. with `tessellationFactorScaleEnabled`, every factor is multiplied by the encoder's scale,
 //!    which Metal converts to `half` first (the binder pushes it so rounded, an infinite one as
 //!    2^32, which takes every positive factor past the maximum level as infinity does, and
-//!    refuses one that is not a positive `half`); the product of two `half`s is exact in
+//!    sends zero for a culling scale on constant steps); the product of two `half`s is exact in
 //!    `float`;
 //! 3. every factor is clamped to its partition's range: `[1, max]` for `pow2` and `integer`,
 //!    `[1, max - 1]` for `fractionalOdd`, `[2, max]` for `fractionalEven`, `max` the descriptor's
@@ -109,11 +111,12 @@
 //! scaled by `Ldexp` and a power of two, exact whether it is normal or subnormal: every `half`
 //! is a normal `float`), and the level of any other factor is a constant, its range's lower end
 //! (NaN, zero, negative) or upper end (`+∞`). The pushed scale is a positive `half` or 2^32, so
-//! the scaled product lies in `[2^-48, 2^48)`: every float the stage computes is finite.
+//! the nonzero product lies in `[2^-48, 2^48)`. A zero sentinel culls the constant patch.
 //!
 //! **Push fields** ([`address_fields`]): the factors' address, the patch indices' address and
 //! either the control-point indices' address (a control-point index type) or, where read, the
-//! instance stride and the scale, within [`PUSH_BYTES`]; a control-point index type with a
+//! two of instance stride, remaining byte count and scale within [`PUSH_BYTES`];
+//! a control-point index type with a
 //! per-instance step or a scale is not implemented ([`address_fits`], [`super::control_plan`]).
 //! The pipeline's interface places them as its vertex stage's (`PipelineInterface::push`), and the
 //! stage binds nothing.
@@ -151,8 +154,9 @@ pub const PUSH_BYTES: u32 = 24;
 /// The stage's push fields (the module docs), for step function `step`, a scale enabled
 /// or not and control-point index type `index_type`: each with its byte offset from the stage's
 /// push offset. The factors' address (`u64`) at 0; then, without an index type, where the stage
-/// reads them, the instance stride (`u32`, a per-instance step) at 8 and the scale (`float`) at
-/// 12, and with one the control-point indices' address (`u64`) at 8; and the patch indices'
+/// reads them, the instance stride or the scaled constant record bound at 8 and the scale
+/// or unscaled instance bound at 12 (bounds and stride are u32, scale is f32), and with one
+/// the control-point indices' address (`u64`) at 8; and the patch indices'
 /// address (`u64`) at 16. Within [`PUSH_BYTES`] wherever [`address_fits`].
 pub fn address_fields(
     step: Step,
@@ -165,9 +169,13 @@ pub fn address_fields(
     } else {
         if per_instance(step) {
             fields.push((PushField::TessellationFactorInstanceStride, 8));
+        } else if scale_enabled && step == Step::Constant {
+            fields.push((PushField::TessellationFactorBytes, 8));
         }
         if scale_enabled {
             fields.push((PushField::TessellationFactorScale, 12));
+        } else if per_instance(step) {
+            fields.push((PushField::TessellationFactorBytes, 12));
         }
     }
     fields.push((PushField::PatchIndexAddress, 16));
@@ -284,8 +292,8 @@ impl Control {
 
 /// Where the control stage reads what a draw pushes: the push block, with the member of each of
 /// [`address_fields`] at its field's place in `members` (the factors' address at 0, the instance
-/// stride at 1, the scale at 2, the patch indices' address at 3 and the control-point indices'
-/// at 5).
+/// stride at 1, the scale at 2, the patch indices' address at 3, the remaining factor bytes
+/// at 4 and the control-point indices' address at 5).
 #[derive(Clone, Copy, Debug)]
 pub struct Sources {
     pub push: GlobalId,
@@ -309,6 +317,7 @@ pub fn declare_sources(mb: &mut ModuleBuilder, c: &Control) -> BResult<Sources> 
             PushField::TessellationFactorInstanceStride => (1, u32_),
             PushField::TessellationFactorScale => (2, f32_),
             PushField::PatchIndexAddress => (3, u64_),
+            PushField::TessellationFactorBytes => (4, u32_),
             PushField::ControlPointIndexAddress => (5, u64_),
             _ => (0, u64_),
         };
@@ -382,7 +391,7 @@ fn scaled_address(
 }
 
 /// The word at device address `at` (a `u64`, a multiple of 4), loaded through a read-only
-/// `PhysicalStorageBuffer` pointer, unchecked, as the factors are.
+/// `PhysicalStorageBuffer` pointer, unchecked.
 fn address_word(fb: &mut FunctionBuilder<'_>, at: Value) -> BResult<Value> {
     let u32_ = uint(fb)?;
     let ptr = fb.device_place_read_only(at, u32_)?;
@@ -532,8 +541,15 @@ pub fn levels(
     instance: Value,
 ) -> BResult<(Vec<Value>, Vec<Value>)> {
     let (edges, insides) = c.counts();
-    let address = factor_address(fb, c, src, position, instance)?;
-    let halves = address_halves(fb, address, edges + insides)?;
+    let count = edges + insides;
+    let guarded =
+        (per_instance(c.step) && !c.scale_enabled) || (c.step == Step::Constant && c.scale_enabled);
+    let halves = if guarded {
+        guarded_halves(fb, c, src, position, instance, count)?
+    } else {
+        let address = factor_address(fb, c, src, position, instance)?;
+        address_halves(fb, address, count)?
+    };
     // Each factor is classified on its bits (the module docs).
     // 1. An edge factor that is not above zero (negative, zero, or NaN: bits outside
     //    `[0x0001, 0x7c00]`) culls the patch.
@@ -596,6 +612,88 @@ pub fn levels(
     Ok((outer, inner))
 }
 
+/// Load one complete, bounded factor record or return zero factors, which cull the
+/// patch. No pointer is formed on a miss. GPU and CPU draw arguments take the same path.
+fn guarded_halves(
+    fb: &mut FunctionBuilder<'_>,
+    c: &Control,
+    src: &Sources,
+    position: Value,
+    instance: Value,
+    count: usize,
+) -> BResult<Vec<Value>> {
+    let u64_ = fb.module().ty(Type::Int {
+        width: 64,
+        signed: false,
+    })?;
+    let size = u64::from(Control::factor_bytes(c.domain));
+    let base = push_word(fb, src.push, src.members[0])?;
+    let bytes = push_word(fb, src.push, src.members[4])?;
+    let bytes = fb.convert(ConvOp::UConvert, bytes, u64_)?;
+    // A constant record never consumes an instance stride, even with a nonzero draw base.
+    let row = if c.step == Step::Constant {
+        k64(fb, 0)?
+    } else {
+        let stride = push_word(fb, src.push, src.members[1])?;
+        let stride = fb.convert(ConvOp::UConvert, stride, u64_)?;
+        let instance = fb.convert(ConvOp::UConvert, instance, u64_)?;
+        // Bound the u32-by-u32 product before adding a per-patch offset.
+        fb.binary(BinOp::IMul, instance, stride)?
+    };
+    let (offset, fits) = if c.step == Step::PerPatchAndPerInstance {
+        let row_ok = fb.binary(BinOp::ULessThanEqual, row, bytes)?;
+        let zero = k64(fb, 0)?;
+        let safe_row = fb.select(row_ok, row, zero)?;
+        let at = scaled_address(fb, safe_row, position, size)?;
+        let complete = crate::memory::contain::in_bounds(fb, at, bytes, size)?;
+        (at, fb.binary(BinOp::LogicalAnd, row_ok, complete)?)
+    } else {
+        (
+            row,
+            crate::memory::contain::in_bounds(fb, row, bytes, size)?,
+        )
+    };
+    let fits = if c.scale_enabled {
+        // The encoder supplies only finite nonnegative scales. A zero sentinel culls
+        // before the minimum partition clamp and never dereferences the factor address.
+        let scale = push_word(fb, src.push, src.members[2])?;
+        let zero = kf(fb, 0.0)?;
+        let active = fb.binary(BinOp::FOrdGreaterThan, scale, zero)?;
+        fb.binary(BinOp::LogicalAnd, active, fits)?
+    } else {
+        fits
+    };
+    let read: ArmFn<'_, ()> = Box::new(move |fb, _| {
+        // The binder checks base + bytes. A 32-bit word could overrun a half-aligned
+        // record at either end. The runtime floor provides both 16-bit features.
+        let at = fb.binary(BinOp::IAdd, base, offset)?;
+        let u16_ = fb.module().ty(Type::Int {
+            width: 16,
+            signed: false,
+        })?;
+        let u32_ = uint(fb)?;
+        let mut halves = Vec::with_capacity(count);
+        for k in 0..count {
+            let delta = k64(fb, 2 * k as u64)?;
+            let address = fb.binary(BinOp::IAdd, at, delta)?;
+            let ptr = fb.device_place_read_only(address, u16_)?;
+            let h = fb.load(
+                ptr,
+                MemAccess {
+                    aligned: Some(2),
+                    ..MemAccess::default()
+                },
+            )?;
+            halves.push(fb.convert(ConvOp::UConvert, h, u32_)?);
+        }
+        Ok(ArmEnd::FallThrough(halves))
+    });
+    let cull: ArmFn<'_, ()> =
+        Box::new(move |fb, _| Ok(ArmEnd::FallThrough(vec![ku(fb, 0)?; count])));
+    Ok(fb.if_(&mut (), fits, read, Some(cull))?.0)
+}
+
+/// For plain per-patch or constant steps and the translator's scale-enabled form only.
 /// The address of the factors of the patch at `position` of instance `instance`:
 /// the pushed address plus `position · size` (per-patch steps) and `instance · instanceStride`
 /// (per-instance ones), the two terms summed as Metal's offset is, in `u32`.

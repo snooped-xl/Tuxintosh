@@ -1080,6 +1080,12 @@ pub(crate) enum FieldValue {
     /// (`setTessellationFactorBuffer:offset:instanceStride:`), which a post-tessellation vertex
     /// function's control stage reads each patch's factors from.
     TessellationFactors,
+    /// Bytes between factor records of consecutive instances, from the current factor bind.
+    TessellationFactorInstanceStride,
+    /// Bytes left in the bound factor buffer after its offset, an unscaled per-instance u32.
+    TessellationFactorBytes,
+    /// Current finite factor scale in binary32 bits, or zero for a culled patch.
+    TessellationFactorScale,
     /// A `u64`: the address of a patch draw's patch index buffer plus its offset
     /// (`patchIndexBuffer`, `patchIndexBufferOffset`), 0 for a draw without one, from which a
     /// post-tessellation vertex function's control stage reads each patch's `[[patch_id]]` at

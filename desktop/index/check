@@ -1,0 +1,178 @@
+#!/usr/bin/python3 -IB
+"""Integration test. All index and document data are synthetic and ephemeral."""
+import io,json,os,socket,sqlite3,statistics,struct,subprocess,sys,tempfile,time,uuid,zipfile
+from pathlib import Path
+from contextlib import contextmanager
+MOUNT='/Volumes/Linux'
+HOME='/home/demo'
+def make_pdf():
+    stream=b'BT /F1 14 Tf 72 750 Td (interstellar) Tj ET'
+    objs=[b'<< /Type /Catalog /Pages 2 0 R >>',b'<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+        b'<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 5 0 R /Resources << /Font << /F1 4 0 R >> >> >>',
+        b'<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>',b'<< /Length %d >>\nstream\n'%len(stream)+stream+b'\nendstream']
+    out=b'%PDF-1.4\n'
+    table=b'xref\n0 6\n0000000000 65535 f \n'
+    for i,entry in enumerate(objs,1):
+        table+=b'%010d 00000 n \n'%len(out)
+        out+=b'%d 0 obj\n'%i+entry+b'\nendobj\n'
+    return out+table+b'trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n'%len(out)
+
+class Test:
+    def __init__(self,t):
+        self.root=t/'projection'
+        self.ipc=t/'inbox'
+        self.state=t/'state'
+        self.sock=t/'feed'
+        self.doc=self.root/'home/demo/Documents'
+        self.doc.mkdir(parents=True)
+        self.seed()
+    def seed(self):
+        root=self.root
+        (root/'.index-synthetic').touch()
+        (root/'usr/share').mkdir(parents=True)
+        (root/'usr/share/notes-sys.txt').write_text('systemtextnotvisible')
+        for name in ('.hidden','Games','node_modules','VodkaStuff','passwords','private','blocked.noindex','cred','game saves','steamapps'):
+            path=self.doc/name
+            path.mkdir()
+            (path/'should-never-appear.txt').write_text('hiddenconstant')
+        (self.doc/'cred/.noindex').touch()
+        (self.doc/'secrets.json').write_text('hiddenconstant')
+        (self.doc/'api-key.md').write_text('hiddenconstant')
+        (self.doc/'Café Terms.md').write_text('Crème brûlée, limelight.')
+        (self.doc/'"6-June".md').write_text('detail')
+        (self.doc/'Quarter; $(test).txt').write_text('common phrase')
+        (self.doc/'binary.txt').write_bytes(b'\x00hiddenconstant')
+        (self.doc/'test.pdf').write_bytes(make_pdf())
+        with zipfile.ZipFile(self.doc/'demo.docx','w') as arch:
+            arch.writestr('word/document.xml','<a><b>tournament</b></a>')
+        with zipfile.ZipFile(self.doc/'unsupported.docx','w') as arch:
+            arch.writestr('word/document.xml','<!DOCTYPE foo [<!ENTITY x "hiddenconstant">]><a>&x;</a>')
+        (self.doc/'bad.docx').write_bytes(b'PKnot-valid')
+        (self.doc/'large.txt').write_bytes(b'a '*(132*1024)+b'hiddenconstant')
+        (self.doc/'outside').symlink_to(root.parent)
+        (root.parent/'should-never-appear.txt').write_text('hiddenconstant')
+        os.link(root.parent/'should-never-appear.txt',self.doc/'hardlink.txt')
+        os.mkfifo(self.doc/'pipe.txt')
+        for n in range(1500):
+            d=self.doc/f'part-{n%25:02d}'
+            d.mkdir(exist_ok=True)
+            (d/f'synthetic-{n:04d}.md').write_text(f'colour wheels sampletoken{n:04d}')
+    @contextmanager
+    def run(self,external=False):
+        start=time.monotonic()
+        cmd=[sys.executable,'-IB',Path(__file__).parent/'linux-search.py','--mount',self.root,'--home',HOME,'--ipc',self.ipc,'--state',self.state]
+        if external:cmd+=['--events',self.sock,'--scan-seconds','2']
+        else:assert subprocess.run(cmd,stderr=subprocess.DEVNULL).returncode!=0
+        self.app=subprocess.Popen(cmd+['--fixture'])
+        try:
+            for _ in range(300):
+                self.alive()
+                if self.ipc.is_dir() and (not external or self.sock.exists()):break
+                time.sleep(.01)
+            assert self.ipc.is_dir()
+            assert self.ipc.stat().st_mode&0o077==0
+            assert self.state.stat().st_mode&0o077==0
+            for _ in range(400):
+                if not self.query('sampletoken1400')['indexing']:break
+                time.sleep(.01)
+            print(('restart' if external else 'initial')+' index seconds',round(time.monotonic()-start,3))
+            yield
+        finally:
+            self.app.terminate()
+            assert self.app.wait(timeout=8)==0
+            assert not self.sock.exists()
+    def alive(self):assert self.app.poll() is None,f'service returned {self.app.returncode}'
+    def query(self,term,scope=''):
+        self.alive()
+        token=str(uuid.uuid4())
+        raw=json.dumps(dict(v=1,id=token,query=term,scope=MOUNT+scope))
+        f=self.ipc/f'query-{token}.json'
+        tmp=self.ipc/('.'+f.name)
+        tmp.write_text(raw)
+        tmp.rename(f)
+        reply=self.ipc/f'reply-{token}.json'
+        for _ in range(800):
+            try:raw=reply.read_bytes();break
+            except FileNotFoundError:time.sleep(.001)
+            self.alive()
+        else:raise AssertionError('no answer for '+term)
+        assert reply.stat().st_mode&0o077==0
+        assert os.getxattr(reply,'user.idroid.owner')==struct.pack('<II',501,20)
+        reply.unlink()
+        r=json.loads(raw)
+        assert r['id']==token and r['v']==1 and len(r['items'])<=64
+        assert all(i['path'].startswith(MOUNT+scope+'/') for i in r['items'])
+        return r
+    def names(self,term,scope=''):
+        return {Path(i['path']).name for i in self.query(term,scope)['items']}
+    def expect(self,q,file):
+        for _ in range(160):
+            if file in self.names(q):return
+            time.sleep(.025)
+        raise AssertionError('missing '+q)
+    def notify(self,folder):
+        with socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM) as s:s.sendto(folder.encode(),str(self.sock))
+    def check(self):
+        with self.run():
+            assert self.names('limelight')==self.names('cafe')==self.names('Creme bru')==self.names('fé term')=={'Café Terms.md'}
+            assert self.names('quarter; $(')=={'Quarter; $(test).txt'}
+            assert self.names('"6-Jun')=={'"6-June".md'}
+            assert self.names('kind:pdf')=={'test.pdf'}
+            assert self.names('tournament')=={'demo.docx'}
+            assert self.names('sampletoken1400')=={'synthetic-1400.md'}
+            assert self.names('notes-sys')=={'notes-sys.txt'}
+            print('PDF text available:',self.names('interstellar')=={'test.pdf'})
+            assert self.names('notes-sys',HOME)==set() and self.names('synthetic',HOME+'/Documents/part-01')
+            assert self.names('',HOME)=={'Documents'}
+            assert self.names('kind:folder Documents',HOME)=={'Documents'}
+            assert not self.names('ext:py') and not self.names('after:2100-01-01')
+            for q in ('systemtextnotvisible','hiddenconstant','should-never-appear','hardlink','pipe.txt','outside','secrets.json','api-key'):
+                assert not self.names(q),q
+            many=self.query('synthetic')
+            assert len(many['items'])==64 and many['more']
+            t=[]
+            for n in range(90):
+                start=time.monotonic()
+                assert self.names(f'sampletoken{n:04d}')=={f'synthetic-{n:04d}.md'}
+                t.append((time.monotonic()-start)*1000)
+            print('90 IPC + FTS queries median/p95 ms',round(statistics.median(t),2),round(sorted(t)[85],2))
+            d=self.doc/'Modified'
+            d.mkdir()
+            p=d/'letter.md'
+            p.write_text('cinnamon')
+            self.expect('cinnamon','letter.md')
+            p.write_text('chestnuts')
+            self.expect('chestnut','letter.md')
+            assert not self.names('cinnamon')
+            d.rename(self.doc/'Moved')
+            q=self.doc/'Moved/letter.md'
+            self.expect('chestnuts','letter.md')
+            assert self.names('chestnuts',HOME+'/Documents/Moved')=={'letter.md'}
+            q.unlink()
+            assert not self.names('chestnuts')
+            # An invalid request cannot redirect reads outside the scope.
+            token=str(uuid.uuid4())
+            f=self.ipc/f'query-{token}.json'
+            f.write_text(json.dumps(dict(v=1,id=token,query='test',scope=MOUNT+'/../home')))
+            outside=self.root.parent/'outside-note'
+            outside.write_text('intact')
+            (self.ipc/f'query-{uuid.uuid4()}.json').symlink_to(outside)
+            time.sleep(.1)
+            assert not (self.ipc/f'reply-{token}.json').exists() and outside.read_text()=='intact'
+            assert self.names('limelight')
+        with self.run(True):
+            assert self.names('limelight')=={'Café Terms.md'}
+            p=self.doc/'outofband.txt'
+            p.write_text('asterisk')
+            self.notify(HOME+'/Documents')
+            self.expect('asterisk','outofband.txt')
+            p.write_text('marigold')
+            self.expect('marigold','outofband.txt')
+            p.unlink()
+            self.notify('/')
+            assert not self.names('marigold')
+        with sqlite3.connect(self.state/'index.sqlite3') as db:
+            assert db.execute('PRAGMA integrity_check').fetchone()==('ok',)
+            print('Indexed records',db.execute('SELECT count(*) FROM entry').fetchone()[0])
+        print('Search fixture passed')
+with tempfile.TemporaryDirectory(prefix='search-') as tmp:Test(Path(tmp)).check()

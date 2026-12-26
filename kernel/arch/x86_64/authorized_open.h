@@ -16,6 +16,7 @@
 #include <unistd.h>
 
 #include "darwin.h"
+#include "path.h"
 #include "log.h"
 
 namespace apfelkern::vfs {
@@ -50,6 +51,10 @@ inline Result finish(const char* path, int fd, int flags, mode_t want, bool crea
   int error = 0;
   if (fstat(fd, &st)) error = d::err(errno);
   else if (!created) error = existing(path, fd, st, flags, uid, gid);
+  else if (idroid::path::is_linux_dev(st.st_dev)) {
+    // The caller always creates as the real Linux user, including Mac root.
+    if (st.st_uid != geteuid()) error = d::EPERM_;
+  }
   else {
     // Preserve the actual creation mask without temporarily changing the
     // process-wide umask. Only the successful exclusive creator sets metadata.
@@ -134,7 +139,7 @@ inline Result open_file(const char* path, int flags, mode_t want, uint32_t uid, 
   int fd = -1;
   bool created = false;
   for (int n = 0; n < 4; ++n) {
-    fd = openat(dir, slash + 1, plain | O_CREAT | O_EXCL, (want & 07777) | 0600);
+    fd = openat(dir, slash + 1, plain | O_CREAT | O_EXCL, idroid::path::in_linux(path) ? (want & 0777) : (want & 07777) | 0600);
     if (fd >= 0) { created = true; break; }
     if (errno != EEXIST || exclusive) { error = d::err(errno); break; }
     fd = openat(dir, slash + 1, plain);

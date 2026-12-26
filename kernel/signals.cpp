@@ -387,6 +387,24 @@ struct GuestSigAction {
 GuestSigAction g_guest_actions[32];
 std::atomic<int> g_sigact_lock{0};
 std::atomic<uint32_t> g_pending_guest_sigs{0};
+// Apfelkern: a process signal can be queued by a host thread with no
+// guest frame, or passed on by a thread which has begun exiting. The
+// recipient of that signal need not be the thread in sigsuspend. Use a
+// per-process wait sequence for both these cases and local deliveries.
+alignas(4) int32_t g_sigwait_sequence = 0;
+std::atomic<uint32_t> g_sigsuspend_waiters{0};
+static_assert(std::atomic<uint32_t>::is_always_lock_free);
+void signal_pending_changed() {
+  // Publish after the pending bit. A waiter registers before loading
+  // the sequence, so it sees the new value or is included in the wake.
+  __atomic_add_fetch(&g_sigwait_sequence, 1, __ATOMIC_SEQ_CST);
+  if (g_sigsuspend_waiters.load(std::memory_order_seq_cst)) {
+    const int saved = errno;
+    futex(&g_sigwait_sequence, FUTEX_WAKE_PRIVATE, INT32_MAX);
+    errno = saved;
+  }
+}
+
 std::atomic<bool> g_sigchld_autoreap{false};
 std::atomic<bool> g_sigchld_caught{false};
 std::atomic<bool> g_need_reap_children{false};
@@ -762,7 +780,10 @@ void disable_thread_signal(ThreadHost* th) {
   // Let an eligible guest thread claim it at its next syscall return.
   __atomic_store_n(&th->directed_sigs, 0, __ATOMIC_RELEASE);
   const uint32_t pending = __atomic_exchange_n(&th->pending_sigs, 0, __ATOMIC_ACQ_REL);
-  if (pending) g_pending_guest_sigs.fetch_or(pending, std::memory_order_release);
+  if (pending) {
+    g_pending_guest_sigs.fetch_or(pending, std::memory_order_release);
+    signal_pending_changed();
+  }
 }
 
 int guest_thread_kill(uint32_t port, int dsig) {
@@ -1561,6 +1582,9 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
         __atomic_load_n(&g_guest_actions[dsig].handler, __ATOMIC_RELAXED) == 1) return;
     if (dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(std::memory_order_acquire)) {
       g_need_reap_children.store(true, std::memory_order_release);
+      // An ignored SIGCHLD still drives autoreap. Wake an existing
+      // suspender to collect the child, without posting a guest signal.
+      if (!g_sigchld_caught.load(std::memory_order_acquire)) signal_pending_changed();
     }
     ThreadHost* th = current_thread();
     if (!th) th = g_tls_th;
@@ -1599,6 +1623,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
       else g_pending_guest_sigs.fetch_or(bit, std::memory_order_release);
     }
+    signal_pending_changed();
     kevent::interrupt_wait();  // Apfelkern: invalidate this thread's pending sleep.
     return;
   }
@@ -1957,37 +1982,68 @@ int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
   if (exiting(th)) return d::EINTR_;
   dmask &= ~kUncatchableDarwinMask;
   const uint32_t old_dmask = th ? th->guest_sigmask : read_host_sigmask_darwin();
-  // Block all deliverable host signals before checking pending bits so a signal arriving
-  // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+  // Block while examining pending bits. The temporary unmask and futex
+  // sleep are paired by g_sigwait_sequence, including a signal caught
+  // during pthread_sigmask itself. No polling or synthetic host signal.
   sigset_t all_deliv{}, saved_lmask{}, lmask{};
   sigemptyset(&all_deliv);
   for (int dsig : kDeliverableDarwinSigs) {
     int lsig = proc::darwin_signal_to_linux(dsig);
     if (lsig > 0) sigaddset(&all_deliv, lsig);
   }
-  pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask);
+  if (const int error = pthread_sigmask(SIG_BLOCK, &all_deliv, &saved_lmask))
+    return d::err(error);
   lmask = saved_lmask;
   apply_darwin_mask_to_sigset(dmask, &lmask);
-
+  g_sigsuspend_waiters.fetch_add(1, std::memory_order_seq_cst);
+  int result = d::EINTR_;
   for (;;) {
+    const int32_t observed = load(&g_sigwait_sequence);
     if (g_need_reap_children.exchange(false, std::memory_order_acq_rel) ||
         (g_sigchld_autoreap.load(std::memory_order_acquire) &&
          !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
       proc::reap_auto_reaped_children();
     }
-    uint32_t th_pend = th ? thread_pending(th) : 0;
-    uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
-    if (((th_pend | gl_pend) & ~dmask) != 0) {
+    bool ready = th && (thread_pending(th) & ~dmask);
+    // A concurrent sigwait or another eligible thread can consume a
+    // process signal first. Reserve one for call_leave before returning
+    // EINTR, without stealing a directed signal or reposting a knote.
+    if (!ready) {
+      uint32_t eligible = g_pending_guest_sigs.load(std::memory_order_acquire) & ~dmask;
+      for (; eligible; eligible &= eligible - 1) {
+        const uint32_t bit = eligible & -eligible;
+        if (th && !(g_pending_guest_sigs.fetch_and(~bit, std::memory_order_acq_rel) & bit)) continue;
+        if (th) __atomic_fetch_or(&th->pending_sigs, bit, __ATOMIC_RELEASE);
+        ready = true;
+        break;
+      }
+    }
+    if (ready) {
       if (th) {
         th->sigsuspend_restore_mask = old_dmask;
         th->sigsuspend_temp_mask = dmask;
         th->has_sigsuspend_restore = 1;
       }
-      pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
-      return d::EINTR_;
+      break;
     }
-    ::sigsuspend(&lmask);
+    if (const int error = pthread_sigmask(SIG_SETMASK, &lmask, nullptr)) {
+      result = d::err(error);
+      break;
+    }
+    const long slept = futex(&g_sigwait_sequence, FUTEX_WAIT_PRIVATE, observed);
+    const int failure = slept < 0 ? errno : 0;
+    if (const int error = pthread_sigmask(SIG_BLOCK, &all_deliv, nullptr)) {
+      result = d::err(error);
+      break;
+    }
+    if (failure && failure != EAGAIN && failure != EINTR) {
+      result = d::err(failure);
+      break;
+    }
   }
+  g_sigsuspend_waiters.fetch_sub(1, std::memory_order_seq_cst);
+  const int restored = pthread_sigmask(SIG_SETMASK, &saved_lmask, nullptr);
+  return restored ? d::err(restored) : result;
 }
 
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr) {
@@ -2229,6 +2285,8 @@ void guest_signals_reset_default(uint32_t dmask) {
 void guest_signals_on_fork(ThreadHost* th) {
   g_sigact_lock.store(0, std::memory_order_relaxed);
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
+  g_sigsuspend_waiters.store(0, std::memory_order_relaxed);
+  __atomic_store_n(&g_sigwait_sequence, 0, __ATOMIC_RELAXED);
   g_need_reap_children.store(false, std::memory_order_relaxed);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
@@ -2270,6 +2328,8 @@ void guest_signals_on_exec(ThreadHost* th) {
     }
   }
   g_pending_guest_sigs.store(0, std::memory_order_relaxed);
+  g_sigsuspend_waiters.store(0, std::memory_order_relaxed);
+  __atomic_store_n(&g_sigwait_sequence, 0, __ATOMIC_RELAXED);
   g_need_reap_children.store(false, std::memory_order_relaxed);
   memset(g_pending_sender_pid, 0, sizeof g_pending_sender_pid);
   if (th) {
@@ -2289,13 +2349,17 @@ void guest_signals_on_exec(ThreadHost* th) {
 
 void install_seccomp() {
 #ifdef __x86_64__
-  // Apfelkern: trap every system call whose instruction is in the guest's low range or in its
-  // high range (the shared region's, vm.h). ikernel's own code is below 4 GiB (static, not
-  // position independent) and passes. Tried on the host by spikes/p0probe.c.
+  // Trap guest system calls in the low range, sparse large arena and shared
+  // region. All of these boundaries are multiples of 4 GiB. The static
+  // kernel's own code is below 4 GiB.
+  static_assert(vm::kGuestHi <= vm::kBigLo && vm::kBigHi <= vm::kHighLo);
+  static_assert(!uint32_t(vm::kBigLo) && !uint32_t(vm::kBigHi));
   struct sock_filter f[] = {
       BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, instruction_pointer) + 4),
-      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 3),
-      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestHi >> 32), 0, 1),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestLo >> 32), 0, 5),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kGuestHi >> 32), 0, 3),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kBigLo >> 32), 0, 3),
+      BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kBigHi >> 32), 0, 1),
       BPF_JUMP(BPF_JMP | BPF_JGE | BPF_K, static_cast<uint32_t>(vm::kHighLo >> 32), 0, 1),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),

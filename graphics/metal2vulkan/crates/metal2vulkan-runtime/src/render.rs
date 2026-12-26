@@ -85,9 +85,9 @@
 //! its patch indices ([`FieldValue::PatchIndices`]) and, under a control-point index type, its
 //! control points' indices ([`FieldValue::ControlPointIndices`]); the evaluation stage reaches
 //! its control points' and patches' buffers through their pushed addresses, at the strides of the
-//! descriptor's layouts ([`FieldValue::Word`]). A per-instance factor step function and an enabled
-//! factor scale, which the replay streams' states never use, are refused
-//! ([`RenderPipelineKind::Tessellation`]).
+//! descriptor's layouts ([`FieldValue::Word`]). The control stage reads a per-instance
+//! factor stride or a constant factor scale, each paired with its remaining factor bytes.
+//! Other scale combinations stay refused ([`RenderPipelineKind::Tessellation`]).
 //!
 //! A mesh render pipeline state (`Device::new_mesh_render_pipeline_state`) is a content of its
 //! own, compiled at each creation (`Device::compile_mesh_pipeline`), as the translator gives no
@@ -254,6 +254,7 @@ pub(crate) enum OffsetUse {
     Address { at: usize, mask: u64 },
     Bounds(usize),
     Vertex(usize),
+    Pulled,
 }
 
 const OFFSET_SLOTS: usize = TABLES * BUFFER_SLOTS as usize;
@@ -286,6 +287,8 @@ impl OffsetLayout {
                         },
                     ),
                     FieldValue::BufferBounds(slot) => (slot, OffsetUse::Bounds(at as usize)),
+                    // A shader fetch still needs a valid binding at the new offset.
+                    FieldValue::VertexStride(slot) => (slot, OffsetUse::Pulled),
                     _ => return None,
                 };
                 (slot < BUFFER_SLOTS).then_some((Self::index(table, slot), used))
@@ -485,6 +488,8 @@ pub(crate) struct Draws {
     /// Whether the vertex function is post-tessellation: the content draws patches alone, through
     /// its patch-class `VkPipeline`, and reads the encoder's tessellation factor buffer.
     pub(crate) patches: bool,
+    /// Actual factor layout emitted by the translator, independent of control-point count.
+    pub(crate) factor_layout: Option<crate::factor_range::Layout>,
     /// A post-tessellation vertex function's control-point index type
     /// (`tessellationControlPointIndexType`), `None` for any other function: other than `None`,
     /// the content draws indexed patches alone, whose control stage reads each control point's
@@ -1880,6 +1885,11 @@ fn draws(
                 }
                 PushField::ZeroAddress => FieldValue::ZeroAddress,
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
+                PushField::TessellationFactorInstanceStride => {
+                    FieldValue::TessellationFactorInstanceStride
+                }
+                PushField::TessellationFactorBytes => FieldValue::TessellationFactorBytes,
+                PushField::TessellationFactorScale => FieldValue::TessellationFactorScale,
                 PushField::PatchIndexAddress => FieldValue::PatchIndices,
                 PushField::ControlPointIndexAddress => FieldValue::ControlPointIndices,
                 // The encoder's reference, which a fragment function under the private alpha test
@@ -2023,6 +2033,15 @@ fn draws(
         first_instance_zero: divided && !nonzero_first_instance,
         divided,
         patches: pipeline.graphics.tessellation.is_some(),
+        factor_layout: pipeline
+            .graphics
+            .tessellation
+            .map(|t| {
+                let scaled = pipeline.interface.push.iter().any(|p| {
+                    p.fields.iter().any(|f| f.field == PushField::TessellationFactorScale)
+                });
+                (t.domain, t.factor_step_function, scaled)
+            }),
         control_point_index_type: (pipeline.graphics.tessellation.as_ref())
             .map_or(TessellationControlPointIndexType::None, |t| {
                 t.control_point_index_type
@@ -2134,12 +2153,23 @@ fn unbuilt(
     use metal2vulkan::vk::ShaderStage;
     let g = &pipeline.graphics;
     let requirements = &pipeline.requirements;
-    // A tessellation state the control stage reads beside the factors' address: the instance
-    // stride of a per-instance step function, or the scale.
-    let pushes =
-        |field| (pipeline.interface.push.iter()).any(|p| p.fields.iter().any(|f| f.field == field));
-    let tessellated = pushes(PushField::TessellationFactorInstanceStride)
-        || pushes(PushField::TessellationFactorScale);
+    // A scaled constant stage and an unscaled per-instance stage each need the byte
+    // bound. Neither can overlap control-point indices or the other's push layout.
+    let unsupported_factors = pipeline.interface.push.iter().any(|p| {
+        let has = |field| p.fields.iter().any(|f| f.field == field);
+        let stride = has(PushField::TessellationFactorInstanceStride);
+        let bytes = has(PushField::TessellationFactorBytes);
+        let scale = has(PushField::TessellationFactorScale);
+        if scale {
+            stride || !bytes || has(PushField::ControlPointIndexAddress)
+                || !g.tessellation.is_some_and(|t| {
+                    t.factor_step_function == metal2vulkan::metal::TessellationFactorStepFunction::Constant
+                        && t.control_point_index_type == TessellationControlPointIndexType::None
+                })
+        } else {
+            stride != bytes
+        }
+    });
     // A post-tessellation function's pipeline: its synthesized vertex and control stages, and the
     // function's evaluation stage.
     let stages: &[ShaderStage] = match (g.tessellation, mesh) {
@@ -2166,7 +2196,7 @@ fn unbuilt(
     );
     Some(if separate {
         RenderPipelineKind::DepthStencilFormats
-    } else if tessellated {
+    } else if unsupported_factors {
         RenderPipelineKind::Tessellation
     } else if synthesized {
         RenderPipelineKind::SynthesizedStages

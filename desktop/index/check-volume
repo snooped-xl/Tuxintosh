@@ -1,0 +1,56 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Run the projected search against a disposable FUSE mount, without a guest."""
+import contextlib,json,os,runpy,tempfile,time,uuid
+from pathlib import Path
+base=Path(__file__).resolve().parents[1]
+Desktop=runpy.run_path(str(base/'desktop.py'))['Desktop']
+def ask(name):
+    token=str(uuid.uuid4())
+    message={'v':1,'id':token,'query':name,'scope':'/Volumes/Linux/home/demo'}
+    path=ipc/('query-'+token+'.json')
+    tmp=ipc/('.'+path.name)
+    tmp.write_text(json.dumps(message));tmp.rename(path)
+    reply=ipc/('reply-'+token+'.json')
+    for _ in range(250):
+        assert desk.indexer.poll() is None
+        if reply.is_file():
+            result=json.loads(reply.read_text())
+            reply.unlink()
+            assert result['v']==1 and result['id']==token
+            return [row['path'] for row in result['items']]
+        time.sleep(.006)
+    raise AssertionError('indexer offline')
+def wait(name,path):
+    for _ in range(100):
+        if ask(name)==['/Volumes/Linux/home/demo/Documents/'+path]:return
+        time.sleep(.02)
+    raise AssertionError('indexer missed a change')
+with tempfile.TemporaryDirectory() as temp:
+    t=Path(temp)
+    root=t/'blank'
+    ipc=root/'Users/darwin/Library/Caches/Apfelkern/LinuxSearch'
+    bindir=t/'bin';bindir.mkdir()
+    (root/'Volumes').mkdir(parents=True)
+    for key,src in (('linux-volume','build/metal/bin/linux-volume'),('linux-search.py','index/linux-search.py')):
+        (bindir/key).symlink_to((base.parent if key=='linux-volume' else base)/src)
+    fixture=t/'fixture'
+    docs=fixture/'home/demo/Documents'
+    docs.mkdir(parents=True)
+    path=docs/'Tree.txt'
+    path.write_text('solstice')
+    hidden=fixture/'home/demo/Games/never.txt'
+    hidden.parent.mkdir()
+    hidden.write_text('neverfind')
+    with contextlib.closing(Desktop(bindir,root,t/'state',fixture,'/home/demo')) as desk:
+        volume=desk.start()
+        assert os.path.ismount(volume)
+        wait('solstice',path.name)
+        assert not ask('neverfind')
+        path.write_text('equinox')
+        wait('equinox',path.name)
+        assert not ask('solstice')
+        path.rename(docs/'Star.md')
+        wait('equinox','Star.md')
+        print('FUSE fixture, direct host writes, rename, filtered content passed.')
+    assert not desk.run.exists()

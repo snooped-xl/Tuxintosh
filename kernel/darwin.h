@@ -94,9 +94,19 @@ uint32_t guest_access_bits(const struct ::stat& st, const char* host_path, int f
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
+// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
+// On macOS, tracking a document assigns it an ID unless a safe save supplies
+// the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.
+inline constexpr uint32_t UF_TRACKED_ = 0x40;
 int set_guest_flags(const char* host_path, int fd, uint32_t flags, bool follow = true);
-uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true);
+// The caller holds the inode stripe for the whole comparison and update.
+int compare_guest_flags(const char* file, uint32_t uid, uint32_t owner, uint32_t expected,
+                        uint32_t desired, uint32_t* actual);
+int stage_guest_flags(const char* proc, uint32_t flags, uint32_t id, uint32_t next);
+int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
+                     uint32_t* document, bool finish = false, bool* readable = nullptr);
+uint32_t get_guest_flags(const char* host_path, int fd, bool follow = true, uint32_t* document = nullptr);
 // True when running a macOS guest whose immutable System trees carry SF_RESTRICTED.
 extern bool g_macos_ssv;
 // True when a guest path, host path, or open fd targets the read-only sealed macOS System

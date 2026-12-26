@@ -2040,11 +2040,8 @@ pub enum RenderPipelineKind {
     SampleCount,
     /// Vertex amplification (`maxVertexAmplificationCount` above 1).
     VertexAmplification,
-    /// A post-tessellation vertex function's tessellation state that the runtime does not build:
-    /// a per-instance factor step function (`MTLTessellationFactorStepFunctionPerInstance` or
-    /// `PerPatchAndPerInstance`) or an enabled factor scale (`tessellationFactorScaleEnabled`),
-    /// which no replay stream's states use. A descriptor's tessellation state with a vertex
-    /// function that is not post-tessellation is ignored, as Metal ignores it.
+    /// A scaled step other than a non-indexed constant step, or an incomplete
+    /// factor push layout. Ordinary vertex functions ignore the tessellation state.
     Tessellation,
     /// Stages the translator synthesizes beside the functions' but a tessellation's: lines drawn as
     /// bands of triangles.
@@ -2326,6 +2323,15 @@ pub enum DrawKind {
     /// reading the bytes it reaches (`vertex-stride-*-misaligned`), and a state made for indirect
     /// command buffers, which fetches every attribute in the shader, draws at them too.
     VertexStride,
+    /// A bound factor window is outside its buffer, wraps a device address or cannot be
+    /// represented as the per-instance control stage's u32 remaining byte count.
+    TessellationFactorWindow,
+    /// A per-instance factor stride that the control stage cannot address. Its stride is a
+    /// 32-bit byte count, and half-precision factors must start on an even byte.
+    TessellationFactorStride,
+    /// A direct patch draw's factor offset wraps in the control shader or its aligned loads
+    /// would extend beyond the bound buffer.
+    TessellationFactorRange,
 }
 
 /// What a render pass asks that the runtime does not build ([`Gap::RenderPass`]).

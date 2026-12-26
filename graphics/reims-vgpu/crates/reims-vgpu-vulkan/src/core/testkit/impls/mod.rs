@@ -1826,7 +1826,6 @@ mod tests {
                 index: 0,
             },
             RenderCmd::SetLineWidth { line_width: 2.0 },
-            RenderCmd::SetTessellationFactorScale { scale: 2.0 },
             RenderCmd::SetPrimitiveRestartEnabled {
                 enabled: false,
                 index: 0,
@@ -1861,6 +1860,12 @@ mod tests {
         ];
         for cmd in defaults {
             assert_eq!(send(cmd), RECORDED, "Metal's default");
+        }
+        for scale in [2.0, 1.0, 0.5, 0.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(
+                send(RenderCmd::SetTessellationFactorScale { scale }),
+                RECORDED
+            );
         }
         let viewport = |origin_x, height| RenderCmd::SetViewport {
             viewport: MtlViewport {

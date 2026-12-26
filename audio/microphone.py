@@ -14,7 +14,7 @@ import struct
 import subprocess
 import time
 
-SOURCE = "alsa_input.usb-Logitech_PRO_X_000000000000-00.mono-fallback"
+SOURCE = os.environ.get("TUX_MIC_SOURCE")
 SERVICE = "com.apple.audio.Core-Audio-Driver-Service"
 DRIVER = "Library/Audio/Plug-Ins/HAL/ApfelkernAudio.driver/Contents/MacOS/ApfelkernAudio"
 XPC = ("System/Library/Frameworks/CoreAudio.framework/Versions/A/XPCServices/"
@@ -35,11 +35,11 @@ def driver_process(pid, root, kernel):
 
 
 def source_serial():
-    # No default-source fallback, even when the headset is unplugged.
+    # No default-source fallback, even when the selected source is unplugged.
     data = subprocess.check_output(["/usr/bin/pw-dump"], timeout=1)
     for node in json.loads(data):
         p = (node.get("info") or {}).get("props", {})
-        if p.get("node.name") == SOURCE and p.get("media.class") == "Audio/Source":
+        if SOURCE and p.get("node.name") == SOURCE and p.get("media.class") == "Audio/Source":
             serial = p.get("object.serial")
             if isinstance(serial, int) and serial > 0:
                 return str(serial)

@@ -17,7 +17,7 @@ struct SharedCache {
   uint64_t dynamic_offset = 0, dynamic_size = 0;
 };
 extern SharedCache g_cache;
-extern uint32_t g_platform;  // LC_BUILD_VERSION platform: 1 macOS, 2 iOS
+extern uint32_t g_platform;  // target platform: 1 macOS, 2 iOS
 inline bool is_macos() { return g_platform == 1; }
 
 // (device, inode) -> guest path for the files the kernel opened itself (fsgetpath).
@@ -39,12 +39,18 @@ void map_shared_cache(const char* guest_dir);
 // map_shared_cache.
 void reset_and_map_shared_cache(const char* guest_dir);
 
+// Return the file offset and length of the native MH_EXECUTE slice chosen
+// by the loader. This is metadata only. The caller keeps ownership of fd.
+bool executable_slice(int fd, uint64_t& base, uint64_t& length);
+
 struct Image {
   bool accounting_login = false;  // Apfelkern: measured executable, never a process name
   uint64_t mh = 0;  // address of the image's mach_header_64
-  uint64_t entry = 0;  // LC_UNIXTHREAD pc (dyld), slid
+  uint64_t entry = 0;  // LC_UNIXTHREAD pc, slid
+  bool loads_dyld = false;  // LC_LOAD_DYLINKER, including pre-LC_MAIN executables
+  uint64_t stack_size = 0;  // LC_MAIN request, zero means default
   uint64_t dev = 0, ino = 0;
-  uint32_t platform = 2;  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+  uint32_t platform = 2;  // build or legacy platform (default PLATFORM_IOS)
 };
 // Maps /usr/lib/dyld (MH_DYLINKER) at a slide. Returns 0 or a Darwin errno.
 int map_dylinker(const char* guest_path, Image* out);

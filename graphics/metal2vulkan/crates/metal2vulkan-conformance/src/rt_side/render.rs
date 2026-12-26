@@ -788,6 +788,10 @@ impl RtSide<'_> {
                     *offset,
                 )
                 .map_err(of_rt),
+            RenderStep::TessellationFactorScale { bits } => {
+                encoder.set_tessellation_factor_scale(f32::from_bits(*bits));
+                Ok(())
+            }
             RenderStep::TessellationFactorBuffer {
                 buffer: held,
                 offset,

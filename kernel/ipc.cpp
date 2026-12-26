@@ -158,6 +158,7 @@ struct Entry {
   bool used;
   bool recv;
   bool pset;
+  uint8_t guard_flags;  // Apfelkern: receiver's guard state, separate from a plain context
   uint32_t port;
   uint32_t port_gen;
   uint32_t send_urefs;
@@ -657,10 +658,13 @@ void eventlink_end(Port& p) {
   wake(static_cast<uint32_t>(&p - g->ports));
 }
 
-void drop_send(uint32_t id) {
-  if (!id || id == kDead) return;
+// Apfelkern: a whole name can own many sends. Run the last-right action only once.
+void drop_send(uint32_t id, uint32_t count = 1) {
+  if (!count || !id || id == kDead) return;
   Port& p = g->ports[id];
-  if (--p.srights <= 0) {
+  if (p.srights > 0 && count < static_cast<uint32_t>(p.srights)) {
+    p.srights -= static_cast<int32_t>(count);
+  } else {
     p.srights = 0;
     if (p.ns_notify) {
       NotifyRef n = p.ns_notify;
@@ -937,6 +941,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   if (right == R_SEND) e->send_urefs++;
   else if (right == R_RECEIVE) {
     e->recv = true;
+    e->guard_flags = 0;  // Apfelkern: a newly received right has no local guard
     p.recv_task = t;
     if (p.kind == Kind::kTimer && t == g_task) {
       if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
@@ -1031,6 +1036,37 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   }
   *id_out = id;
   return true;
+}
+
+// Apfelkern: check both ordinary message header rights under IpcHold before
+// taking either. A reply disappearing must not consume the sender's last
+// destination reference, change the make-send count or trigger notifications.
+// The body still uses the normal sequential copyin and destruction rules.
+bool header_can_send(const Entry* e, uint32_t disp) {
+  if (!e || !e->port || e->port == kDead || e->dead_urefs || e->pset) return false;
+  const bool object = g->ports[e->port].kind == Kind::kKobj;
+  switch (disp) {
+    case 17: return e->send_urefs != 0;
+    case 18: return e->sonce && port_alive(e->port, e->port_gen);
+    case 19: return e->send_urefs || object;
+    case 20: case 21: return e->recv || object;
+    default: return false;
+  }
+}
+uint32_t message_header(const Entry* dest, uint32_t name, uint32_t reply, uint32_t& bits) {
+  const uint32_t remote = bits & 31, local = (bits >> 8) & 31;
+  if (!header_can_send(dest, remote)) return MACH_SEND_INVALID_DEST;
+  if (!reply || reply == kDead) return MACH_MSG_SUCCESS;
+  const Entry* other = name == reply ? dest : entry(reply);
+  if (!header_can_send(other, local)) return MACH_SEND_INVALID_REPLY;
+  if (name == reply) {
+    if ((remote == 17 && local == 17 && dest->send_urefs < 2) ||
+        (remote == 18 && local == 18 && dest->sonce < 2)) return MACH_SEND_INVALID_REPLY;
+    // When both fields name the same send right, copy before moving.
+    // Both transferred rights are R_SEND and this consumes just one uref.
+    if (remote == 17 && local == 19) bits = (bits & ~0x1f1fu) | 19u | (17u << 8);
+  }
+  return MACH_MSG_SUCCESS;
 }
 
 uint32_t trailer_size(uint64_t options) {
@@ -1221,6 +1257,16 @@ void activate_io_interest(uint64_t key) {
   }
 }
 
+// Apfelkern: A live queue owns one counted destination right per send.
+// Both successful delivery and irrevocable discard consume it. A LARGE retry
+// keeps it queued. Kernel notifications can carry R_SEND without owning it.
+void consume_destination_send(Msg* m, uint32_t dest_id) {
+  if (m->dest_counted) {
+    m->dest_counted = false;
+    drop_send(dest_id);
+  }
+}
+
 // Phase 1 of copyout (under g->lock): transfer carried port rights into this task's space
 // and snapshot port metadata. Repurposes d.port / d.ports[k] to hold receiver names.
 CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
@@ -1239,14 +1285,8 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   }
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
-  // Apfelkern: the receiver gets no send right for the destination, so the right that the
-  // message held goes here, as in XNU. Without this, a port that got one message from a send
-  // right never had zero send rights. diskarbitrationd then got no MACH_NOTIFY_NO_SENDERS
-  // for a session that its client closed, and kept each session.
-  if (m->dest_counted) {
-    m->dest_counted = false;
-    drop_send(dest_id);
-  }
+  // Apfelkern: release the destination even if the sender already left (MACH_NOTIFY_NO_SENDERS).
+  consume_destination_send(m, dest_id);
   Port& dp = g->ports[dest_id];
   uint32_t idx = rev(g_task)[dest_id];
   meta.local_name = idx ? name_of(idx) : 0;
@@ -1435,6 +1475,7 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
           p.head = m->next;
           if (!p.head) p.tail = nullptr;
           --p.count;
+          consume_destination_send(m, id);  // Apfelkern: irrevocable discard.
           if (out_more) {
             bool more = p.head != nullptr;
             if (!more && e->pset) {
@@ -1664,6 +1705,7 @@ int new_task(int32_t pid) {
     tk.used = true;
     tk.ever_used = true;
     tk.pid = pid;
+    iosurface::task_owner(t, pid);  // Apfelkern
     tk.name_next = 0x10;
     tk.name_hi = 0x10;
     if (static_cast<uint32_t>(t + 1) > g->task_hi) g->task_hi = static_cast<uint32_t>(t + 1);
@@ -1755,9 +1797,17 @@ void become_task(int t) {
 }
 
 void task_destroy(int t, int32_t pid) {
+  // Apfelkern: fence new claims before recycling the task slot. A parent
+  // releases the claims after it has observed that the host process died.
+  struct SurfaceCleanup {
+    int task;
+    int32_t pid;
+    ~SurfaceCleanup() { if (task != g_task) iosurface::task_gone(task, pid); }
+  } surfaces{t, pid};
   IpcHold h;
   Task& tk = g->tasks[t];
   if (!tk.used || tk.pid != pid) return;
+  iosurface::task_owner(t, 0);
   Entry* tbl = names(t);
   uint32_t hi = tk.name_hi;
   if (hi > kMaxNames) hi = kMaxNames;
@@ -1999,6 +2049,9 @@ int registered_set(int t, int which, uint32_t name) {
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
+  // Apfelkern: a retiring task must never install a surface in the next owner.
+  if (kind == mig::Kobj::kIoSurface &&
+      (!g->tasks[g_task].used || g->tasks[g_task].pid != proc::self_pid())) return 0;
   uint32_t id = alloc_port(Kind::kKobj);
   g->ports[id].kobj = kind;
   g->ports[id].kobj_data = data;
@@ -2389,6 +2442,8 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
   uint32_t n = insert(id, R_RECEIVE);
   Entry* e = entry(n);
   g->ports[id].context = context;
+  // Apfelkern: MPO_CONTEXT_AS_GUARD and MPO_STRICT from the macOS SDK mach/port.h.
+  if (flags & 0x01) e->guard_flags = static_cast<uint8_t>(flags & 0x21);
   if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
     e->send_urefs = 1;
     g->ports[id].srights++;
@@ -2418,6 +2473,46 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
 bool fixed_kobj(const Port& p) {
   return p.kind == Kind::kKobj && p.kobj != mig::Kobj::kThread && p.kobj != mig::Kobj::kSemaphore &&
          !handle_object(p.kobj);
+}
+
+// Apfelkern: mach_port_destroy removes the name itself, including any local
+// sends on a receive right. Do not turn those sends into a local dead name.
+int port_destroy(uint32_t target, uint32_t name) {
+  IpcHold h;
+  const Task& task = g->tasks[g_task];
+  const Entry* remote = entry(target);
+  if (!task.used || !remote || !remote->send_urefs || remote->port != task.task_port ||
+      !port_alive(remote->port, remote->port_gen)) return 8;  // KERN_NO_ACCESS
+  if (!name || name == kDead) return 0;
+  const Entry* e = entry(name);
+  if (!e) return 15;  // KERN_INVALID_NAME
+  const Entry old = *e;
+  const uint32_t id = old.port;
+  if (old.dead_urefs || !port_alive(id, old.port_gen)) {
+    // A send-once name without a dead-name request can outlive its port slot.
+    free_name(name);
+    return 0;
+  }
+  if (old.recv && old.guard_flags && g->ports[id].context) return 17;  // KERN_INVALID_RIGHT
+  // Keep the four stable names that task_create installs for the Mach traps.
+  if (name == kTaskName || name == kHostName || name == kHostPrivName || name == kClockName)
+    return 20;  // KERN_INVALID_CAPABILITY
+
+  // Detach the reverse mapping and send PORT_DELETED before any death callbacks.
+  free_name(name);
+  if (old.pset) {
+    destroy_set(id);
+    return 0;
+  }
+  if (old.recv) {
+    kill_port(id);  // drains the queue or transfers it via PORT_DESTROYED
+    if (!port_alive(id, old.port_gen)) return 0;
+    wake(id);  // old receiver lost the name even though the port survived
+  }
+  drop_send(id, old.send_urefs);
+  for (uint32_t i = 0; i < old.sonce && port_alive(id, old.port_gen); ++i)
+    notify_send_once(id);
+  return 0;
 }
 
 int port_deallocate(uint32_t name) {
@@ -2749,10 +2844,22 @@ int port_get_context(uint32_t name, uint64_t* context) {
   return 0;
 }
 
+// Apfelkern: mach.cpp uses this entry for guard and unguard only. A plain
+// mach_port_set_context request must not accidentally guard its receive right.
 int port_set_context(uint32_t name, uint64_t context) {
   IpcHold h;
   Entry* e = entry(name);
   if (!e || !e->recv) return 15;
+  e->guard_flags = context ? 0x01 : 0;
+  g->ports[e->port].context = context;
+  return 0;
+}
+
+int port_set_user_context(uint32_t name, uint64_t context) {
+  IpcHold h;
+  Entry* e = entry(name);
+  if (!e || !e->recv) return 15;
+  if (e->guard_flags & 0x20) return 4;  // MPO_STRICT
   g->ports[e->port].context = context;
   return 0;
 }
@@ -2841,6 +2948,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
   if (r) {
+    release_right(dest_id, right);  // Apfelkern: undelivered kernel reply
     abandon();
     return r;
   }
@@ -2880,7 +2988,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
-    uint32_t remote_disp = a.bits & 0x1F;
+    uint32_t header_bits = a.bits;  // Apfelkern: private copy of header dispositions
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
@@ -2897,7 +3005,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       } else {
         uint32_t dest_id;
         uint8_t right;
-        if (!copyin(a.remote, remote_disp, &dest_id, &right) || !dest_id || dest_id == kDead) {
+        // Apfelkern: header validation and commit share this IPC lock.
+        send_err = message_header(re, a.remote, a.local, header_bits);
+        if (send_err == MACH_SEND_INVALID_REPLY) return send_err;
+        if (send_err || !copyin(a.remote, header_bits & 31, &dest_id, &right) || !dest_id || dest_id == kDead) {
           Entry* de = entry(a.remote);
           ILOG(kMissing, "ikernel: pid %d send id %#x to %#x: invalid dest (%s, was port %u)",
                g->tasks[g_task].pid, a.id, a.remote,
@@ -2906,7 +3017,9 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
           send_err = MACH_SEND_INVALID_DEST;
         } else {
           Msg* m;
-          send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &m, &deallocs);
+          send_err = copyin_msg(buf, a.send_size, header_bits, a.local, a.id, &m, &deallocs);
+          // Apfelkern: on a body error there is no queue to consume the destination.
+          if (send_err) release_right(dest_id, right);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
             m->dest_counted = right == R_SEND;  // Apfelkern
@@ -2934,7 +3047,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
                                  actions.count ? &actions : nullptr);  // Apfelkern
         if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
-          return 0x10000009;  // MACH_SEND_INVALID_REPLY
+          return MACH_SEND_INVALID_REPLY;  // Apfelkern
         }
       }
     }

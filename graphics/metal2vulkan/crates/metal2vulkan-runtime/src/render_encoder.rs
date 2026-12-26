@@ -406,6 +406,7 @@ impl Facts {
         pass: &Pass,
         declared: &Declarations,
         (aliases, max_stride): (&Aliases, u32),
+        executes: bool,
     ) -> Result<(), Error> {
         self.vertex.clear();
         for &DrawBinding {
@@ -414,13 +415,7 @@ impl Facts {
             stride,
         } in &draws.bindings
         {
-            let (buffer, offset) = match tables[VERTEX].buffers.get(index as usize) {
-                Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset)?,
-                Some(Bound::Bytes(placed, ..)) => (placed.buffer, placed.offset),
-                Some(Bound::Empty) | None => {
-                    return Err(Error::Refused(Refusal::NoBufferAtIndex { index }));
-                }
-            };
+            let (buffer, offset) = tables[VERTEX].vertex_binding(index)?;
             let stride = match stride {
                 BindingStride::Static(stride) => u64::from(stride),
                 BindingStride::PerBind { alignment, end } => {
@@ -508,12 +503,20 @@ impl Facts {
                 texture.hold_levels()?;
             }
         }
-        self.levels = (draws.fields.iter()).any(|&(_, _, value)| {
-            matches!(
-                value,
-                FieldValue::TextureLevels(_) | FieldValue::TextureLevelBase(_)
-            )
-        });
+        self.levels = false;
+        for &(_, table, value) in &draws.fields {
+            match value {
+                // Apfelkern: a live dynamic fetch supplies a stride field. An indirect command
+                // supplies its own buffers. Individual out-of-bounds loads still read zero.
+                FieldValue::VertexStride(slot) if !executes => {
+                    tables[table].vertex_binding(slot)?;
+                }
+                FieldValue::TextureLevels(_) | FieldValue::TextureLevelBase(_) => {
+                    self.levels = true
+                }
+                _ => {}
+            }
+        }
         self.attachments = !draws.fetched.is_empty()
             || (draws.textures.iter()).any(|&(table, slot, _)| {
                 tables[table].texture(slot).is_some_and(|texture| {
@@ -688,6 +691,15 @@ impl Tables {
         }
     }
 
+    /// A vertex descriptor reads the same binding through fixed input and shader fetch.
+    fn vertex_binding(&self, index: u32) -> Result<(vk::Buffer, u64), Error> {
+        match self.buffers.get(index as usize) {
+            Some(Bound::Buffer { buffer, offset, .. }) => vertex_range(index, buffer, *offset),
+            Some(Bound::Bytes(placed, ..)) => Ok((placed.buffer, placed.offset)),
+            Some(Bound::Empty) | None => Err(Error::Refused(Refusal::NoBufferAtIndex { index })),
+        }
+    }
+
     /// The stride buffer slot `slot`'s binding carries, 0 where nothing is bound.
     fn stride(&self, slot: u32) -> u64 {
         match self.buffers.get(slot as usize) {
@@ -755,6 +767,11 @@ fn update_offsets(
                     OffsetUse::Bounds(at) => {
                         // The second word is the buffer length, which did not change.
                         push[at..at + 4].copy_from_slice(&table.bounds(slot)[..4]);
+                    }
+                    OffsetUse::Pulled => {
+                        if vertex_range(slot, buffer, *offset).is_err() {
+                            return false;
+                        }
                     }
                     OffsetUse::Vertex(binding) => {
                         let Ok((buffer, at)) = vertex_range(slot, buffer, *offset) else {
@@ -926,8 +943,8 @@ struct Depths {
 ///
 /// Built: a render pipeline state, the vertex and fragment functions' buffers, bytes, textures
 /// and sampler states, the stride a vertex buffer's or bytes' bind sets for a vertex layout of
-/// `MTLBufferLayoutStrideDynamic` (a fixed-function draw at a stride Vulkan's vertex input does not
-/// take is [`DrawKind::VertexStride`]), up to 16 viewports and scissor rectangles, the cull mode, the front-facing
+/// `MTLBufferLayoutStrideDynamic` through a shader fetch, up to 16 viewports and scissor
+/// rectangles, the cull mode, the front-facing
 /// winding, the depth clip mode, the triangle fill modes `Fill` and `Lines`, a depth-stencil
 /// state's depth and stencil tests, the depth bias and its clamp, the stencil references, the
 /// blend color, the line width (lines drawn at 1 alone: a draw of lines at another width is
@@ -938,9 +955,8 @@ struct Depths {
 /// indirect command buffer's indexed triangle draws, `useResource:`, `useHeap:`, and every
 /// visibility result mode, of a `Reset` pass and of an `Accumulate` one
 /// ([`VisibilityResultType::Accumulate`]). Not built,
-/// and so not methods: the store action options setters, tile functions, and
-/// `setTessellationFactorScale:` (read by a pipeline that enables the scale, which is
-/// refused). A draw of what the runtime does not build is [`Gap::Draw`], naming its
+/// and so not methods: the store action options setters and tile functions.
+/// A draw of what the runtime does not build is [`Gap::Draw`], naming its
 /// [`DrawKind`].
 ///
 /// Owned: one thread encodes at a time. Dropping it ends it, as
@@ -993,6 +1009,10 @@ pub struct RenderCommandEncoder {
     folded: bool,
     /// The tessellation factor buffer and its offset, borrowed likewise.
     factors: Option<(Lent<Buffer>, u64)>,
+    /// The bind supplies a 64-bit byte count. Validate it only if the control stage uses it.
+    factor_stride: u64,
+    /// Encoder state, independent of the pipeline and buffer. The unset scale culls.
+    factor_scale: u32,
     /// The addresses of the patch index buffer and the control-point index buffer the push bytes
     /// hold, each 0 where the last draw had none.
     patch_indices: [u64; 2],
@@ -1180,6 +1200,8 @@ impl CommandBuffer {
                     chroma: Chroma::default(),
                     folded: false,
                     factors: None,
+                    factor_stride: 0,
+                    factor_scale: 0,
                     patch_indices: [0; 2],
                     renders_into: false,
                     depths: Depths::default(),
@@ -2037,14 +2059,10 @@ impl RenderCommandEncoder {
     /// this call on such a layout, and one at `MTLAttributeStrideStatic` on a layout of
     /// `MTLBufferLayoutStrideDynamic`, and the runtime draws both as plain Metal does).
     ///
-    /// A state made for indirect command buffers fetches its attributes in its shader, at the
-    /// stride's low 32 bits: every stride reads as Metal reads it, `MTLAttributeStrideStatic`
-    /// (`u64::MAX`) the element at the bind offset and zeros past it. Any other state fetches
-    /// through fixed-function vertex input, which takes the stride as its binding's: a draw at a
-    /// stride past the device's `maxVertexInputBindingStride` (`MTLAttributeStrideStatic` among
-    /// them), not a multiple of the alignment the layout's attribute formats take, or nonzero and
-    /// below the end of the layout's last attribute is [`Gap::Draw`] of
-    /// [`DrawKind::VertexStride`], where Metal draws it.
+    /// A per-bind vertex layout fetches its attributes in the shader at the stride's
+    /// low 32 bits. It accepts unaligned strides and strides shorter than the attribute.
+    /// An invalid or absent buffer base is refused before the draw. Individual fetches
+    /// beyond the bound buffer return zero.
     ///
     /// Err: as [`set_vertex_buffer`](Self::set_vertex_buffer).
     pub fn set_vertex_buffer_with_attribute_stride(
@@ -4197,12 +4215,26 @@ impl RenderCommandEncoder {
         Ok(())
     }
 
+    /// `setTessellationFactorScale:` for pipelines that enable it. The scale is rounded
+    /// to half before multiplying and clamping. On plain Metal an unset scale, either zero,
+    /// a negative value or NaN culls. Positive infinity saturates. Disabled pipelines
+    /// ignore the value, including when it is set before the pipeline is bound.
+    pub fn set_tessellation_factor_scale(&mut self, scale: f32) {
+        let word = metal2vulkan::pipeline::TessellationDescriptor::factor_scale_bits(scale);
+        if self.factor_scale != word {
+            self.factor_scale = word;
+            self.changed();
+        }
+    }
+
     /// `setTessellationFactorBuffer:offset:instanceStride:`. `None` unbinds it. A draw of
     /// patches pushes the buffer's address plus `offset`, from which the pipeline state's control
-    /// stage reads each patch's factors; `instance_stride` is read only under a per-instance
-    /// factor step function, which the runtime refuses
-    /// ([`RenderPipelineKind::Tessellation`](crate::RenderPipelineKind::Tessellation)). The
-    /// command buffer keeps the buffer until it retires. An offset 2 past a multiple of 4, which
+    /// stage reads each patch's factors. A per-instance step adds the instance index, including
+    /// the base instance, times `instance_stride` in bytes. Other steps ignore the stride.
+    /// For per-instance or scaled constant steps the remaining bytes must fit in a `u32` and
+    /// the buffer must not wrap a device address ([`DrawKind::TessellationFactorWindow`]).
+    /// An indirect draw's incomplete factor records are culled on the device.
+    /// The command buffer keeps the buffer until it retires. An offset 2 past a multiple of 4, which
     /// Metal's validation refuses, is read at that byte, as plain Metal reads it.
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's buffer;
@@ -4213,11 +4245,14 @@ impl RenderCommandEncoder {
         offset: u64,
         instance_stride: u64,
     ) -> Result<(), Error> {
-        let _ = instance_stride;
         let factors = match buffer {
             Some(buffer) => {
                 if let Some((held, at)) = &self.factors {
                     if held.address() == buffer.address() && *at == offset {
+                        if self.factor_stride != instance_stride {
+                            self.factor_stride = instance_stride;
+                            self.changed();
+                        }
                         return Ok(());
                     }
                 }
@@ -4235,6 +4270,7 @@ impl RenderCommandEncoder {
             None => None,
         };
         self.factors = factors;
+        self.factor_stride = instance_stride;
         self.changed();
         Ok(())
     }
@@ -4247,7 +4283,7 @@ impl RenderCommandEncoder {
     /// (`patch_start` plus its place in the draw), and, with a patch index buffer, the patch's
     /// `[[patch_id]]` from the `uint` at that position there, its control points the vertices of
     /// that patch; without one, `[[patch_id]]` is the position. Each is read through the buffer's
-    /// address plus its offset, unchecked, as the factors are, and each buffer counts as a read
+    /// address plus its offset. The indices are unchecked. Each buffer counts as a read
     /// that the command buffer keeps until it retires. A fragment function's `[[primitive_id]]` is
     /// the position either way. `number_of_patch_control_points` does not change the draw: the
     /// function's own `[[patch(_, N)]]` count is what Metal draws, whatever the draw names. A draw
@@ -4255,6 +4291,8 @@ impl RenderCommandEncoder {
     ///
     /// Err: as [`draw_primitives`](Self::draw_primitives); [`Refusal::PatchDraw`] for a state
     /// whose vertex function is not post-tessellation; [`Refusal::NoTessellationFactorBuffer`];
+    /// [`DrawKind::TessellationFactorStride`] for an odd or oversized active instance stride;
+    /// [`DrawKind::TessellationFactorRange`] for a direct factor read that wraps or exceeds its buffer;
     /// [`Refusal::PatchDrawWithIndexType`] for a state with a control-point index type;
     /// [`Refusal::PatchIndexBufferOffset`] for a patch index buffer offset that is not a multiple
     /// of 4; [`Refusal::OtherDevice`] for another device's patch index buffer;
@@ -4317,7 +4355,7 @@ impl RenderCommandEncoder {
     /// [`draw_patches`](Self::draw_patches)'s, but control point `j` of the patch `[[patch_id]]`
     /// names is the vertex the index at `patch_id * N + j` of `indices.control_points` names, `N`
     /// the function's control points per patch. The control stage reads each index through the
-    /// buffer's address plus its offset, unchecked, as it reads the factors, and the buffer counts
+    /// buffer's address plus its offset, unchecked, and the buffer counts
     /// as a read that the command buffer keeps until it retires.
     ///
     /// Err: as [`draw_patches`](Self::draw_patches), but
@@ -4474,8 +4512,38 @@ impl RenderCommandEncoder {
         }
         // An execution's commands carry their own factors' addresses.
         let executes = matches!(call, Call::Commands { .. });
-        if patches && !executes && self.factors.is_none() {
-            return Err(Error::Refused(Refusal::NoTessellationFactorBuffer));
+        if patches && !executes {
+            let Some((buffer, offset)) = &self.factors else {
+                return Err(Error::Refused(Refusal::NoTessellationFactorBuffer));
+            };
+            if let Call::Patches {
+                patch_start,
+                patch_count,
+                ..
+            } = call
+            {
+                // Counts and starts change even on a draw reusing all its bindings.
+                let [instance_count, base_instance] = instances.unwrap_or([1, 0]);
+                let Some(layout) = draws.factor_layout else {
+                    return gap(DrawKind::TessellationFactorRange);
+                };
+                if let Err(kind) = crate::factor_range::direct(
+                    layout,
+                    [buffer.gpu_address(), buffer.length(), *offset, self.factor_stride],
+                    [patch_start, patch_count],
+                    [base_instance, instance_count],
+                ) {
+                    return gap(kind);
+                }
+            } else if (!self.factor_stride.is_multiple_of(2)
+                || self.factor_stride > u64::from(u32::MAX))
+                && draws.fields.iter().any(|&(_, _, value)| {
+                    matches!(value, FieldValue::TessellationFactorInstanceStride)
+                })
+            {
+                // Indirect arguments still belong to the GPU. Validate just the stride here.
+                return gap(DrawKind::TessellationFactorStride);
+            }
         }
         // A patch draw's patch index buffer and control-point index buffer, each with its offset.
         // An execution's commands carry their indices' addresses, and its state's control-point
@@ -4490,6 +4558,24 @@ impl RenderCommandEncoder {
             _ => [None; 2],
         };
         let patch_buffers = patch_reads.map(|read| read.map(|(buffer, _)| buffer));
+        // Only the control stage reads the GPU-supplied counts and bases. Send the logical
+        // window at the *current* binding, with no CPU read or round-up to an allocation.
+        let factor_window = if patches
+            && !executes
+            && !matches!(call, Call::Patches { patch_count: 0, .. })
+            && !matches!(instances, Some([0, _]))
+            && draws.fields.iter().any(|&(_, _, value)| matches!(value, FieldValue::TessellationFactorBytes))
+        {
+            let Some((buffer, offset)) = &self.factors else {
+                return Err(Error::Refused(Refusal::NoTessellationFactorBuffer));
+            };
+            let Some(window) = checked_factor_window(buffer.gpu_address(), buffer.length(), *offset) else {
+                return gap(DrawKind::TessellationFactorWindow);
+            };
+            Some(window)
+        } else {
+            None
+        };
         // Found when the state or the viewports were set (`route`).
         if let Some(kind) = self.refused {
             return gap(kind);
@@ -4803,6 +4889,7 @@ impl RenderCommandEncoder {
                 &self.pass,
                 &self.declared,
                 (&self.aliases, max_stride),
+                executes,
             )?;
             let building = (self.building.as_deref_mut())
                 .expect("an encoder holds its command buffer's recording until it ends");
@@ -5174,8 +5261,11 @@ impl RenderCommandEncoder {
         // A mesh draw's push bytes and blocks hold its own counts and regions: each fills them.
         if !self.push_filled || commands || mesh {
             if let Some(state) = &self.pipeline {
-                let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
-                    buffer.gpu_address().wrapping_add(*offset)
+                let (factors, factor_bytes) = factor_window.unwrap_or_else(|| {
+                    let factors = (self.factors.as_ref()).map_or(0, |(buffer, offset)| {
+                        buffer.gpu_address().wrapping_add(*offset)
+                    });
+                    (factors, 0)
                 });
                 let [patches, control_points] = self.patch_indices;
                 let Viewport {
@@ -5189,6 +5279,7 @@ impl RenderCommandEncoder {
                         &self.tables,
                         self.facts.nil,
                         [factors, patches, control_points],
+                        [self.factor_stride as u32, factor_bytes, self.factor_scale],
                     ),
                     [
                         self.alpha_test,
@@ -7466,6 +7557,14 @@ fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
     (vk::PrimitiveTopology::from_raw(topology.as_raw()), restart)
 }
 
+/// Range of the logical buffer at the binding. Check its far end before forming a
+/// device address or narrowing the bytes. A zero-byte window always culls on device.
+fn checked_factor_window(address: u64, length: u64, offset: u64) -> Option<(u64, u32)> {
+    address.checked_add(length)?;
+    let bytes = u32::try_from(length.checked_sub(offset)?).ok()?;
+    Some((address.checked_add(offset)?, bytes))
+}
+
 /// Fills `push`, the push bytes of a draw of `state`, and `blocks`, each function's parameter block
 /// where its fields spill (`Draws::blocks`; their addresses the caller writes once they are in the
 /// ring), from the `tables`, a buffer argument bound to nothing taking `nil`, the nil buffer's
@@ -7479,10 +7578,11 @@ fn primitives(primitive_type: PrimitiveType) -> (vk::PrimitiveTopology, bool) {
 /// control-point indices, `[factors, patches, control_points]`, each 0 where it has none.
 fn fill_push(
     (push, blocks): (&mut Vec<u8>, &mut [Vec<u8>; TABLES]),
-    (tables, (nil, zero, whole), [factors, patches, control_points]): (
+    (tables, (nil, zero, whole), [factors, patches, control_points], [factor_stride, factor_bytes, factor_scale]): (
         &[Tables; TABLES],
         (u64, u64, u64),
         [u64; 3],
+        [u32; 3],
     ),
     [alpha_test, viewports, near, span]: [u32; 4],
     (moved, shadow_slots, in_place, pass): (&[Moved], &[(usize, u32)], &InPlace, &Pass),
@@ -7574,6 +7674,15 @@ fn fill_push(
             }
             FieldValue::TessellationFactors => {
                 bytes[at..at + 8].copy_from_slice(&factors.to_le_bytes());
+            }
+            FieldValue::TessellationFactorInstanceStride => {
+                bytes[at..at + 4].copy_from_slice(&factor_stride.to_le_bytes());
+            }
+            FieldValue::TessellationFactorBytes => {
+                bytes[at..at + 4].copy_from_slice(&factor_bytes.to_le_bytes());
+            }
+            FieldValue::TessellationFactorScale => {
+                bytes[at..at + 4].copy_from_slice(&factor_scale.to_le_bytes());
             }
             FieldValue::PatchIndices => bytes[at..at + 8].copy_from_slice(&patches.to_le_bytes()),
             FieldValue::ControlPointIndices => {

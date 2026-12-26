@@ -1,0 +1,104 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build the matched Wayland display, GPU transfer layer, AppKit host and satellite.
+set -euo pipefail
+if (( $# != 1 )) || [[ -z "$1" ]]; then
+    echo "Usage: $0 OUTPUT_DIRECTORY" >&2
+    exit 2
+fi
+src=$(cd -- "$(dirname -- "$0")" && pwd -P)
+out=$(realpath -m -- "$1")
+cache=$(realpath -m -- "${PORTAL_BUILD_DIR:-$src/../../build/portal}")
+mkdir -p "$cache"
+obj=$(mktemp -d "$cache/portal.XXXXXXXX")
+trap 'rm -rf -- "$obj"' EXIT
+stage="$obj/bin"
+mkdir "$stage"
+export TMPDIR="$obj"
+
+sdk="${MACSDK:?Set MACSDK to your MacOSX.sdk directory}"
+ld="${LD64:-ld64.lld}"
+if [[ -z "${LD64:-}" && -n "${ANDROID_NDK:-}" && -x "$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld" ]]; then
+    ld="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld"
+fi
+if ! command -v "$ld" >/dev/null; then
+    echo "Set LD64 to ld64.lld or ANDROID_NDK to a toolchain containing it." >&2
+    exit 1
+fi
+sdk_version=$(python3 -IB -c 'import json,sys; print(json.load(open(sys.argv[1]))["Version"])' "$sdk/SDKSettings.json")
+
+# Generate protocol bindings from the build host's Wayland definitions.
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+read -r -a cflags <<<"$(pkg-config --cflags wayland-server)"
+protocol() {
+    local name="$1" xml="$protocols/$2.xml"
+    wayland-scanner server-header "$xml" "$obj/$name.h"
+    wayland-scanner private-code "$xml" "$obj/$name.c"
+    "${CC:-cc}" -O2 -fPIC "${cflags[@]}" -c "$obj/$name.c" -o "$obj/$name.o"
+}
+for feature in relative-pointer pointer-constraints; do
+    protocol "$feature" "unstable/$feature/$feature-unstable-v1"
+done
+protocol xdg-activation staging/xdg-activation/xdg-activation-v1
+protocol dmabuf-protocol stable/linux-dmabuf/linux-dmabuf-v1
+
+# The compositor's custom buffer importer uses Qt's versioned private API.
+common=(-std=c++20 -O2 -Wall -Wextra -fPIC)
+cxx="${CXX:-c++}"
+# Resolve wl_shm_interface from libwayland-server first. Some Qt 6 builds
+# also export an older copy that breaks shared-memory clients at startup.
+qt=(wayland-server Qt6WaylandCompositor xkbcommon libdrm vulkan)
+pkg-config --print-errors --exists "${qt[@]}"
+private=(-isystem "$(pkg-config --variable=includedir Qt6Core)/QtWaylandGlobal/$(pkg-config --modversion Qt6Core)")
+for lib in Qt6Core Qt6Gui Qt6WaylandCompositor; do
+    module="Qt${lib#Qt6}"
+    include="$(pkg-config --variable=includedir "$lib")/$module/$(pkg-config --modversion "$lib")"
+    private+=(-isystem "$include" -isystem "$include/$module")
+done
+read -r -a qtflags <<<"$(pkg-config --cflags "${qt[@]}")"
+read -r -a qtlibs <<<"$(pkg-config --libs "${qt[@]}")"
+"$cxx" "${common[@]}" "${private[@]}" "${qtflags[@]}" -I"$obj" \
+    "$src/wayland/compositor.cpp" "$obj"/{dmabuf-protocol,relative-pointer,pointer-constraints,xdg-activation}.o \
+    -o "$stage/apfelkern-wayland" "${qtlibs[@]}"
+
+read -r -a gpuflags <<<"$(pkg-config --cflags libdrm vulkan)"
+read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
+"$cxx" "${common[@]}" "${gpuflags[@]}" -Wno-missing-field-initializers \
+    "$src/broker/broker.cpp" -o "$stage/linux-portal-broker" "${gpulibs[@]}"
+"$cxx" "${common[@]}" "${gpuflags[@]}" -fvisibility=hidden -pthread -shared -Wl,-z,defs \
+    "$src/layer/layer.cpp" "$src/receive.cpp" -o "$stage/libportal_layer.so" -ldl
+
+"${CLANG:-clang}" -target x86_64-apple-macos12.0 -isysroot "$sdk" -fobjc-arc \
+    -fno-modules -fblocks -O2 -Wall -Wextra -Wno-deprecated-declarations \
+    -c "$src/mac/SurfaceHost.m" -o "$obj/SurfaceHost.o"
+"$ld" -arch x86_64 -platform_version macos 12.0 "$sdk_version" -syslibroot "$sdk" \
+    -adhoc_codesign -no_fixup_chains -o "$stage/SurfaceHost" "$obj/SurfaceHost.o" \
+    -lSystem -lobjc -framework AppKit -framework Foundation -framework QuartzCore \
+    -framework CoreGraphics -framework Metal
+
+# Stable archive digest and Cargo.lock keep the X11 helper in sync with our patch.
+version=0.8.2
+digest=cb50bb6948582d5ec3aa511d2d66ad622989bb14bef94e3bb81bae8b64c120b1
+archive="${SATELLITE_ARCHIVE:-$cache/xwayland-satellite-$version.tar.gz}"
+if [[ ! -f "$archive" && -z "${SATELLITE_ARCHIVE:-}" ]]; then
+    curl --fail --silent --show-error --proto '=https' --retry 2 \
+        "https://codeload.github.com/Supreeeme/xwayland-satellite/tar.gz/refs/tags/v$version" \
+        -o "$obj/satellite.tar.gz"
+    printf '%s  %s\n' "$digest" "$obj/satellite.tar.gz" | sha256sum --check --status
+    mv "$obj/satellite.tar.gz" "$archive"
+fi
+if ! printf '%s  %s\n' "$digest" "$archive" | sha256sum --check --status; then
+    echo "Missing or invalid xwayland-satellite $version archive: $archive" >&2
+    exit 1
+fi
+tar -xzf "$archive" -C "$obj" --no-same-owner
+satellite="$obj/xwayland-satellite-$version"
+patch --batch --fuzz=0 -d "$satellite" -p1 < "$src/satellite-output-focus.patch"
+cargo build --locked --release --manifest-path "$satellite/Cargo.toml" \
+    --bin xwayland-satellite --target-dir "$cache/target"
+
+install -d "$out"
+install -m755 "$stage"/{apfelkern-wayland,linux-portal-broker,libportal_layer.so,SurfaceHost} \
+    "$cache/target/release/xwayland-satellite" "$out/"
+install -m644 "$src/layer/VK_LAYER_APFELKERN_portal.json" "$out/"
+install -m644 "$satellite/LICENSE" "$out/xwayland-satellite.LICENSE"

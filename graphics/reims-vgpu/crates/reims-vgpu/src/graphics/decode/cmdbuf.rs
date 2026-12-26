@@ -4418,15 +4418,20 @@ impl<P: Platform> GraphicsDecoder<P> {
         let mut draws = Draws::new();
         while !ops.is_empty() {
             // Draws one after another go to the encoder together; each other op, after them.
-            if let Some((draw, len)) = self.vertex_draw(ops) {
+            // Apfelkern: decode this header only once. A malformed op
+            // must still follow all pending draws, including their faults.
+            let Some((tag, body, len)) = next_op(ops) else {
+                draws.send(enc)?;
+                return Ok(Err(DecodeError::Malformed));
+            };
+            if tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER
+                && let Some((draw, following)) = self.vertex_draw(body, &ops[len..])
+            {
                 draws.push(draw, enc)?;
-                ops = &ops[len..];
+                ops = &ops[len + following..];
                 continue;
             }
             draws.send(enc)?;
-            let Some((tag, body, len)) = next_op(ops) else {
-                return Ok(Err(DecodeError::Malformed));
-            };
             if op_group(tag) != RGFX_OP_GROUP_RENDER {
                 break;
             }
@@ -4464,15 +4469,21 @@ impl<P: Platform> GraphicsDecoder<P> {
             // Draws one after another go to the encoder together; each other op, after them. While
             // a slot of the encoder's state holds a refused object, each op goes alone, and a draw
             // is dropped.
-            if !refused && let Some((draw, len)) = self.vertex_draw(ops) {
+            // Apfelkern: decode this header only once. A malformed op
+            // must still follow all pending draws, including their faults.
+            let Some((tag, body, len)) = next_op(ops) else {
+                draws.send(enc)?;
+                return Ok(Err(DecodeError::Malformed));
+            };
+            if !refused
+                && tag == RGFX_OP_RENDER_SET_VERTEX_BUFFER
+                && let Some((draw, following)) = self.vertex_draw(body, &ops[len..])
+            {
                 draws.push(draw, enc)?;
-                ops = &ops[len..];
+                ops = &ops[len + following..];
                 continue;
             }
             draws.send(enc)?;
-            let Some((tag, body, len)) = next_op(ops) else {
-                return Ok(Err(DecodeError::Malformed));
-            };
             if op_group(tag) != RGFX_OP_GROUP_RENDER {
                 break;
             }
@@ -4490,26 +4501,24 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok(Ok(ops))
     }
 
-    /// The draw at the start of `ops`, and the bytes of its two ops: a `SET_VERTEX_BUFFER` whose
-    /// body reads and whose buffer resolves, then a `DRAW_PRIMITIVES` whose body reads, as
+    /// Apfelkern: given a validated SET_VERTEX_BUFFER header, try to gather its
+    /// bind and the following DRAW_PRIMITIVES. Return only the *second* op's
+    /// length. Both bodies are checked as
     /// [`render::decode_op`] reads each. `None` for anything else, which the walk then carries out
     /// an op at a time, faulting where each op does. The lookup has no effect on what the message
     /// names: a miss is looked up again by the op. Inlined at both of the render walk's loops: out
     /// of line, each op's look went through a call, and its answer through memory.
     #[inline(always)]
-    fn vertex_draw<'s>(&'s self, ops: &[u8]) -> Option<(VertexDraw<'s, P>, usize)> {
+    fn vertex_draw<'s>(&'s self, body: &[u8], rest: &[u8]) -> Option<(VertexDraw<'s, P>, usize)> {
         #[cfg(test)]
         if !tests::GATHERS.get() {
             return None;
         }
-        let (RGFX_OP_RENDER_SET_VERTEX_BUFFER, body, len) = next_op(ops)? else {
+        let (RGFX_OP_RENDER_DRAW_PRIMITIVES, draw_body, draw_len) = next_op(rest)? else {
             return None;
         };
         let (bind, _) = RgfxOpSetVertexBuffer::read_from_prefix(body).ok()?;
-        let (RGFX_OP_RENDER_DRAW_PRIMITIVES, body, draw_len) = next_op(&ops[len..])? else {
-            return None;
-        };
-        let (draw, _) = RgfxOpDrawPrimitives::read_from_prefix(body).ok()?;
+        let (draw, _) = RgfxOpDrawPrimitives::read_from_prefix(draw_body).ok()?;
         let buffer = self.get_buffer(bind.buffer_obj_id).ok()?;
         let draw = VertexDraw {
             buffer,
@@ -4519,7 +4528,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             vertex_start: draw.vertex_start,
             vertex_count: draw.vertex_count,
         };
-        Some((draw, len + draw_len))
+        Some((draw, draw_len))
     }
 
     /// A framing op, `tag` with `body` and the stream's `rest` after it: open the encoder its
@@ -5087,8 +5096,10 @@ fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
 /// The op at the start of `ops`: its tag, its body and its whole length, or `None` where its
 /// header is cut short, or its length is under the body's offset, no multiple of 8, or past the
 /// stream's end, a malformed op.
+#[inline]
 fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
-    let h = read::<RgfxOpHeader>(ops)?;
+    // Apfelkern: take the fixed-size header and retain the full length checks.
+    let h = RgfxOpHeader::read_from_bytes(ops.get(..size_of::<RgfxOpHeader>())?).ok()?;
     let len = h.len as usize;
     if len < RGFX_OP_BODY_OFFSET as usize || !len.is_multiple_of(8) || len > ops.len() {
         return None;

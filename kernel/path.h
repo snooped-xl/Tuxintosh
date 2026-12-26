@@ -59,6 +59,12 @@ int resolve_stat(const char* guest, bool follow_last, char* host_out, struct sta
 // in it. resolve walks the links of the folder as guest paths, so a link in it does not
 // lead to another place of the host. Returns false, with the reason in the log, if the
 // folders cannot be used. Call it once, after set_root and before the first program.
+// A separate filtered Linux mount, never the raw host root.
+constexpr int kLinuxFsid = 0x10000e1;
+bool set_linux_volume(const char* host);
+bool in_linux(const char* host);
+bool is_linux_dev(unsigned long long dev);
+const char* linux_host();
 bool set_share(const char* host_dir, const char* guest);
 // The host path is the shared folder or is in it.
 bool in_share(const char* host);

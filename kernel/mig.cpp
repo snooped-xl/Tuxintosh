@@ -25,6 +25,7 @@
 #include "log.h"
 #include "maps_reader.h"
 #include "vm.h"
+#include "sparse_top.h"
 #include "threads.h"
 #include "ipc.h"
 #include "proc.h"
@@ -574,7 +575,12 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       put64(56, rss_peak);        // internal_peak
       put64(144, rss);            // phys_footprint
       put64(152, vm::kGuestLo);   // min_address
-      put64(160, vm::guest_hi()); // max_address
+#ifdef __x86_64__
+      // Apfelkern: include the sparse, nano and shared regions visible to a task.
+      put64(160, vm::kHighHi);     // max_address
+#else
+      put64(160, vm::guest_hi());
+#endif
       put64(168, rss_peak);       // ledger_phys_footprint_peak
       put64(336, remaining);      // limit_bytes_remaining
       uint32_t n = cap < 93 ? cap : 93;
@@ -1172,7 +1178,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     case gen::MIG_mach_vm_region: {
       // (address, flavor/depth, infoCnt) -> address, size, [depth,] info, [object_name]:
       // the first mapped region at or above address from the host's map (a region here
-      // is one host mapping; the PROT_NONE reservation counts as unmapped).
+      // is one host mapping; the low PROT_NONE reservation counts as unmapped).
       if (rq.data_size < 16) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
       uint64_t want = arg<uint64_t>(rq, 0);
       int32_t flavor = arg<int32_t>(rq, 8);
@@ -1219,7 +1225,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         snprintf(maps_path, sizeof maps_path, "/proc/%d/maps", hp);
         int fd = open(maps_path, O_RDONLY | O_CLOEXEC);
         if (fd >= 0) {
-          memobj::MapsReader reader(want, vm::kGuestLo, vm::guest_hi());
+          auto reader = memobj::MapsReader::guest(want);
           static thread_local char text[1 << 16];
           for (;;) {
             ssize_t got = read(fd, text, sizeof text);
@@ -1272,9 +1278,17 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         // Leave the first two words zero and classify by the mapping.
         // Bound work for large reservations. Never report only the first
         // part of a region as if it described the complete mapping.
-        if (hi - lo > (4ull << 30)) { n = r.simple(6); return 0; }  // KERN_RESOURCE_SHORTAGE
         uint32_t top[kTopWords] = {};
-        if (!resident_pages(lo, hi, top[shared ? 3 : 2])) {
+        if (hi - lo > (4ull << 30)) {
+          bool complete = false;
+#ifdef __x86_64__
+          complete = self_task && !shared && sparse_top::resident(lo, hi, prot, resident_pages, top[2]);
+#endif
+          if (!complete) {
+            n = r.simple(6);  // KERN_RESOURCE_SHORTAGE
+            return 0;
+          }
+        } else if (!resident_pages(lo, hi, top[shared ? 3 : 2])) {
           n = r.simple(1);  // KERN_INVALID_ADDRESS: the mapping changed
           return 0;
         }
@@ -1311,6 +1325,19 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       }
       int kr = memobj::vm_copy(src, size, dst);
       n = r.simple(kr);
+      return 0;
+    }
+    case gen::MIG_mach_port_destroy: {
+      // Apfelkern: macOS SDK mach/mach_port.h, MIG 3205. Simple header, NDR, one name.
+      const uint32_t disposition = rq.bits & 0x1f;
+      if (kind != Kobj::kTask || rq.kobj_data != static_cast<uint64_t>(ipc::current_task())) {
+        n = r.simple(8 /*KERN_NO_ACCESS*/);
+      } else if ((rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.size != 36 || rq.data_size != 4 ||
+                 (disposition != MACH_MSG_TYPE_COPY_SEND && disposition != MACH_MSG_TYPE_MOVE_SEND)) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+      } else {
+        n = r.simple(ipc::port_destroy(rq.remote, arg<uint32_t>(rq, 0)));
+      }
       return 0;
     }
     case gen::MIG_mach_port_peek: {
@@ -1391,8 +1418,8 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_set_context: {
-      // (name: u32, context: u64 at offset 4 after NDR)
-      n = r.simple(ipc::port_set_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
+      // Apfelkern: an ordinary context is distinct from a port guard.
+      n = r.simple(ipc::port_set_user_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
     case gen::MIG_host_request_notification:  // calendar changes: never sent here

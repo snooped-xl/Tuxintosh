@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 set -euo pipefail
 cd "$(dirname "$0")/.."
-project_dir=$PWD
+if [[ -z ${LD64:-} && -n ${ANDROID_NDK:-} ]]; then
+    export LD64="$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld"
+fi
 scripts/build.sh
 scripts/build-kernel.sh
 scripts/build-fwprep.sh
@@ -20,5 +22,6 @@ install -m755 build/audio/apfelkern-audio build/metal/bin/apfelkern-audio
 install -m755 graphics/linux-host/bin/gpu-host build/metal/bin/gpu-host
 install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile
 install -m755 graphics/lib/libreims_vgpu.so build/metal/lib/libreims_vgpu.so
+install -m755 build/host/fwprep audio/microphone.py build/metal/bin/
 install -m755 scripts/{pc-inventory.py,host-connectivity.py,disk-images.py} build/metal/bin/
 echo "Built. Run scripts/install-desktop.py to add the launcher."

@@ -1,0 +1,2096 @@
+#!/usr/bin/python3 -I
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Expose visible XDG desktop applications as native macOS app bundles.
+
+sync   scan XDG desktop entries, maintain /Applications bundles, register apps
+       with LaunchServices and prepare the guest Core Spotlight indexer.
+serve  run per-application Wayland/GPU portals for requests from SurfaceHost.
+"""
+import argparse
+import runpy
+import copy
+import hashlib
+import io
+import json
+import os
+import plistlib
+import re
+import secrets
+import shlex
+import shutil
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import unicodedata
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+PORTAL = HERE / "linux-portal"
+satellite = runpy.run_path(str(HERE/"satellite.py"))["Satellite"]
+actions = runpy.run_path(str(HERE/"file_actions.py"))
+GUEST_APPS = "/Applications"
+GUEST_SUPPORT = "/Library/Application Support/Apfelkern"
+GUEST_LINUX = GUEST_SUPPORT + "/LinuxApps"
+GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Apfelkern/LinuxApps"
+GUEST_SETUP = GUEST_SUPPORT + "/linux-apps-setup.sh"
+SURFACE_BINARY = "SurfaceHost"
+GUEST_UID = 501
+GUEST_GID = 20
+ICNS_TYPES = ((1024, ("ic10",)), (512, ("ic09", "ic14")), (256, ("ic08", "ic13")),
+              (128, ("ic07",)), (64, ("icp6", "ic12")), (32, ("icp5", "ic11")),
+              (16, ("icp4",)))
+ICON_SIZES = sorted({size for size, _ in ICNS_TYPES})
+ICON_EXTENSIONS = (".png", ".svg", ".xpm", ".ico")
+ERROR_HOLD = 12.0
+WINDOW_TIMEOUT = 45.0
+EXIT_GRACE = 2.5
+NO_INDEX_DIRS = ("/System/Library", "/System/iOSSupport", "/System/Volumes", "/Library",
+                 "/Users/darwin/Library", "/Users/darwin/.cache", "/Users/darwin/.codex",
+                 "/private/var/folders", "/private/var/log", "/private/var/tmp", "/private/tmp")
+SPOTLIGHT_FILES = (
+    ("LaunchDaemons", ("com.apple.metadata.mds.index.plist",
+                       "com.apple.metadata.mds.scan.plist", "com.apple.metadata.mds.spindump.plist")),
+    ("LaunchAgents", ("com.apple.corespotlightd.plist", "com.apple.corespotlightservice.plist")),
+)
+SPOTLIGHT_JOBS = tuple(
+    f"/System/Library/{folder}/{name}"
+    for folder, names in SPOTLIGHT_FILES for name in names
+)
+CHROMIUM_TOKENS = {
+    "brave", "chromium", "chrome", "google-chrome", "electron", "vivaldi", "opera",
+    "msedge", "edge", "discord", "discordapp", "slack", "spotify", "obsidian",
+    "notion", "postman", "vscode", "code", "codium", "vscodium", "teams",
+    "element", "signal", "whatsapp", "figma", "nwjs",
+}
+REMOVE_ENV = (
+    "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "WAYLAND_DEBUG", "WAYLAND_DISPLAY",
+    "KITTY_LISTEN_ON", "KITTY_PID", "KITTY_WINDOW_ID", "KITTY_PUBLIC_KEY",
+    "KITTY_INSTALLATION_DIR", "KITTY_CONFIG_DIRECTORY", "BASH_ENV", "ENV",
+    "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER", "LP_NUM_THREADS", "QT_QPA_PLATFORM",
+    "QT_QPA_PLATFORMTHEME", "GDK_BACKEND", "GTK_CSD", "QT_WAYLAND_DISABLE_WINDOWDECORATION",
+    "SDL_VIDEODRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT",
+    "TUX_LINUX_MOUNT","TUX_SESSION_DIR","XAUTHORITY","GSK_RENDERER", "XDG_SESSION_TYPE", "APFELKERN_GPU_SOCKET", "APFELKERN_PORTAL_LAYER",
+    "APFELKERN_PORTAL_DIR", "APFELKERN_PORTAL_TRACE", "APFELKERN_SHM_ONLY",
+    "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "APFELKERN_WIDTH", "APFELKERN_HEIGHT",
+    "APFELKERN_SCREEN_WIDTH", "APFELKERN_SCREEN_HEIGHT", "APFELKERN_HZ", "APFELKERN_LAYOUT",
+)
+NVIDIA_ENV = {
+    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
+    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+    "__GL_SHADER_DISK_CACHE": "0",
+}
+if os.environ.get("APFELKERN_RENDER_NODE"):
+    NVIDIA_ENV["APFELKERN_RENDER_NODE"] = os.environ["APFELKERN_RENDER_NODE"]
+WAYLAND_ENV = {
+    "WAYLAND_DISPLAY": "apfelkern-0",
+    "XDG_SESSION_TYPE": "wayland",
+    "GDK_BACKEND": "wayland",
+    "QT_QPA_PLATFORM": "wayland",
+    "GTK_CSD": "0",
+    "QT_WAYLAND_DISABLE_WINDOWDECORATION": "1",
+    "SDL_VIDEODRIVER": "wayland",
+    "MOZ_ENABLE_WAYLAND": "1",
+    "ELECTRON_OZONE_PLATFORM_HINT": "auto",
+    "GSK_RENDERER": "gl",
+}
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha_file(path):
+    return sha(path.read_bytes())
+
+
+def set_guest_owner(path, uid=GUEST_UID, gid=GUEST_GID):
+    """Give a shared host folder the guest user's ownership.
+
+    The guest kernel reads user.idroid.owner when it presents host files inside
+    the Mac. Without it, folders outside /Users belong to root, so a bundle
+    running as darwin (501) cannot write start requests or input events.
+    """
+    try:
+        os.setxattr(path, "user.idroid.owner", struct.pack("<II", uid, gid))
+    except OSError:
+        pass
+
+
+def atomic_write(path, data, mode=0o644):
+    path = Path(path)
+    fd, tmp = tempfile.mkstemp(prefix="." + path.name + "-", dir=path.parent)
+    tmp = Path(tmp)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fchmod(stream.fileno(), mode)
+            os.fsync(stream.fileno())
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def safe_rmtree(path):
+    path = Path(path)
+    try:
+        st = path.lstat()
+    except FileNotFoundError:
+        return
+    if stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode):
+        shutil.rmtree(path)
+    else:
+        path.unlink()
+
+
+def unescape_value(text):
+    out = []
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch == "\\" and i + 1 < len(text):
+            nxt = text[i + 1]
+            mapping = {"s": " ", "n": "\n", "t": "\t", "r": "\r", "\\": "\\"}
+            if nxt in mapping:
+                out.append(mapping[nxt])
+                i += 2
+                continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def localized_name(names):
+    locale = os.environ.get("LC_ALL") or os.environ.get("LC_MESSAGES") or os.environ.get("LANG") or ""
+    locale, _, modifier = locale.partition("@")
+    locale = locale.split(".", 1)[0]
+    language = locale.partition("_")[0]
+    candidates = [locale + "@" + modifier, locale, language + "@" + modifier, language, "", "C"]
+    return next((names[k] for k in candidates if names.get(k)), "")
+
+
+def visible_in_session(fields):
+    allow = set(fields.get("OnlyShowIn", "").split(";")) - {""}
+    deny = set(fields.get("NotShowIn", "").split(";")) - {""}
+    for desktop in os.environ.get("XDG_CURRENT_DESKTOP", "").split(":"):
+        if desktop in allow:
+            return True
+        if desktop in deny:
+            return False
+    return "OnlyShowIn" not in fields
+
+
+def read_regular(path, limit):
+    # A launcher or icon can be replaced between the scan and the read.
+    # Never wait for a pipe or allocate an unbounded file in the portal.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC)
+    with os.fdopen(fd, "rb") as stream:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not 0 < st.st_size <= limit:
+            raise ValueError("Not a bounded regular file")
+        data = stream.read(st.st_size + 1)
+        if len(data) != st.st_size:
+            raise OSError("File changed during read")
+        return data
+
+
+def parse_desktop(path, strict=False):
+    try:
+        text = read_regular(path, 512 * 1024).decode("utf-8-sig")
+    except OSError:
+        if strict:
+            raise
+        return None
+    except ValueError:
+        return None
+    if "\0" in text:
+        return None
+    inside = False
+    fields = {}
+    localized = {key: {} for key in ("Name", "GenericName", "Keywords", "Icon")}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            if inside:
+                break
+            inside = line == "[Desktop Entry]"
+            continue
+        if not inside:
+            continue
+        key, sep, value = line.partition("=")
+        if not sep:
+            continue
+        key, value = key.strip(), value.strip()
+        base, _, suffix = key.partition("[")
+        if base in localized:
+            if not suffix or suffix.endswith("]"):
+                localized[base][suffix[:-1]] = unescape_value(value)
+        elif key in ("Type", "Exec", "Path", "Hidden", "NoDisplay", "Terminal", "TryExec",
+                     "StartupWMClass", "MimeType", "OnlyShowIn", "NotShowIn", "Categories"):
+            fields[key] = value
+    if fields.get("Type") != "Application" or not fields.get("Exec"):
+        return None
+    if any(fields.get(k, "").lower() == "true" for k in ("Hidden", "NoDisplay")) or not visible_in_session(fields):
+        return None
+    try_exec = unescape_value(fields.get("TryExec", ""))
+    if try_exec and (("/" in try_exec and not os.path.isabs(try_exec)) or not shutil.which(try_exec)):
+        return None
+    name = localized_name(localized["Name"])
+    if not name:
+        return None
+    icon = localized_name(localized["Icon"])
+    try:
+        command = parse_exec(fields["Exec"], name, str(path), icon)
+    except ValueError:
+        return None
+    # Index display metadata only. Never donate Exec arguments or host paths.
+    keywords = [name, localized["Name"].get("", ""), localized_name(localized["GenericName"]),
+                fields.get("StartupWMClass", "")]
+    if Path(command[0]).name not in ("env", "flatpak", "snap", "sh", "bash"):
+        keywords.append(Path(command[0]).name)
+    keywords.extend(localized_name(localized["Keywords"]).split(";"))
+    return {
+        "name": name,
+        "keywords": keywords,
+        "categories": fields.get("Categories", "").split(";"),
+        "mime": fields.get("MimeType",""),
+        "exec": fields["Exec"],
+        "path": unescape_value(fields.get("Path", "")),
+        "icon": icon,
+        "terminal": fields.get("Terminal", "").lower() == "true",
+        "try_exec": try_exec,
+        "startup_wm_class": unescape_value(fields.get("StartupWMClass", "")),
+    }
+
+
+def search_terms(item):
+    key = item["desktop_id"]
+    values = ["Linux", key, key.rsplit(".", 1)[-1], *item.get("keywords", [])]
+    terms = []
+    seen = set()
+    for value in values:
+        if not value or "/" in value or any(unicodedata.category(c) == "Cc" for c in value):
+            continue
+        term = " ".join(value.split())
+        if term and len(term.encode("utf-8")) <= 128 and term.casefold() not in seen:
+            seen.add(term.casefold())
+            terms.append(term)
+        if len(terms) == 32:
+            break
+    return terms
+
+
+def app_category(categories):
+    for cat, name in (("Development", "developer-tools"), ("Education", "education"),
+                      ("Game", "games"), ("Graphics", "graphics-design"),
+                      ("Audio", "music"), ("Video", "video"), ("Office", "productivity"),
+                      ("Network", "social-networking"), ("Utility", "utilities"),
+                      ("System", "utilities")):
+        if cat in categories:
+            return "public.app-category." + name
+    return "public.app-category.utilities"
+
+
+def clean_display_name(raw, fallback):
+    name = "".join(ch for ch in raw if unicodedata.category(ch) != "Cc").strip()
+    name = name.replace("/", "-").replace(":", "-")
+    name = name.strip(" .")
+    if not name:
+        name = fallback
+    name = name.replace("/", "-").replace(":", "-").strip(" .") or "Linux App"
+    while len(name.encode("utf-8")) > 180:
+        name = name[:-1]
+    return name.rstrip(" .") or "Linux App"
+
+
+def data_roots():
+    home = Path.home()
+    data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
+    if not data_home.is_absolute():
+        data_home = home / ".local/share"
+    raw = os.environ.get("XDG_DATA_DIRS")
+    roots = [data_home]
+    roots.extend(Path(item) for item in (raw or "/usr/local/share:/usr/share").split(":") if os.path.isabs(item))
+    # Flatpak and Snap exports may be absent from a bare desktop launcher
+    # environment. Respect explicit, isolated XDG search paths.
+    if not raw:
+        roots.extend((data_home/"flatpak/exports/share", Path("/var/lib/flatpak/exports/share"),
+                      Path("/var/lib/snapd/desktop")))
+    return list(dict.fromkeys(roots))
+
+
+def desktop_dirs():
+    return [base / "applications" for base in data_roots()]
+
+
+def desktop_snapshot():
+    """Finite inventory of only XDG .desktop launchers, no user file crawl."""
+    out = []
+    seen = set()
+    count = total = 0
+    def fail(exc):
+        # Only a missing optional root is ordinary. A partial tree is not a
+        # reliable basis for deleting existing launchers.
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
+    for directory in desktop_dirs():
+        for base, dirs, files in os.walk(directory, followlinks=False, onerror=fail):
+            dirs[:] = sorted(name for name in dirs if not name.startswith("."))
+            rel = Path(base).relative_to(directory)
+            count += len(dirs)+len(files)
+            if count > 65536 or len(rel.parts)>16:
+                raise ValueError("XDG application directory exceeds the scan limit")
+            for name in sorted(files):
+                if not name.endswith(".desktop") or name.startswith("."):
+                    continue
+                key = "-".join((*rel.parts,name))[:-len(".desktop")]
+                if key in seen or any(unicodedata.category(c) in ("Cc","Cs") for c in key):
+                    continue
+                seen.add(key)
+                if key.casefold() in ("apfelkern","macos"):
+                    continue
+                p = Path(base)/name
+                try:
+                    st = p.stat()
+                except FileNotFoundError:
+                    continue
+                if not stat.S_ISREG(st.st_mode) or not 0<st.st_size<=512*1024:
+                    continue
+                total += st.st_size
+                if total>32*1024*1024 or len(out)>=4096:
+                    raise ValueError("XDG launchers exceed the scan limit")
+                out.append((key,p,st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns))
+    return out
+
+
+def scan_desktop_entries(snapshot=None):
+    entries = {}
+    for desktop_id,path,*_ in (desktop_snapshot() if snapshot is None else snapshot):
+        fields = parse_desktop(path, strict=snapshot is not None)
+        if fields is not None:
+            entries[desktop_id] = dict(fields, desktop_id=desktop_id, desktop_path=str(path))
+    return entries
+
+
+def normalize_entries(entries):
+    for key, item in entries.items():
+        item["name"] = clean_display_name(item["name"],key.replace(".", " ").strip() or "Linux App")
+    return entries
+
+
+class IconIndex:
+    def __init__(self):
+        self.cache = None
+        self.needed = set()
+        self.roots = self._roots()
+
+    def _roots(self):
+        roots = data_roots()
+        themes = list(dict.fromkeys([roots[0], Path.home() / ".local", *roots[1:]]))
+        return ([(p / "icons", int(p not in themes[:2])) for p in themes],
+                [(p / "pixmaps", int(p != roots[0])) for p in roots])
+
+    @staticmethod
+    def stem_of(icon):
+        if not icon or icon.strip().startswith("/"):
+            return None
+        name = Path(icon.strip()).name
+        if name != icon.strip():
+            return None
+        ext = Path(name).suffix.lower()
+        stem = name[:-len(ext)] if ext in ICON_EXTENSIONS else name
+        return stem.lower() or None
+
+    def prepare(self, icons):
+        for icon in icons:
+            stem = self.stem_of(icon)
+            if stem:
+                self.needed.add(stem)
+        # Defer the theme walk until a new or changed launcher actually needs an icon.
+        self.cache = None
+
+    def _index(self):
+        if self.cache is not None:
+            return self.cache
+        index = {}
+        roots, pixmaps = self.roots
+        keys = self.needed
+        for root, rank in roots:
+            if not root.is_dir():
+                continue
+            for base, dirs, files in os.walk(root, followlinks=False):
+                rel = Path(base).relative_to(root)
+                if len(rel.parts) >= 5:
+                    dirs[:] = []
+                for filename in files:
+                    ext = Path(filename).suffix.lower()
+                    if ext not in ICON_EXTENSIONS:
+                        continue
+                    stem = filename[:-len(ext)].lower()
+                    if stem in keys:
+                        index.setdefault(stem, []).append((Path(base) / filename, rank))
+        for root, rank in pixmaps:
+            if not root.is_dir():
+                continue
+            try:
+                items = list(root.iterdir())
+            except OSError:
+                continue
+            for path in items:
+                ext = path.suffix.lower()
+                if ext not in ICON_EXTENSIONS:
+                    continue
+                stem = path.stem.lower()
+                if stem in keys:
+                    index.setdefault(stem, []).append((path, rank))
+        self.cache = index
+        return index
+
+    def find(self, icon):
+        if not icon:
+            return None
+        icon = icon.strip()
+        if icon.startswith("/"):
+            candidate = Path(icon)
+            try:
+                if candidate.is_file() and candidate.suffix.lower() in ICON_EXTENSIONS:
+                    return candidate
+            except OSError:
+                pass
+            return None
+        name = Path(icon).name
+        if name != icon:
+            if icon.startswith("/"):
+                pass
+            else:
+                return None
+        stem = self.stem_of(icon)
+        if not stem:
+            return None
+        candidates = self._index().get(stem, [])
+        if not candidates:
+            return None
+
+        def score(item):
+            path, rank = item
+            low = str(path).lower()
+            parts = low.split("/")
+            theme_rank = 0 if "hicolor" in parts else 1 + rank
+            context = 0 if any(p in ("apps", "applications", "places") for p in parts) else 1
+            symbolic = 1 if "symbolic" in low else 0
+            suffix = path.suffix.lower()
+            vector = 0 if suffix == ".svg" else 1
+            size = 0
+            for part in parts:
+                match = re.fullmatch(r"(\d+)x\d+(?:@\d+x)?", part)
+                if not match:
+                    match = re.fullmatch(r"(\d+)", part)
+                if match:
+                    size = max(size, int(match.group(1)))
+            if not size:
+                size = 1024 if suffix == ".svg" else 512
+            penalty = abs(size - 512)
+            return (symbolic, theme_rank, context, vector, penalty, len(low))
+
+        candidates = sorted(candidates, key=score)
+        return candidates[0][0]
+
+
+def load_pil(path):
+    from PIL import Image
+    data = read_regular(path, 16 * 1024 * 1024)
+    if path.suffix.lower() == ".svg":
+        import cairo
+        try:
+            gi = __import__("gi")
+            gi.require_version("Rsvg", "2.0")
+            from gi.repository import Rsvg
+            handle = Rsvg.Handle.new_from_data(data)
+            if handle is None:
+                raise ValueError("bad SVG")
+            size = 1024
+            surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, size, size)
+            cr = cairo.Context(surface)
+            rect = Rsvg.Rectangle()
+            rect.x = 0
+            rect.y = 0
+            rect.width = size
+            rect.height = size
+            if not handle.render_document(cr, rect):
+                raise ValueError("SVG render failed")
+            surface.flush()
+            out = io.BytesIO()
+            surface.write_to_png(out)
+            out.seek(0)
+            image = Image.open(out)
+            image.load()
+            return image.convert("RGBA")
+        except Exception:
+            gi = __import__("gi")
+            gi.require_version("GdkPixbuf", "2.0")
+            from gi.repository import GdkPixbuf
+            loader = GdkPixbuf.PixbufLoader.new_with_type("svg")
+            loader.set_size(1024,1024)
+            loader.write(data)
+            loader.close()
+            pix = loader.get_pixbuf()
+            if pix is None:
+                raise ValueError("SVG load failed")
+            pix = pix.add_alpha(False, 0, 0, 0)
+            width, height = pix.get_width(), pix.get_height()
+            stride = pix.get_rowstride()
+            raw = pix.get_pixels()
+            rows = b"".join(raw[y * stride:y * stride + width * 4] for y in range(height))
+            return Image.frombytes("RGBA", (width, height), rows)
+    image = Image.open(io.BytesIO(data))
+    if image.width * image.height > 16 * 1024 * 1024:
+        raise ValueError("Icon dimensions exceed the limit")
+    image.load()
+    return image.convert("RGBA")
+
+
+def fallback_icon_png(name):
+    from PIL import Image, ImageDraw, ImageFont
+    size = 1024
+    image = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    mask = Image.new("L", (size, size), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((64, 64, size - 64, size - 64), radius=190, fill=255)
+    gradient = Image.new("RGBA", (size, size))
+    draw = ImageDraw.Draw(gradient)
+    for y in range(size):
+        t = y / (size - 1)
+        r = int(42 + (92 - 42) * t)
+        g = int(118 + (64 - 118) * t)
+        b = int(214 + (170 - 214) * t)
+        draw.line((0, y, size, y), fill=(r, g, b, 255))
+    image.paste(gradient, (0, 0), mask)
+    letter = next((ch.upper() for ch in name if ch.isalnum()), "A")
+    font = None
+    for candidate in ("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+                      "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"):
+        try:
+            font = ImageFont.truetype(candidate, 500)
+            break
+        except OSError:
+            pass
+    if font is None:
+        try:
+            font = ImageFont.load_default(500)
+        except TypeError:
+            font = ImageFont.load_default()
+    draw = ImageDraw.Draw(image)
+    try:
+        draw.text((size / 2, size / 2 - 24), letter, font=font, fill=(255, 255, 255, 255), anchor="mm")
+    except (ValueError, TypeError):
+        draw.text((size / 2 - 120, size / 2 - 180), letter, font=font, fill=(255, 255, 255, 255))
+    buf = io.BytesIO()
+    image.save(buf, format="PNG")
+    return image
+
+
+def fit_square(image, size):
+    from PIL import Image
+    width, height = image.size
+    if width <= 0 or height <= 0:
+        raise ValueError("empty icon")
+    scale = min(size / width, size / height)
+    nw = max(1, min(size, round(width * scale)))
+    nh = max(1, min(size, round(height * scale)))
+    resized = image if (nw, nh) == (width, height) else image.resize((nw, nh), Image.Resampling.LANCZOS)
+    canvas = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+    canvas.paste(resized, ((size - nw) // 2, (size - nh) // 2), resized)
+    return canvas
+
+
+def render_icns(index, icon_name, app_name):
+    image = None
+    path = index.find(icon_name)
+    if path is not None:
+        try:
+            image = load_pil(path)
+        except Exception:
+            image = None
+    if image is None:
+        try:
+            image = fallback_icon_png(app_name)
+        except Exception:
+            image = None
+    if image is None:
+        raise ValueError("cannot create application icon")
+    chunks = bytearray()
+    for size, kinds in ICNS_TYPES:
+        canvas = fit_square(image, size)
+        buf = io.BytesIO()
+        canvas.save(buf, format="PNG")
+        raw = buf.getvalue()
+        for kind in kinds:
+            chunks.extend(struct.pack(">4sI", kind.encode("ascii"), len(raw) + 8))
+            chunks.extend(raw)
+    return struct.pack(">4sI", b"icns", len(chunks) + 8) + chunks
+
+
+def parse_exec(raw, app_name, desktop_path, icon_name, document=None):
+    args = []
+    cur = []
+    in_quote = False
+    have = False
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if in_quote:
+            if ch == "\\" and i + 1 < len(raw):
+                nxt = raw[i + 1]
+                if nxt in '"`$\\':
+                    cur.append(nxt)
+                else:
+                    cur.append(ch)
+                    cur.append(nxt)
+                i += 2
+                continue
+            if ch == '"':
+                in_quote = False
+                have = True
+                i += 1
+                continue
+            cur.append(ch)
+            have = True
+            i += 1
+        else:
+            if ch.isspace():
+                if have or cur:
+                    args.append("".join(cur))
+                    cur = []
+                    have = False
+                i += 1
+                continue
+            if ch == '"':
+                in_quote = True
+                have = True
+                i += 1
+                continue
+            if ch == "\\" and i + 1 < len(raw):
+                cur.append(raw[i + 1])
+                have = True
+                i += 2
+                continue
+            cur.append(ch)
+            have = True
+            i += 1
+    if in_quote:
+        raise ValueError("unterminated quote in Exec")
+    if have or cur:
+        args.append("".join(cur))
+    out = []
+    for arg in args:
+        if arg == "%i":
+            if icon_name:
+                out.extend(["--icon", icon_name])
+            continue
+        if document is not None and arg in ("%f","%F","%u","%U"):
+            out.append(Path(document).as_uri() if arg in ("%U","%u") else str(document))
+            continue
+        if arg in ("%f", "%F", "%u", "%U", "%d", "%D", "%n", "%N", "%v", "%m"):
+            continue
+        res = []
+        j = 0
+        while j < len(arg):
+            if arg[j] == "%" and j + 1 < len(arg):
+                code = arg[j + 1]
+                if code == "%":
+                    res.append("%")
+                elif code == "c":
+                    res.append(app_name)
+                elif code == "k":
+                    res.append(desktop_path)
+                elif code in "fFuUi":
+                    pass
+                elif code in "dDnNvm":
+                    pass
+                else:
+                    res.append("%")
+                    res.append(code)
+                j += 2
+            else:
+                res.append(arg[j])
+                j += 1
+        value = "".join(res)
+        if value or arg in ("%c", "%k"):
+            out.append(value)
+    if not out:
+        raise ValueError("empty command in Exec")
+    return out
+
+
+def looks_chromium(app, argv):
+    base = os.path.basename(argv[0]).lower() if argv else ""
+    base = base.removesuffix(".appimage")
+    tokens = set(re.split(r"[._-]+", (app["desktop_id"] + " " + base).lower()))
+    tokens.discard("")
+    if tokens & CHROMIUM_TOKENS:
+        return True
+    if any(word in base for word in ("chrom", "brave", "electron", "vivaldi", "opera", "msedge")):
+        return True
+    return False
+
+
+def wayland_argv(app, argv):
+    if app.get("terminal"):
+        return argv
+    chromium = looks_chromium(app, argv)
+    out = []
+    seen = False
+    for arg in argv:
+        if arg.startswith("--ozone-platform="):
+            value = arg.split("=", 1)[1]
+            if value == "x11":
+                arg = "--ozone-platform=wayland"
+            if arg.split("=", 1)[1] == "wayland":
+                seen = True
+        elif arg.startswith("--ozone-platform-hint="):
+            value = arg.split("=", 1)[1]
+            if value == "x11":
+                arg = "--ozone-platform-hint=auto"
+        out.append(arg)
+    if chromium and not seen:
+        out.append("--ozone-platform=wayland")
+    if chromium and not any("WaylandWindowDecorations" in option for option in out):
+        for idx,option in enumerate(out):
+            if option.startswith("--enable-features="):
+                out[idx]=option+",WaylandWindowDecorations"
+                break
+        else:out.append("--enable-features=WaylandWindowDecorations")
+    return out
+
+
+def client_id_for(desktop_id):
+    value = int.from_bytes(hashlib.sha256(("apfelkern-linux:" + desktop_id).encode("utf-8")).digest()[:4], "big")
+    value &= 0x7FFFFFFF
+    return value or 1
+
+
+def bundle_identifier(desktop_id):
+    suffix = re.sub("[^A-Za-z0-9-]+", "-", desktop_id).strip("-").lower() or "app"
+    return "org.apfelkern.portal." + suffix[:80] + "-" + hashlib.sha256(desktop_id.encode("utf-8")).hexdigest()[:10]
+
+
+def read_marker(bundle):
+    marker = bundle / "Contents/Resources/.apfelkern-linux.json"
+    try:
+        if any(d.is_symlink() for d in (bundle, bundle/"Contents", marker.parent, bundle/"Contents/MacOS")):
+            return None
+        st = marker.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 8192:
+            return None
+        data = json.loads(marker.read_bytes().decode("utf-8"))
+        if (isinstance(data, dict) and isinstance(data.get("app_id"), str)
+                and isinstance(data.get("name"), str) and type(data.get("id")) is int
+                and data.get("bundle_id") == bundle_identifier(data["app_id"])):
+            return data
+    except (OSError, ValueError, UnicodeError):
+        pass
+    return None
+
+
+def existing_applications(apps_dir):
+    markers = {}
+    existing = set()
+    if not apps_dir.is_dir():
+        return markers, existing
+    # Finder also presents Apple's system apps and utilities in search.
+    # Disambiguate new Linux launchers even if /Applications itself is empty.
+    apple = apps_dir.parent / "System/Applications"
+    for folder in (apple, apple/"Utilities", apps_dir/"Utilities"):
+        if folder.is_dir() and not folder.is_symlink() and not folder.parent.is_symlink():
+            existing.update(p.name[:-4].casefold() for p in folder.iterdir() if p.name.endswith(".app"))
+    for entry in apps_dir.iterdir():
+        name = entry.name[:-4] if entry.name.endswith(".app") else entry.name
+        existing.add(name.casefold())
+        if not entry.name.endswith(".app") or not entry.is_dir() or entry.is_symlink():
+            continue
+        marker = read_marker(entry)
+        if marker is not None:
+            markers[entry.name] = marker
+    return markers, existing
+
+
+def choose_bundles(entries, apps_dir, old_apps, snapshot=None):
+    markers, existing = snapshot if snapshot is not None else existing_applications(apps_dir)
+    owned_base = {}
+    for bundle_name, marker in markers.items():
+        app_id = marker["app_id"]
+        previous = old_apps.get(app_id, {})
+        if isinstance(previous, dict) and previous.get("bundle", bundle_name) == bundle_name:
+            owned_base[app_id] = bundle_name[:-4]
+    used = set()
+    assignments = {}
+    ordered = sorted(entries.values(), key=lambda item: (item["name"].casefold(), item["desktop_id"]))
+    for item in ordered:
+        app_id = item["desktop_id"]
+        desired = item["name"]
+        old = old_apps.get(app_id, {}) if isinstance(old_apps, dict) else {}
+        chosen = None
+        old_base = owned_base.get(app_id)
+        if old_base and old_base.casefold() not in used:
+            old_name = old.get("name") if old.get("bundle") == old_base + ".app" else None
+            if old_name is None:
+                marker_name = markers.get(old_base + ".app", {}).get("name")
+                old_name = marker_name
+            if old_name == desired:
+                chosen = old_base
+        if chosen is None:
+            base = desired
+            candidate = base
+            counter = 1
+            while candidate.casefold() in existing or candidate.casefold() in used:
+                counter += 1
+                candidate = f"{base} (Linux)" if counter == 2 else f"{base} (Linux {counter - 1})"
+            chosen = candidate
+        used.add(chosen.casefold())
+        assignments[app_id] = chosen
+    return assignments
+
+
+def kitty_blur():
+    try:
+        text=(Path.home()/".config/kitty/kitty.conf").read_text(encoding="utf-8")[:262144]
+        opacity=re.findall(r"(?m)^[ \t]*background_opacity[ \t]+([.0-9]+)",text)
+        blur=re.findall(r"(?m)^[ \t]*background_blur[ \t]+([0-9]+)",text)
+        if opacity and float(opacity[-1])<1:return min(100,int(blur[-1])) if blur else 0
+    except (OSError,ValueError):pass
+    return 0
+
+def info_plist(item, app_id_value, bundle_name):
+    bundle_id = bundle_identifier(item["desktop_id"])
+    display = bundle_name.removesuffix(".app")
+    return plistlib.dumps({
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": display,
+        "CFBundleExecutable": SURFACE_BINARY,
+        "CFBundleIconFile": "AppIcon.icns",
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": display,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": "1.0",
+        "CFBundleVersion": "1",
+        "LSMinimumSystemVersion": "12.0",
+        "LSApplicationCategoryType": app_category(item.get("categories", [])),
+        "TuxintoshApplication": True,
+        "TuxintoshSearchTerms": search_terms(item),
+        "NSHighResolutionCapable": True,
+        "NSPrincipalClass": "NSApplication",
+        "ApfelkernAppID": item["desktop_id"],
+        "ApfelkernClientIndex": app_id_value,
+        "ApfelkernDisplayName": item["name"],
+        "ApfelkernTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
+        "ApfelkernBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
+        "ApfelkernRequestDirectory": GUEST_LINUX,
+        "ApfelkernSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
+    }, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def write_bundle(bundle_dir, item, client_id, surface_bytes, icon_bytes):
+    if bundle_dir.is_symlink():
+        raise ValueError(f"bundle path is a symlink: {bundle_dir}")
+    if bundle_dir.exists() and not bundle_dir.is_dir():
+        raise ValueError(f"bundle path is not a directory: {bundle_dir}")
+    contents = bundle_dir / "Contents"
+    macos = contents / "MacOS"
+    resources = contents / "Resources"
+    for directory in (bundle_dir, contents, macos, resources):
+        if directory.is_symlink():
+            raise ValueError(f"bundle directory is a symlink: {directory}")
+        directory.mkdir(exist_ok=True)
+        directory.chmod(0o755)
+    bundle_id = bundle_identifier(item["desktop_id"])
+    plist = info_plist(item, client_id, bundle_dir.name)
+    marker = json.dumps({
+        "app_id": item["desktop_id"],
+        "id": client_id,
+        "name": item["name"],
+        "bundle_id": bundle_id,
+        "desktop": item["desktop_path"],
+    }, indent=2, ensure_ascii=False) + "\n"
+    files = (
+        (contents / "Info.plist", plist, 0o644),
+        (macos / SURFACE_BINARY, surface_bytes, 0o755),
+        (resources / "AppIcon.icns", icon_bytes, 0o644),
+        (resources / ".apfelkern-linux.json", marker.encode("utf-8"), 0o644),
+    )
+    for path, data, mode in files:
+        if data is None:  # A valid, unchanged generated icon survives metadata and executable upgrades.
+            continue
+        if path.is_symlink():
+            raise ValueError(f"bundle file is a symlink: {path}")
+        current = None
+        if path.is_file():
+            try:
+                current = read_regular(path, len(data))
+            except (ValueError, OSError):
+                current = None
+        if current != data:
+            atomic_write(path, data, mode)
+        elif stat.S_IMODE(path.stat().st_mode) != mode:
+            path.chmod(mode)
+
+
+def bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker):
+    if not marker or marker["id"] != client_id or marker["name"] != item["name"] or \
+            marker["app_id"] != item["desktop_id"] or marker.get("desktop") != item["desktop_path"]:
+        return False
+    info = bundle_dir / "Contents/Info.plist"
+    binary = bundle_dir / "Contents/MacOS" / SURFACE_BINARY
+    try:
+        for path in (info, binary):
+            st = path.lstat()
+            if not stat.S_ISREG(st.st_mode) or (path == info and st.st_size > 128 * 1024):
+                return False
+        # Compare complete executable bytes. The old path hashed the
+        # 100 KiB reference binary again for every application.
+        return (st.st_size == len(surface_bytes) and st.st_mode & 0o111 and
+                info.read_bytes() == info_plist(item, client_id, bundle_dir.name) and
+                binary.read_bytes() == surface_bytes)
+    except OSError:
+        return False
+
+
+def icon_stamp(source):
+    if source:
+        try:
+            st = Path(source).stat()
+            if stat.S_ISREG(st.st_mode):
+                return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns]
+        except OSError:
+            pass
+    return None
+
+
+def existing_icon(index, item, bundle_dir, entry):
+    """Reuse an existing icns without a theme walk. Never follow a path
+    from the guest manifest outside the declared icon or host theme roots."""
+    if not entry or entry.get("icon") != item["icon"] or entry.get("bundle") != bundle_dir.name:
+        return None
+    target = bundle_dir / "Contents/Resources/AppIcon.icns"
+    try:
+        st = target.lstat()
+        if not stat.S_ISREG(st.st_mode) or st.st_size <= 8:
+            return None
+        with target.open("rb") as f:
+            if f.read(8) != struct.pack(">4sI", b"icns", st.st_size):
+                return None
+    except (OSError, struct.error):
+        return None
+    source = entry.get("icon_source", "")
+    if not isinstance(source, str) or "\0" in source:
+        return None
+    if source and source != item["icon"]:
+        p = Path(source)
+        if (".." in p.parts or index.stem_of(p.name) != index.stem_of(item["icon"]) or
+                not any(p.is_relative_to(root) for group in index.roots for root, _ in group)):
+            return None
+    if not source and item["icon"] and "icon_stamp" not in entry:
+        # Older manifests dropped the resolved path on every warm sync.
+        # Recover it once without re-encoding all of the existing icons.
+        source = str(index.find(item["icon"]) or "")
+    stamp = icon_stamp(source)
+    if source and not stamp:
+        return None
+    if not source and item["icon"].startswith("/") and icon_stamp(item["icon"]):
+        return None
+    if "icon_stamp" in entry and entry["icon_stamp"] != stamp:
+        return None
+    return source, stamp
+
+
+def generated_only(target, marker, previous):
+    """Cleanup is only safe for known, unmodified wrapper layouts. Never
+    recursively delete a copied app, an unrelated Mac bundle or user files."""
+    if (not isinstance(previous, dict) or previous.get("bundle") != target.name or
+            previous.get("id") != marker["id"] or previous.get("desktop_id") != marker["app_id"] or
+            read_marker(target) != marker):
+        return False
+    contents = target / "Contents"
+    layout = {target: {"Contents"}, contents: {"MacOS", "Resources", "Info.plist"},
+              contents/"MacOS": {SURFACE_BINARY},
+              contents/"Resources": {"AppIcon.icns", ".apfelkern-linux.json"}}
+    try:
+        for directory, names in layout.items():
+            if directory.is_symlink() or {p.name for p in directory.iterdir()} != names:
+                return False
+            for name in names:
+                p = directory / name
+                if p not in layout and not stat.S_ISREG(p.lstat().st_mode):
+                    return False
+        info = plistlib.loads(read_regular(contents/"Info.plist", 128 * 1024))
+        return (isinstance(info, dict) and info.get("CFBundleIdentifier") == marker["bundle_id"] and
+                info.get("CFBundleExecutable") == SURFACE_BINARY and
+                info.get("ApfelkernAppID") == marker["app_id"] and
+                info.get("ApfelkernClientIndex") == marker["id"])
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return False
+
+
+def write_setup_script(root, bundles):
+    # Keep LaunchServices discovery and Core Spotlight donations independent
+    # of the filesystem metadata service's availability.
+    # Static content is intentional. No app-supplied text becomes shell code.
+    script = b"""#!/bin/sh
+# Generated by Apfelkern. Run only inside the logged-in Mac session.
+export PATH=/bin:/usr/bin:/usr/sbin:/sbin HOME=/Users/darwin USER=darwin LOGNAME=darwin
+test "$(id -u)" = 501 || exit 1
+LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
+SEARCH='/Library/Application Support/Apfelkern/TuxIndex.app/Contents/MacOS/TuxIndex'
+if [ -x "$LSREG" ]; then
+    # Registration can start as soon as the Finder session is available.
+    # Retry once if LaunchServices is still coming up. Do not block the donor.
+    (for pass in 1 2; do
+        "$LSREG" -r /Applications && break
+        [ "$pass" = 1 ] && sleep 2
+    done) </dev/null >/dev/null 2>&1 &
+fi
+FILES='/Applications/LinuxFiles.app'
+if [ -d /Volumes/Linux/home ] && [ -x "$FILES/Contents/MacOS/LinuxFiles" ]; then
+    (
+        sleep 3
+        "$LSREG" -f "$FILES"
+        /usr/bin/open -g "$FILES"
+        /System/Library/CoreServices/pbs -update
+        /usr/bin/pluginkit -a "$FILES/Contents/PlugIns/LinuxFinder.appex"
+        /usr/bin/pluginkit -e use -i org.tuxintosh.LinuxFiles.FinderSync
+    ) </dev/null >/dev/null 2>&1 &
+fi
+if [ -x "$SEARCH" ]; then
+    "$LSREG" -f '/Library/Application Support/Apfelkern/TuxIndex.app' </dev/null >/dev/null 2>&1 &
+    exec "$SEARCH" </dev/null >/dev/null 2>&1
+fi
+"""
+    support = root / GUEST_SUPPORT.lstrip("/")
+    support.mkdir(parents=True, exist_ok=True)
+    target = root / GUEST_SETUP.lstrip("/")
+    if not target.is_file() or target.read_bytes() != script:
+        atomic_write(target, script, 0o755)
+    else:
+        target.chmod(0o755)
+    write_bundles(root,bundles)
+
+
+def write_bundles(root, bundles):
+    paths = [f"{GUEST_APPS}/{bundle}" for _, bundle in sorted(bundles)]
+    bundles_txt = root / GUEST_LINUX.lstrip("/") / "bundles.txt"
+    content = ("\n".join(paths) + ("\n" if paths else "")).encode("utf-8")
+    if bundles_txt.is_symlink() or not bundles_txt.is_file() or bundles_txt.read_bytes() != content:
+        atomic_write(bundles_txt, content, 0o644)
+    else:
+        bundles_txt.chmod(0o644)
+
+
+def ensure_spotlight(root):
+    markers = 0
+    for rel in NO_INDEX_DIRS:
+        directory = root / rel.lstrip("/")
+        try:
+            st = directory.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+            continue
+        marker = directory / ".metadata_never_index"
+        if not marker.exists() and not marker.is_symlink():
+            try:
+                fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+                os.close(fd)
+                markers += 1
+            except FileExistsError:
+                pass
+            except OSError:
+                pass
+    restored = 0
+    for folder, names in SPOTLIGHT_FILES:
+        src_dir = root / "System/Library" / (folder + ".orig")
+        dst_dir = root / "System/Library" / folder
+        for name in names:
+            src = src_dir / name
+            dst = dst_dir / name
+            if dst.exists() or dst.is_symlink():
+                continue
+            try:
+                st = src.lstat()
+                if not stat.S_ISREG(st.st_mode) or st.st_size <= 0 or st.st_size > 512 * 1024:
+                    continue
+                data = src.read_bytes()
+                if not plistlib.loads(data):
+                    continue
+            except (OSError, plistlib.InvalidFileException, ValueError):
+                continue
+            dst_dir.mkdir(parents=True, exist_ok=True)
+            atomic_write(dst, data, 0o444)
+            restored += 1
+    cache = root / "System/Library/xpc/launchd.plist"
+    original = root / "System/Library/xpc/launchd.plist.orig"
+    merged = 0
+    if cache.is_file() and original.is_file():
+        try:
+            current = plistlib.loads(cache.read_bytes())
+            jobs = current.get("LaunchDaemons") if isinstance(current, dict) else None
+            if isinstance(jobs, dict) and all(k in jobs for k in SPOTLIGHT_JOBS):
+                return markers, restored, merged
+            reference = plistlib.loads(original.read_bytes())
+        except (OSError, plistlib.InvalidFileException, ValueError):
+            current = reference = None
+        if isinstance(current, dict) and isinstance(reference, dict):
+            current_jobs = current.get("LaunchDaemons")
+            reference_jobs = reference.get("LaunchDaemons")
+            added = False
+            if isinstance(current_jobs, dict) and isinstance(reference_jobs, dict):
+                for job_path in SPOTLIGHT_JOBS:
+                    if job_path not in current_jobs and job_path in reference_jobs:
+                        current_jobs[job_path] = copy.deepcopy(reference_jobs[job_path])
+                        added = True
+                        merged += 1
+            if added:
+                backup = cache.with_name("launchd.plist.pre-linux")
+                if not backup.exists() and not backup.is_symlink():
+                    atomic_write(backup, cache.read_bytes(), 0o444)
+                atomic_write(cache, plistlib.dumps(current, fmt=plistlib.FMT_BINARY, sort_keys=False), 0o444)
+    return markers, restored, merged
+
+
+def sync_root(root, package):
+    root = Path(root)
+    package = Path(package).resolve(strict=True)
+    if not root.is_dir():
+        raise ValueError(f"Mac root is missing: {root}")
+    apps_dir = root / GUEST_APPS.lstrip("/")
+    apps_dir.mkdir(parents=True, exist_ok=True)
+    support = root / GUEST_LINUX.lstrip("/")
+    support.mkdir(parents=True, exist_ok=True)
+    support.chmod(0o775)
+    set_guest_owner(support)
+    logs_dir = root / GUEST_LOG_DIR.lstrip("/")
+    logs_dir.mkdir(parents=True, exist_ok=True)
+    logs_dir.chmod(0o755)
+    set_guest_owner(logs_dir)
+    surface = PORTAL / SURFACE_BINARY
+    if not surface.is_file():
+        raise ValueError(f"SurfaceHost is missing from {PORTAL}")
+    surface_bytes = surface.read_bytes()
+    manifest_path = support / "manifest.json"
+    old_manifest = {}
+    if manifest_path.is_file():
+        try:
+            old_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            old_manifest = {}
+    old_apps = old_manifest.get("apps") if isinstance(old_manifest, dict) and isinstance(old_manifest.get("apps"), dict) else {}
+    entries = normalize_entries(scan_desktop_entries())
+    ids = choose_clients(entries, old_apps)
+    snapshot = existing_applications(apps_dir)
+    assignments = choose_bundles(entries, apps_dir, old_apps, snapshot)
+    icon = IconIndex()
+    icon.prepare(item["icon"] for item in entries.values())
+    new_apps = {}
+    changed = 0
+    created = 0
+    icon_rendered = 0
+    for desktop_id in sorted(entries):
+        item = entries[desktop_id]
+        client_id = ids[desktop_id]
+        bundle_name = assignments[desktop_id]
+        bundle_dir = apps_dir / (bundle_name + ".app")
+        old_entry = old_apps.get(desktop_id) if isinstance(old_apps.get(desktop_id), dict) else None
+        marker = snapshot[0].get(bundle_dir.name)
+        current = bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker)
+        saved = existing_icon(icon, item, bundle_dir, old_entry) if marker else None
+        icon_bytes = None
+        if saved:
+            icon_source, stamp = saved
+        else:
+            icon_source = str(icon.find(item["icon"]) or "")
+            stamp = icon_stamp(icon_source)
+            icon_bytes = render_icns(icon, item["icon"], item["name"])
+            icon_rendered += 1
+        if not current or not saved:
+            existed = bundle_dir.exists()
+            write_bundle(bundle_dir, item, client_id, surface_bytes, icon_bytes)
+            if existed:
+                changed += 1
+            else:
+                created += 1
+        new_apps[desktop_id] = catalog_row(item,client_id,bundle_dir.name,icon_source,stamp)
+    current_bundles = {item["bundle"] for item in new_apps.values()}
+    removed = 0
+    for bundle_name, marker in snapshot[0].items():
+        if bundle_name in current_bundles:
+            continue
+        # The same XDG ID can now have a new display name. Its old .app
+        # must also disappear from the Mac catalog in that case.
+        target = apps_dir / bundle_name
+        if generated_only(target, marker, old_apps.get(marker["app_id"])):
+            safe_rmtree(target)
+            removed += 1
+    write_catalog(support,new_apps)
+    write_setup_script(root, [(desktop_id, item["bundle"]) for desktop_id, item in new_apps.items()])
+    markers_added, restored, merged = ensure_spotlight(root)
+    return {
+        "apps": len(new_apps),
+        "created": created,
+        "changed": changed,
+        "removed": removed,
+        "icons": icon_rendered,
+        "spotlight_markers": markers_added,
+        "spotlight_files": restored,
+        "spotlight_jobs": merged,
+    }
+
+
+def safe_bundle_name(name):
+    return (isinstance(name, str) and Path(name).name == name and name.endswith(".app") and
+            not name.startswith(".") and not any(unicodedata.category(c) in ("Cc","Cs") for c in name))
+
+
+def entry_digest(item):
+    return sha(json.dumps(item, sort_keys=True, ensure_ascii=False).encode("utf-8"))
+
+
+def catalog_row(item, client, bundle, source, stamp):
+    row = {k:item[k] for k in ("desktop_id", "desktop_path", "name", "exec", "path", "icon",
+                               "terminal", "try_exec", "startup_wm_class")}
+    row.update(id=client, bundle=bundle, icon_source=source, icon_stamp=stamp, entry_sha=entry_digest(item))
+    return row
+
+
+def write_catalog(support, entries):
+    content = {"version":1, "generator":"apfelkern-linux-apps", "apps":entries}
+    data = (json.dumps(content, indent=2, sort_keys=True, ensure_ascii=False)+"\n").encode("utf-8")
+    path = support/"manifest.json"
+    if path.is_symlink() or not path.is_file() or path.read_bytes()!=data:
+        atomic_write(path, data)
+    return content
+
+
+def choose_clients(entries, previous, reserved=()):
+    # Preserve previous assignments across changes, including a real hash
+    # collision. Only accept identifiers consistent with the host allocator.
+    assigned = {}
+    used = set(reserved)
+    for key in sorted(entries):
+        row = previous.get(key)
+        if not isinstance(row,dict):
+            continue
+        value = row.get("id")
+        if (type(value) is int and 0 < value <= 0x7fffffff and value not in used
+                and ((value - client_id_for(key)) & 0x7fffffff) < 4096):
+            assigned[key] = value
+            used.add(value)
+    for key in sorted(entries):
+        if key in assigned:
+            continue
+        value = client_id_for(key)
+        while value in used:
+            value = (value + 1) & 0x7fffffff or 1
+        assigned[key] = value
+        used.add(value)
+    return assigned
+
+
+class LiveApps:
+    """One bounded background reader, small commits in the portal event loop.
+    A malformed or incomplete scan never becomes a mass removal. The worker
+    does not write guest files, launch apps, or touch the live process table.
+    """
+    def __init__(self, manager):
+        from concurrent.futures import ThreadPoolExecutor
+        self.pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="xdg")
+        self.manager = manager
+        self.next = time.monotonic()+2
+        self.force = 0
+        self.future = None
+        self.last = None
+        self.dirty = False
+        self.retired = set()
+        self.deferred = set()
+        self.surface = (PORTAL/SURFACE_BINARY).read_bytes()
+
+    @staticmethod
+    def scan(apps_dir, previous, active, reserved, last):
+        source = desktop_snapshot()
+        if source == last:
+            return None
+        catalog = normalize_entries(scan_desktop_entries(source))
+        changed = [k for k in sorted(catalog) if previous.get(k,{}).get("entry_sha") != entry_digest(catalog[k])]
+        removed = sorted(previous.keys()-catalog.keys())
+        pending = removed + changed
+        deferred = set(pending) & active
+        todo = [key for key in pending if key not in active]
+        if not todo:
+            return source, catalog, [], deferred, False
+        if apps_dir.resolve(strict=True) != apps_dir:
+            raise OSError("Applications directory changed")
+        snapshot = existing_applications(apps_dir)
+        names = choose_bundles(catalog, apps_dir, previous, snapshot)
+        clients = choose_clients(catalog, previous, reserved | {previous[k]["id"] for k in removed})
+        icons = IconIndex()
+        batch = todo[:6]
+        icons.prepare(catalog[k]["icon"] for k in batch if k in catalog)
+        plan = []
+        for k in batch:
+            item = catalog.get(k)
+            if item is None:
+                plan.append((k,None,None))
+                continue
+            dest = apps_dir/(names[k]+".app")
+            saved = existing_icon(icons,item,dest,previous.get(k)) if dest.name in snapshot[0] else None
+            data = None
+            if saved:
+                source_path, stamp = saved
+            else:
+                source_path = str(icons.find(item["icon"]) or "")
+                stamp = icon_stamp(source_path)
+                data = render_icns(icons, item["icon"], item["name"])
+            plan.append((k, catalog_row(item, clients[k], dest.name, source_path, stamp), data))
+        # A package manager may have changed the tree while icons were encoded.
+        # Discard this batch rather than publishing stale launch commands.
+        if source != desktop_snapshot():
+            raise OSError("XDG applications changed while resyncing")
+        return source, catalog, plan, deferred, len(todo)>len(batch)
+
+    def active(self):
+        m = self.manager
+        busy = {i.meta.get("_original", i.meta.get("desktop_id")) for i in m.instances.values()}
+        if m.actions:
+            busy.update(meta.get("_original") for meta,_,_ in m.actions.staged.values())
+        return busy
+
+    def publish(self):
+        m = self.manager
+        if m.support.resolve(strict=True) != m.support:
+            raise OSError("Support directory changed")
+        m.manifest = write_catalog(m.support,m.apps)
+        write_bundles(m.root, [(key, row["bundle"]) for key,row in m.apps.items()])
+        # An opaque token. The guest never treats the marker as a path or script.
+        atomic_write(m.support/"spotlight-generation",(secrets.token_hex(16)+"\n").encode("ascii"))
+        self.dirty = False
+
+    def commit(self, result):
+        source, catalog, plan, deferred, more = result
+        m = self.manager
+        busy = self.active()
+        if plan and (m.apps_dir.resolve(strict=True) != m.apps_dir or m.support.resolve(strict=True) != m.support):
+            raise OSError("Refresh destination changed")
+        for key,row,icon in plan:
+            previous = m.apps.get(key)
+            if key in busy or (previous and (m.support/(str(previous["id"])+".start")).exists()):
+                deferred.add(key)
+                continue
+            if row is not None:
+                dest = m.apps_dir/row["bundle"]
+                if os.path.lexists(dest):
+                    mark = read_marker(dest)
+                    if not mark or mark["app_id"]!=key or not previous or previous["bundle"]!=dest.name:
+                        raise OSError("Application path changed during refresh")
+                elif icon is None:
+                    raise OSError("Application removed during refresh")
+                write_bundle(dest,catalog[key],row["id"],self.surface,icon)
+            if previous and (row is None or row["bundle"]!=previous["bundle"]):
+                target = m.apps_dir/previous["bundle"]
+                mark = read_marker(target)
+                if mark and generated_only(target,mark,previous):
+                    safe_rmtree(target)
+            if previous:
+                m.by_id.pop(str(previous["id"]),None)
+            if row is None:
+                self.retired.add(previous["id"])
+                del m.apps[key]
+            else:
+                m.apps[key] = row
+                m.by_id[str(row["id"])] = dict(catalog[key], id=row["id"], bundle=row["bundle"])
+            self.dirty = True
+        if m.actions:
+            m.actions.catalog = {k:v for k,v in catalog.items() if k in m.apps and k not in deferred}
+        if self.dirty:
+            self.publish()
+        self.deferred = deferred
+        self.last = None if more else source
+        if more:
+            self.next = time.monotonic()+.35
+
+    def tick(self, now):
+        m = self.manager
+        try:
+            if self.future is not None:
+                if not self.future.done():
+                    return
+                task,self.future = self.future,None
+                result = task.result()
+                if result is not None:
+                    self.commit(result)
+                return
+            if now < self.next:
+                return
+            if self.dirty:
+                self.publish()
+            if len(m.apps)>4096 or len(self.retired)>16384:
+                self.next = now + 60
+                return
+            busy = self.active()
+            if now >= self.force or self.deferred-busy:
+                self.last = None
+                self.force = now + 60
+            reserved = self.retired | ({int(k) for k in m.actions.staged} if m.actions else set())
+            self.future = self.pool.submit(self.scan, m.apps_dir, dict(m.apps), busy, reserved, self.last)
+            self.next = now + 3
+        except Exception as exc:
+            self.last = None
+            self.next = now + 12
+            m._log("Desktop refresh deferred: "+type(exc).__name__)
+
+    def close(self):
+        self.pool.shutdown(wait=True,cancel_futures=True)
+
+
+def stop_process(proc, grace=2.0):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except OSError:
+        try:
+            proc.terminate()
+        except OSError:
+            return
+    try:
+        proc.wait(timeout=grace)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except (ProcessLookupError, OSError):
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
+
+
+class Instance:
+    def __init__(self, app_id, meta, portal, comp_rt, app_rt):
+        self.app_id = app_id
+        self.meta = meta
+        self.portal = portal
+        self.comp_rt = comp_rt
+        self.app_rt = app_rt
+        self.broker = None
+        self.compositor = None
+        self.client = None
+        self.satellite = None
+        self.logs = {}
+        self.started = time.monotonic()
+        self.had_window = False
+        self.failed = False
+        self.error_hold_until = 0.0
+        self.cleanup_at = 0.0
+        self.window_gone_at = 0.0
+
+
+class Manager:
+    def __init__(self, root, package, socket_dir, panel, rate, watch_pid):
+        self.root = Path(root).resolve()
+        self.package = Path(package).resolve(strict=True)
+        self.socket_dir = Path(socket_dir).resolve()
+        self.panel = panel
+        self.rate = int(rate)
+        self.watch_pid = int(watch_pid)
+        if not self.root.is_dir():
+            raise ValueError(f"Mac root is missing: {self.root}")
+        try:
+            st = self.socket_dir.lstat()
+        except FileNotFoundError:
+            self.socket_dir.mkdir(mode=0o700, parents=True)
+            st = self.socket_dir.lstat()
+        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid() or (st.st_mode & 0o077):
+            raise ValueError(f"portal socket directory must be a private 0700 directory: {self.socket_dir}")
+        self.support = self.root / GUEST_LINUX.lstrip("/")
+        self.support.mkdir(parents=True, exist_ok=True)
+        self.support.chmod(0o775)
+        set_guest_owner(self.support)
+        self.apps_dir = self.root / GUEST_APPS.lstrip("/")
+        self.logs_dir = self.root / GUEST_LOG_DIR.lstrip("/")
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir.chmod(0o755)
+        set_guest_owner(self.logs_dir)
+        self.manifest = self._read_manifest()
+        rows = self.manifest.get("apps")
+        self.apps = {k:row for k,row in rows.items() if isinstance(row,dict) and
+                     row.get("desktop_id")==k and safe_bundle_name(row.get("bundle")) and
+                     type(row.get("id")) is int and 0<row["id"]<=0x7fffffff} if isinstance(rows,dict) else {}
+        for name in ("apfelkern-wayland", "linux-portal-broker", SURFACE_BINARY):
+            if not (PORTAL / name).is_file():
+                raise ValueError(f"{name} is missing from {PORTAL}")
+        self.instances = {}
+        self.runtime_root = Path(tempfile.mkdtemp(prefix=f"apf-{os.getuid()}-", dir="/tmp"))
+        self.runtime_root.chmod(0o700)
+        self.stopping = False
+        self.log_path = self.logs_dir / "manager.log"
+        self._clear_stale()
+        self.actions=None
+        # An execution target comes from a fresh host desktop entry, never the guest manifest.
+        catalog=normalize_entries(scan_desktop_entries())
+        self.by_id={str(row["id"]):dict(catalog[key],id=row["id"],bundle=row["bundle"])
+                    for key,row in self.apps.items() if key in catalog and isinstance(row,dict)
+                    and isinstance(row.get("id"),int) and isinstance(row.get("bundle"),str)}
+        if os.environ.get("TUX_LINUX_MOUNT") and os.path.ismount(os.environ["TUX_LINUX_MOUNT"]):
+            try:self.actions=actions["Actions"](self,globals())
+            except (ValueError,OSError) as exc:self._log("Linux Files unavailable: "+type(exc).__name__)
+        self.askpass=None
+        helper=HERE/"consent/linux-consent"
+        if self.actions and helper.is_file() and "SUDO_ASKPASS" not in os.environ and os.getenv("TUX_CONSENT")=="1":
+            try:
+                if not subprocess.run([helper,"--available"],stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,
+                                      stderr=subprocess.DEVNULL,timeout=3).returncode:self.askpass=helper
+            except (OSError,subprocess.TimeoutExpired):pass
+        self.live = LiveApps(self)
+        self._log(f"manager ready with {len(self.by_id)} applications")
+
+    def _read_manifest(self):
+        path = self.support / "manifest.json"
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _clear_stale(self):
+        try:
+            for entry in os.scandir(self.support):
+                name = entry.name
+                if name.endswith(".start") or name.endswith(".stop"):
+                    try:
+                        if entry.is_file(follow_symlinks=False):
+                            os.unlink(entry.path)
+                    except OSError:
+                        pass
+                elif name.isdigit() and entry.is_dir(follow_symlinks=False):
+                    safe_rmtree(entry.path)
+        except OSError:
+            pass
+
+    def _log(self, message):
+        try:
+            if self.log_path.exists() and self.log_path.stat().st_size > 2 * 1024 * 1024:
+                self.log_path.replace(self.log_path.with_name("manager.log.1"))
+        except OSError:
+            pass
+        line = f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n"
+        try:
+            with self.log_path.open("a", encoding="utf-8") as stream:
+                stream.write(line)
+        except OSError:
+            pass
+
+    def _alive(self, pid):
+        if pid <= 0:
+            return True
+        try:
+            os.kill(pid, 0)
+            return True
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+
+    def _open_log(self, name):
+        path = self.logs_dir / name
+        try:
+            if path.is_symlink():
+                path.unlink()
+            return path.open("wb")
+        except OSError:
+            return open(os.devnull, "wb")
+
+    def _base_env(self):
+        env = os.environ.copy()
+        for key in REMOVE_ENV:
+            env.pop(key, None)
+        return env
+
+    def _has_window(self, portal):
+        try:
+            for entry in os.scandir(portal):
+                if entry.name.startswith("win-") and entry.name.endswith(".json") and entry.is_file(follow_symlinks=False):
+                    return True
+        except OSError:
+            pass
+        return False
+
+    def _write_error(self, inst, message):
+        try:
+            atomic_write(inst.portal / "error", (message.rstrip() + "\n").encode("utf-8")[:8000], 0o644)
+        except OSError:
+            pass
+
+    def _raise(self, inst):
+        if inst.failed:
+            return
+        try:
+            atomic_write(inst.portal / "raise", f"{time.time_ns()}-{secrets.token_hex(4)}\n".encode("ascii"), 0o644)
+            self._log(f"raise requested for {inst.meta.get('name')}")
+        except OSError:
+            pass
+
+    def _cleanup_runtime(self, inst):
+        for directory in (inst.app_rt, inst.comp_rt):
+            try:
+                if directory.is_dir() and not directory.is_symlink() and self.runtime_root in directory.parents:
+                    shutil.rmtree(directory)
+            except OSError:
+                pass
+
+    def _terminate_children(self, inst):
+        stop_process(inst.client, grace=2.0)
+        if inst.satellite:inst.satellite.close(stop_process)
+        stop_process(inst.compositor, grace=1.5)
+        stop_process(inst.broker, grace=1.5)
+        inst.client = inst.compositor = inst.broker = None
+
+    def _remove_portal(self, inst):
+        try:
+            if inst.portal.is_dir() and not inst.portal.is_symlink() and inst.portal.parent == self.support:
+                shutil.rmtree(inst.portal)
+            elif inst.portal.is_symlink():
+                inst.portal.unlink()
+        except OSError:
+            pass
+        for suffix in (".sock", ".sock.out"):
+            try:
+                (self.socket_dir / f"{inst.app_id}{suffix}").unlink()
+            except OSError:
+                pass
+
+    def _finish(self, inst, remove_portal=True):
+        self._terminate_children(inst)
+        self._cleanup_runtime(inst)
+        if remove_portal:
+            self._remove_portal(inst)
+        self.instances.pop(inst.app_id, None)
+
+    def _fail(self, inst, message):
+        if inst.failed:
+            return
+        inst.failed = True
+        inst.error_hold_until = time.monotonic() + ERROR_HOLD
+        self._log(f"failed {inst.meta.get('name')}: {message}")
+        self._write_error(inst, message)
+        self._terminate_children(inst)
+        self._cleanup_runtime(inst)
+
+    def _fail_short(self, inst, detail, log_name):
+        name = inst.meta.get("name", "Linux application")
+        message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Apfelkern/LinuxApps/{log_name}"
+        self._fail(inst, message)
+
+    def _launch(self, app_id, meta):
+        name = meta.get("name", "Linux application")
+        portal = self.support / str(app_id)
+        if portal.exists() or portal.is_symlink():
+            safe_rmtree(portal)
+        portal.mkdir(mode=0o755)
+        portal.chmod(0o755)
+        # Keep portal files read-only to the guest. Only the input folder is
+        # guest-owned so SurfaceHost can queue keyboard and mouse events.
+        input_dir = portal / "input"
+        input_dir.mkdir(mode=0o700, exist_ok=True)
+        input_dir.chmod(0o700)
+        set_guest_owner(input_dir)
+        comp_rt = self.runtime_root / f"display-{app_id}"
+        app_rt = self.runtime_root / f"app-{app_id}"
+        inst = Instance(app_id, meta, portal, comp_rt, app_rt)
+        self.instances[app_id] = inst
+        try:
+            comp_rt.mkdir(mode=0o700)
+            app_rt.mkdir(mode=0o700)
+        except OSError as exc:
+            self._fail(inst, f"Could not prepare the private runtime directory: {exc}")
+            return
+        sock = self.socket_dir / f"{app_id}.sock"
+        if len(os.fsencode(str(sock) + ".out")) > 107:
+            self._fail(inst, "The portal socket path is too long. Set XDG_STATE_HOME to a shorter directory.")
+            return
+        try:
+            panel_w, panel_h = map(int, self.panel.lower().split("x", 1))
+        except ValueError:
+            panel_w, panel_h = 1920, 1080
+        panel_w = min(16384, max(64, panel_w))
+        panel_h = min(16384, max(32, panel_h))
+        target_w = min(panel_w, 960)
+        target_h = min(panel_h, 600)
+        base_env = self._base_env()
+        comp_env = dict(base_env)
+        comp_env.update(NVIDIA_ENV)
+        comp_env["APFELKERN_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
+        if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
+        key=meta.get("_original",meta.get("desktop_id","")).casefold()
+        # Only applications with an inseparable header retain their client frame.
+        if key in {"org.gnome.nautilus","org.gnome.texteditor","org.gnome.calculator","com.system76.cosmicstore","org.gnome.settings","org.gnome.loupe"}:
+            comp_env["APFELKERN_DECORATIONS"]="client"
+        comp_env.update({
+            "XDG_RUNTIME_DIR": str(comp_rt),
+            "APFELKERN_GPU_SOCKET": str(sock),
+            "APFELKERN_WIDTH": str(target_w),
+            "APFELKERN_HEIGHT": str(target_h),
+            "APFELKERN_SCREEN_WIDTH": str(panel_w),
+            "APFELKERN_SCREEN_HEIGHT": str(panel_h),
+            "APFELKERN_HZ": str(min(240, max(10, self.rate))),
+            "APFELKERN_LAYOUT": os.environ.get("XKB_DEFAULT_LAYOUT", "us"),
+        })
+        broker_log = self._open_log(f"{app_id}-broker.log")
+        display_log = self._open_log(f"{app_id}-display.log")
+        inst.logs["broker"] = str(self.logs_dir / f"{app_id}-broker.log")
+        inst.logs["display"] = str(self.logs_dir / f"{app_id}-display.log")
+        try:
+            broker = subprocess.Popen(
+                [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
+                stdout=broker_log, stderr=subprocess.STDOUT, env=comp_env,
+                cwd=str(self.package), start_new_session=True, close_fds=True)
+        except OSError as exc:
+            broker_log.close(); display_log.close()
+            self._fail(inst, f"Could not start the GPU portal service: {exc}")
+            return
+        inst.broker = broker
+        broker_log.close()
+        deadline = time.monotonic() + 6.0
+        ready = False
+        while time.monotonic() < deadline:
+            if broker.poll() is not None:
+                break
+            try:
+                st = sock.lstat()
+                if stat.S_ISSOCK(st.st_mode):
+                    ready = True
+                    break
+            except OSError:
+                pass
+            time.sleep(0.04)
+        if not ready:
+            display_log.close()
+            tail = self._tail(inst.logs["broker"])
+            self._fail(inst, f"The GPU portal service did not start.\n{tail}".strip())
+            return
+        try:
+            compositor = subprocess.Popen(
+                [str(PORTAL / "apfelkern-wayland"), str(portal)], stdin=subprocess.DEVNULL,
+                stdout=display_log, stderr=subprocess.STDOUT, env=comp_env,
+                cwd=str(self.package), start_new_session=True, close_fds=True)
+        except OSError as exc:
+            display_log.close()
+            self._fail(inst, f"Could not start the Wayland display: {exc}")
+            return
+        inst.compositor = compositor
+        display_log.close()
+        deadline = time.monotonic() + 6.0
+        display_ready = False
+        while time.monotonic() < deadline:
+            if compositor.poll() is not None:
+                break
+            try:
+                st = (comp_rt / "apfelkern-0").lstat()
+                if stat.S_ISSOCK(st.st_mode):
+                    display_ready = True
+                    break
+            except OSError:
+                pass
+            time.sleep(0.04)
+        if not display_ready:
+            tail = self._tail(inst.logs["display"])
+            self._fail(inst, f"The Wayland display did not start.\n{tail}".strip())
+            return
+        try:
+            os.symlink(str(comp_rt / "apfelkern-0"), str(app_rt / "apfelkern-0"))
+            real_rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
+            if real_rt.is_dir():
+                for entry in sorted(real_rt.iterdir(), key=lambda p: p.name):
+                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith("apfelkern-"):
+                        continue
+                    try:
+                        os.symlink(str(entry), str(app_rt / entry.name))
+                    except OSError:
+                        pass
+        except OSError as exc:
+            self._fail(inst, f"Could not prepare the Wayland runtime: {exc}")
+            return
+        app_env = dict(base_env)
+        app_env.update(NVIDIA_ENV)
+        app_env.update(WAYLAND_ENV)
+        app_env["XDG_RUNTIME_DIR"] = str(app_rt)
+        if os.getenv("TUX_XWAYLAND","1")!="0":
+            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+            if inst.satellite.listener:
+                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
+        try:
+            if "_argv" in meta:argv=meta["_argv"]
+            else:
+                argv = parse_exec(meta.get("exec", ""), name, meta.get("desktop_path", ""), meta.get("icon", ""),meta.get("_file"))
+                argv = wayland_argv(meta, argv)
+                if Path(argv[0]).name=="kitty":
+                    argv[1:1]=["-o","hide_window_decorations=yes","-o","linux_display_server=wayland"]
+        except ValueError as exc:
+            self._fail(inst, f"The desktop entry cannot be launched: {exc}")
+            return
+        cwd = Path(meta.get("path") or str(Path.home()))
+        if not cwd.is_dir():
+            cwd = Path.home()
+        if meta.get("terminal"):
+            kitty = Path("/usr/bin/kitty")
+            if not kitty.is_file():
+                self._fail(inst, "The terminal application needs kitty, which is not installed.")
+                return
+            cmd = [str(kitty), "-o", "linux_display_server=wayland", "-o",
+                   "hide_window_decorations=yes", "-o", "confirm_os_window_close=0",
+                   "-d", str(cwd), *argv]
+        else:
+            cmd = argv
+        # Ordinary terminal sudo and the session's existing Polkit agent stay untouched.
+        terminal=meta.get("terminal") or Path(cmd[0]).name in {"kitty","gnome-terminal","kgx","konsole","cosmic-term",
+                    "alacritty","xterm","wezterm","foot","tilix","ghostty","terminator","xfce4-terminal","bash","zsh"}
+        if self.askpass and not terminal:
+            app_env.update(SUDO_ASKPASS=str(self.askpass),TUXINTOSH_CONSENT_DIR=str(self.actions.ipc),
+                           TUXINTOSH_CONSENT_WAYLAND=os.getenv("WAYLAND_DISPLAY",""))
+        app_log = self._open_log(f"{app_id}-app.log")
+        inst.logs["app"] = str(self.logs_dir / f"{app_id}-app.log")
+        run_fd=None
+        try:
+            exec_options={}
+            if "_projected" in meta:
+                info=self.actions.validate(meta)
+                if meta.get("_run"):
+                    run_fd=actions["confirmedFD"](info)
+                    exec_options.update(executable="/proc/self/fd/"+str(run_fd),pass_fds=(run_fd,))
+            client = subprocess.Popen(
+                cmd, **exec_options, stdin=subprocess.DEVNULL, stdout=app_log, stderr=subprocess.STDOUT,
+                env=app_env, cwd=str(cwd), start_new_session=True, close_fds=True)
+        except (OSError,ValueError,subprocess.TimeoutExpired) as exc:
+            app_log.close()
+            self._fail_short(inst, f"Could not start {name}: {exc}", f"{app_id}-app.log")
+            return
+        finally:
+            if run_fd is not None:os.close(run_fd)
+        inst.client = client
+        app_log.close()
+        self._log(f"launched {name} id={app_id} pid={client.pid}")
+
+    def _tail(self, path, limit=1200):
+        try:
+            data = Path(path).read_bytes()[-limit:]
+            return data.decode("utf-8", errors="replace").strip()
+        except OSError:
+            return ""
+
+    def _handle_requests(self):
+        starts = []
+        stops = []
+        try:
+            with os.scandir(self.support) as entries:
+                for entry in entries:
+                    name = entry.name
+                    if name.endswith(".start"):
+                        ident = name[:-6]
+                        if ident.isdigit():
+                            starts.append((int(ident), entry.path))
+                    elif name.endswith(".stop"):
+                        ident = name[:-5]
+                        if ident.isdigit():
+                            stops.append((int(ident), entry.path))
+        except OSError:
+            return
+        for ident, path in sorted(starts):
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+                    continue
+                os.unlink(path)
+            except OSError:
+                continue
+            key = str(ident)
+            meta = self.by_id.get(key)
+            if meta is None and self.actions:
+                try:meta=self.actions.get(key)
+                except ValueError:continue
+            if meta is None:
+                self._log(f"ignored start request for unknown app {key}")
+                continue
+            if key in self.instances:
+                self._raise(self.instances[key])
+            else:
+                self._launch(key, meta)
+        for ident, path in sorted(stops):
+            try:
+                st = os.lstat(path)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 4096:
+                    continue
+                os.unlink(path)
+            except OSError:
+                continue
+            key = str(ident)
+            inst = self.instances.get(key)
+            if inst is not None:
+                self._log(f"stop requested for {inst.meta.get('name')} id={key}")
+                self._finish(inst)
+
+    def _check_instance(self, inst, now):
+        app_id = inst.app_id
+        name = inst.meta.get("name", "Linux application")
+        if inst.failed:
+            if now >= inst.error_hold_until:
+                self._finish(inst, remove_portal=True)
+            return
+        if inst.satellite:
+            try:inst.satellite.poll()
+            except OSError:self._log("XWayland unavailable")
+        if not inst.had_window and self._has_window(inst.portal):
+            inst.had_window = True
+            inst.cleanup_at = 0.0
+            self._log(f"window appeared for {name} id={app_id}")
+        if app_id not in self.instances:
+            return
+        client = inst.client
+        if client is None:
+            return
+        code = client.poll()
+        if code is not None:
+            # A desktop wrapper can exec a child and exit before the child maps.
+            # Never adopt or terminate an already-running app on the Linux desktop.
+            if code==0 and (self._has_window(inst.portal) or (not inst.had_window and now-inst.started<6)):return
+            if not inst.had_window and code==0:
+                self._fail(inst,f"{name} exited without a new window. If it is open on Linux, close it there and try again.")
+                return
+            if not inst.had_window:
+                self._fail_short(
+                    inst, f"{name} exited before opening a window (status {code}).",
+                    f"{app_id}-app.log")
+                return
+            if not inst.cleanup_at:
+                inst.cleanup_at = now + EXIT_GRACE
+                self._log(f"{name} exited status={code}; closing portal")
+        if inst.cleanup_at and now >= inst.cleanup_at:
+            self._log(f"cleanup {name} id={app_id}")
+            self._finish(inst, remove_portal=True)
+            return
+        if inst.compositor is not None and inst.compositor.poll() is not None:
+            if not inst.had_window:
+                self._fail_short(inst, f"The Wayland display stopped before {name} opened a window.",
+                                 f"{app_id}-display.log")
+            elif not inst.cleanup_at:
+                inst.cleanup_at = now + 0.5
+            return
+        if inst.broker is not None and inst.broker.poll() is not None:
+            if not inst.had_window:
+                self._fail_short(inst, f"The GPU portal service stopped before {name} opened a window.",
+                                 f"{app_id}-broker.log")
+            elif not inst.cleanup_at:
+                inst.cleanup_at = now + 0.5
+            return
+        if not inst.had_window and now - inst.started > WINDOW_TIMEOUT:
+            self._fail_short(inst,
+                             f"{name} did not open a window within {int(WINDOW_TIMEOUT)} seconds.",
+                             f"{app_id}-app.log")
+            return
+        if inst.had_window and not self._has_window(inst.portal):
+            if not inst.window_gone_at:
+                inst.window_gone_at = now
+            elif now - inst.window_gone_at > 4.0:
+                self._log(f"windows closed for {name} id={app_id}")
+                self._finish(inst, remove_portal=True)
+        else:
+            inst.window_gone_at = 0.0
+
+    def run(self):
+        def request_stop(signum, frame):
+            self.stopping = True
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, request_stop)
+        try:
+            while not self.stopping:
+                if not self._alive(self.watch_pid):
+                    self._log("watched launcher exited")
+                    break
+                if self.actions:
+                    try:self.actions.pump()
+                    except (OSError,ValueError,RuntimeError) as exc:self._log("File request failed: "+type(exc).__name__)
+                self._handle_requests()
+                now = time.monotonic()
+                for inst in list(self.instances.values()):
+                    self._check_instance(inst, now)
+                self.live.tick(now)
+                time.sleep(0.08)
+        finally:
+            self._log("manager stopping")
+            self.live.close()
+            if self.actions:self.actions.close()
+            for inst in list(self.instances.values()):
+                self._finish(inst, remove_portal=True)
+            try:
+                for entry in os.scandir(self.support):
+                    if entry.name.endswith(".start") or entry.name.endswith(".stop"):
+                        try:
+                            if entry.is_file(follow_symlinks=False):
+                                os.unlink(entry.path)
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+            for path in (self.support / "raise",):
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+            try:
+                if self.runtime_root.is_dir() and self.runtime_root.parent == Path("/tmp"):
+                    shutil.rmtree(self.runtime_root, ignore_errors=True)
+            except OSError:
+                pass
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    sync_parser = commands.add_parser("sync", help="create and update macOS app bundles")
+    sync_parser.add_argument("--root", required=True)
+    sync_parser.add_argument("--package", required=True)
+    serve_parser = commands.add_parser("serve", help="serve Linux app start/stop requests")
+    serve_parser.add_argument("--root", required=True)
+    serve_parser.add_argument("--package", required=True)
+    serve_parser.add_argument("--socket-dir", required=True)
+    serve_parser.add_argument("--panel", default="1920x1080")
+    serve_parser.add_argument("--rate", type=int, default=72)
+    serve_parser.add_argument("--watch-pid", type=int, default=0)
+    args = parser.parse_args()
+    try:
+        if args.command == "sync":
+            stats = sync_root(args.root, args.package)
+            print("Linux apps: {apps} bundles, {created} created, {changed} updated, {removed} removed, "
+                  "{icons} icons, Spotlight +{spotlight_markers} markers +{spotlight_files} jobs +{spotlight_jobs} cache".format(**stats))
+            return 0
+        Manager(args.root, args.package, args.socket_dir, args.panel, args.rate, args.watch_pid).run()
+        return 0
+    except Exception as exc:
+        print(f"linux-apps: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

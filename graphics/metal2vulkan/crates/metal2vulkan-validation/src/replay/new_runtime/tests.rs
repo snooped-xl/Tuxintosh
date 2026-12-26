@@ -188,11 +188,9 @@ fn a_record_without_the_tessellation_key_is_unrecorded() {
     );
 }
 
-/// A tessellation factor scale of 1, Metal's default, plays as nothing, as a float or a double;
-/// any other scale is a skipped render command of its own kind; a scale that is no float is
-/// refused.
+/// Replay passes all scales to the current encoder, even a reset to one.
 #[test]
-fn a_tessellation_factor_scale_other_than_1_is_a_skipped_render_command() {
+fn a_tessellation_factor_scale_is_an_encoder_argument() {
     let call = |scale: Value| Call {
         selector: "setTessellationFactorScale:".into(),
         receiver: 4,
@@ -201,16 +199,11 @@ fn a_tessellation_factor_scale_other_than_1_is_a_skipped_render_command() {
         answers: Vec::new(),
     };
     let read = |scale| super::render::factor_scale(&call(scale));
-    assert_eq!(read(Value::F32(1.0)).unwrap(), None);
-    assert_eq!(read(Value::F64(1.0)).unwrap(), None);
-    assert_eq!(
-        read(Value::F32(2.0)).unwrap().as_deref(),
-        Some("TessellationFactorScale")
-    );
-    assert_eq!(
-        read(Value::F32(0.5)).unwrap().as_deref(),
-        Some("TessellationFactorScale")
-    );
+    assert_eq!(read(Value::F32(1.0)).unwrap(), 1.0);
+    assert_eq!(read(Value::F64(1.0)).unwrap(), 1.0);
+    assert_eq!(read(Value::F32(2.0)).unwrap(), 2.0);
+    assert_eq!(read(Value::F32(0.5)).unwrap(), 0.5);
+    assert!(read(Value::F32(f32::NAN)).unwrap().is_nan());
     assert!(read(Value::Uint(1)).is_err());
 }
 

@@ -5,52 +5,95 @@
     <img src="logo-light.png" alt="Tuxintosh logo" width="192">
   </picture>
 </p>
+<p align="center">
+  <a href="docs/desktop-readiness.md"><strong>Percentage to being DE ready · 50%</strong></a><br>
+  <img src="docs/images/desktop-readiness.svg" width="224" height="6" alt="8 of 16 desktop milestones demonstrated">
+</p>
 
 <h1 align="center">Tuxintosh</h1>
 <p align="center"><strong>macOS Tahoe on Linux</strong></p>
+<p align="center">
+  <a href="#build-and-install">Build and install</a> ·
+  <a href="docs/desktop-readiness.md">Desktop roadmap</a> ·
+  <a href="desktop/README.md">Linux integration</a>
+</p>
 
-Tuxintosh is an experimental macOS compatibility desktop for Linux, building on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern). It runs macOS userspace through a compatibility kernel and translates Metal work to Vulkan. Application support, rendering and stability are incomplete.
+Tuxintosh runs macOS userspace through a compatibility kernel on Linux and translates Metal graphics to Vulkan. It builds on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern).
 
-The long-term goal is a full desktop environment, offering an alternative to GNOME or KDE where macOS and Linux applications can run side by side in one desktop. For now, the project runs inside the fullscreen Tuxintosh application. Linux application integration and a standalone desktop session are future work.
+The goal is a full Linux desktop environment alongside GNOME and KDE. Today, Tuxintosh opens fullscreen inside your existing Linux session. You can use Mac and Linux applications side by side without switching desktops. Standalone login is planned for a later phase.
 
-The current accelerated launcher targets x86-64 Linux with an NVIDIA GPU and NVIDIA's Vulkan driver. It was developed on an RTX 2070. AMD and Intel GPU support has not yet been established but is planned. The desktop uses X11 through Qt's XCB backend.
+**Experimental · NVIDIA only for acceleration.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. AMD and Intel GPU support is planned. The [readiness score](docs/desktop-readiness.md) counts demonstrated desktop workflows. It does not predict app compatibility or time to completion.
 
-## Requirements
+## What's working
 
-- An x86-64 Linux system with NVIDIA graphics, Vulkan drivers, and X11.
-- CMake, Ninja, GCC or Clang, Qt 6 Widgets, Network, OpenGL and OpenGLWidgets development packages, XCB headers, Python 3, Go and Git.
-- Android NDK with its CMake toolchain. Set `ANDROID_NDK` to its directory. Clang and `ld64.lld` are needed for the macOS guest helpers.
-- Rust 1.99.1 with Cargo, LLVM tools and development dependencies required by the bundled Reims and metal2vulkan projects. The first Cargo build downloads dependencies.
-- PulseAudio development headers, `pkg-config`, FUSE3 and `xrandr` for the corresponding desktop services.
-- Enough free space for the build, the macOS installer and its extracted system. The setup assistant reports its estimate.
+| Area | Current capability |
+| --- | --- |
+| [Linux windows](desktop/portal/) | Wayland and X11 apps appear in individual Mac windows. The bridge supports GPU buffer sharing, resizing, focus and relative mouse input. |
+| [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
+| [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
+| [Graphics](graphics/) | Metal-to-Vulkan translation, GPU compositing and a 72 Hz desktop target. Recent changes cover texture sampling, tessellation, resource lifetime and GPU memory reclamation. |
 
-The setup assistant obtains an Intel macOS installer from Apple or accepts a local `InstallAssistant.pkg`. Apple macOS software is subject to its license terms. This repository does not include macOS.
+A Linux launch from Spotlight was verified with Sober alongside the native Mac Roblox client. This check covered the application windows and navigation. Gameplay, complete glass effects, iCloud sign-in and reliable calls or streaming remain unverified.
 
 ## Build and install
 
-These instructions have not yet been verified from a clean checkout. They describe the current source layout and may require adjustments for distribution-specific packages or toolchain versions.
+The base build includes the setup assistant. The optional Linux desktop components need an Intel-capable macOS SDK and can be built later. The complete clean-install process still needs independent verification. Back up an existing guest before updating.
+
+### 1. Build the base desktop
+
+Install CMake, Ninja, a C++20 compiler, Git, Python 3, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and NVIDIA's Vulkan driver.
 
 ```sh
 git clone https://github.com/snooped-xl/Tuxintosh.git
 cd Tuxintosh
-export ANDROID_NDK=/path/to/android-ndk
+export ANDROID_NDK=/absolute/path/to/android-ndk
 ./scripts/build-tuxintosh.sh
 ./scripts/install-desktop.py
 ```
 
-Launch Tuxintosh from the application menu. The setup assistant guides the first installation. Use the default Apfelkern system location, since the current accelerated launcher expects `~/.local/share/Apfelkern/root`. The desktop opens fullscreen and closing its window requests guest shutdown.
+Open **Tuxintosh** from the application menu. The assistant downloads the Intel macOS installer from Apple or accepts a local `InstallAssistant.pkg`. Use the default system location. Mobile or Apple Silicon builds are outside this workflow. Keep the checkout because the launcher runs from it.
 
-The Metal guest driver is not bundled as a compiled macOS binary. After setup, close the desktop and retrieve the pinned upstream driver bundle, then install it into the prepared root.
+### 2. Enable accelerated graphics and audio
+
+Close Tuxintosh first. Run these commands from the repository root. The extraction script retrieves the pinned upstream graphics bundle and checks its hashes before installation.
 
 ```sh
+root="$HOME/.local/share/Apfelkern/root"
 python3 graphics/guest/extract_guest.py
-build/host/fwprep metal -root "$HOME/.local/share/Apfelkern/root" -bundle graphics/guest/reims-graphics.bundle
+build/host/fwprep metal -root "$root" -bundle graphics/guest/reims-graphics.bundle
+build/host/fwprep audio -root "$root" -driver build/guest-audio-mac/ApfelkernAudio.driver
 ```
 
-Launch Tuxintosh again for the accelerated path. The extraction script downloads the pinned upstream artifact if it is absent locally and checks its hashes. The GPU host and translator sources are in `graphics/`. The launcher falls back to the original display path if the driver or NVIDIA Vulkan device is unavailable.
+When upgrading a guest created by an older Tuxintosh build, also update the bundled login helper while the desktop is closed.
 
-## Current limitations
+```sh
+build/host/fwprep host-session -root "$root" -session build/guest-session/apfelkern-session
+```
 
-This is development software, and a successful build or an app launch does not imply complete macOS compatibility. Some Metal features, visual effects, applications, recording and hardware integrations remain incomplete. Keep independent backups of important files. The build and first-run workflow above have not been tested as a clean release. The exact relationship between this source snapshot and the locally installed graphics binary is still being checked.
+### 3. Add Linux apps, Finder and Spotlight
 
-The upstream Apfelkern license is in `LICENSE`. The graphics components retain their own license files. Local development tools, traces, firmware, user data and build outputs are excluded from the repository.
+Read the [dependencies and file access notes](desktop/README.md) first. Keep the guest closed. The SDK must include Intel framework stubs. Apple software and SDKs are supplied separately and remain subject to Apple's license terms.
+
+```sh
+export MACSDK=/absolute/path/to/MacOSX.sdk
+./scripts/build-desktop.sh
+./desktop/guest/install.py --root "$HOME/.local/share/Apfelkern/root" \
+    --driver "$PWD/build/metal/driver"
+```
+
+Reopen **Tuxintosh**. Try **Command–Space** to search or **Command–Shift–G** in Finder to visit `/Volumes/Linux/home`. Drag Linux from `/Volumes` to Finder Favorites to pin it. **F5** toggles the performance overlay. **F6** hands keyboard and mouse control to the guest and releases it again.
+
+**File edits are live.** Guest applications can change files that the Linux projection exposes under your account. Start with `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch` to use Linux apps without mounting the Linux filesystem. Use `TUX_DESKTOP=0` to skip the host application bridge as well.
+
+## Source guide
+
+| Directory | Purpose |
+| --- | --- |
+| [kernel](kernel/) | Darwin system calls, memory, processes, IPC and filesystem compatibility |
+| [graphics](graphics/) | Reims, Metal translation and the Vulkan host |
+| [shell](shell/) and [link](link/) | Qt window, setup assistant, input and display protocol |
+| [guest](guest/) and [audio](audio/) | Mac session, disk image helpers and Linux audio services |
+| [desktop](desktop/) | Linux app discovery, windows, file actions and search |
+| [scripts](scripts/) and [fwprep](tools/fwprep/) | Build, desktop entry, launcher and system preparation |
+
+The [upstream license](LICENSE) and component-specific licenses apply. The repository excludes macOS, SDKs, personal files, local development tools and generated builds.

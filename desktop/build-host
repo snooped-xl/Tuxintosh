@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build from source even when a different Go workspace is active.
+set -euo pipefail
+cd "$(dirname "$0")"
+out="$PWD/../build/metal/bin"
+mkdir -p "$out"
+export GOWORK=off CGO_ENABLED=0
+(
+    cd volume
+    go test -mod=readonly ./...
+    go build -mod=readonly -buildvcs=false -trimpath -o "$out/linux-volume" .
+)
+install -m755 linux-apps index/linux-search.py "$out/"
+install -m644 desktop.py satellite.py file_actions.py "$out/"
+if [[ ${TUX_BUILD_CONSENT:-0} == 1 ]]; then
+    (
+        cd consent
+        ./prepare-host-helper
+        go test -mod=readonly ./...
+        install -d -m700 "$out/consent"
+        go build -mod=readonly -buildvcs=false -trimpath -o "$out/consent/linux-consent" .
+        install -m500 gnome-ssh-askpass "$out/consent/"
+        install -m600 gnome-ssh-askpass.copyright "$out/consent/"
+    )
+fi

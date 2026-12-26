@@ -895,6 +895,7 @@ codec_enum! {
         FetchedPlane { color },
         TextureRows(f0),
         RowsTable,
+        TessellationFactorBytes,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }

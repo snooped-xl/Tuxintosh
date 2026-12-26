@@ -17,6 +17,7 @@
 // This keeps VPN and split DNS decisions on the host. Never append the raw
 // per-link servers from /run/systemd/resolve/resolv.conf as fallback servers.
 #include "hostnet.h"
+#include "necp_dns.h"
 
 #include <arpa/inet.h>
 #include <ifaddrs.h>
@@ -115,6 +116,13 @@ void line(FILE* f, const char* key, uint32_t addr) {
 }
 
 }  // namespace
+
+// Apfelkern: NECP uses the same resolver policy as the session's configd publication.
+necp::Servers necp::host_servers() {
+  Servers servers{};
+  name_servers("/etc/resolv.conf", servers.data(), static_cast<int>(servers.size()));
+  return servers;
+}
 
 void write_host_network(const char* root) {
   char file[4096], part[4096 + 8];

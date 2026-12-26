@@ -621,6 +621,9 @@ pub struct Sampling {
     /// reference is clamped to `[0, 1]`, a NaN taken as 0, before every comparison
     /// ([`emit::reference`]).
     pub clamp_reference: bool,
+    /// On devices without image-based border swizzling, an explicit-level 2D
+    /// sample whose sampler and texture words can identify an opaque-black tap.
+    pub nearest_black: bool,
 }
 
 impl Sampling {
@@ -858,7 +861,11 @@ impl Sampling {
             }
             _ => 0,
         };
+        // Nearest border test, coordinate and colour selects, and the pair's
+        // two invariant values (charged at every site even when shared).
+        let border = if self.nearest_black { 208 } else { 0 };
         base + wrap
+            + border
             + heap
             + coded
             + half

@@ -34,6 +34,7 @@ mod error;
 mod event;
 mod export;
 mod extension;
+mod factor_range;
 mod facts;
 mod fault;
 mod fence;

@@ -2976,9 +2976,29 @@ fn an_srgb_sibling_is_mutual() {
     }
 }
 
-/// Metal's view rules: the sRGB sibling and a combined format's stencil with no usage asked; with
-/// `PixelFormatView` usage, any uncompressed color format of the same bytes a texel too, and no
-/// compressed, depth or other-sized one.
+/// Only the paired signedness is compatible. Even another format of the same block size
+/// requires a distinct codec. Neither direction grants the implicit sRGB exception.
+#[test]
+fn bc_signed_views_require_usage_and_the_same_codec() {
+    use PixelFormat as P;
+    for (a, b) in [
+        (P::BC4RUnorm, P::BC4RSnorm),
+        (P::BC5RGUnorm, P::BC5RGSnorm),
+        (P::BC6HRGBFloat, P::BC6HRGBUfloat),
+    ] {
+        for (pf, other) in [(a, b), (b, a)] {
+            assert_eq!(srgb_sibling(pf), None);
+            for &view in P::ALL {
+                let allowed = view == pf || view == other;
+                assert_eq!(views_with_usage(pf, view), allowed, "{pf:?} as {view:?}");
+                assert_eq!(views_with_usage(view, pf), allowed, "{view:?} as {pf:?}");
+                assert_eq!(views_without_usage(pf, view), view == pf);
+            }
+        }
+    }
+}
+
+/// The ordinary sRGB, stencil and same-size uncompressed color view rules.
 #[test]
 fn views_follow_metals_compatibility_rules() {
     use PixelFormat as P;

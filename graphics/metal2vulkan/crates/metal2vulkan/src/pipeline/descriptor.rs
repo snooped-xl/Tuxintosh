@@ -1316,6 +1316,21 @@ pub struct TessellationDescriptor {
     pub factor_scale_enabled: bool,
 }
 
+impl TessellationDescriptor {
+    /// The finite word the control shader takes for an enabled factor scale.
+    /// Round once to binary16, then widen exactly. A zero word culls the patch.
+    /// Positive infinity must saturate even the least subnormal positive factor,
+    /// without sending an infinity into shader arithmetic. 2^32 times 2^-24 is 256.
+    pub fn factor_scale_bits(scale: f32) -> u32 {
+        use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
+        match f32_to_f16_bits(scale) {
+            h @ 1..=0x7bff => f16_bits_to_f32(h).to_bits(),
+            0x7c00 => 4_294_967_296.0_f32.to_bits(),
+            _ => 0,
+        }
+    }
+}
+
 impl Default for TessellationDescriptor {
     /// Metal's defaults: factor 16, pow2 partitioning, half factors, constant step, clockwise.
     fn default() -> TessellationDescriptor {

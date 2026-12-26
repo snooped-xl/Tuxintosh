@@ -8,7 +8,7 @@ install-name:    '/usr/lib/libSystem.B.dylib'
 current-version: 1
 exports:
   - targets:     [ x86_64-macos ]
-    symbols:     [ _getpwnam, _dlopen, _dlsym, _open, _read, _write, _close, _unlink, _rename, _mkdir, _usleep, _setaudit_addr, _seteuid, _setreuid, _pause, _dprintf, ___error,
+    symbols:     [ _setgid, _getpwnam, _dlopen, _dlsym, _open, _read, _write, _close, _unlink, _rename, _mkdir, _usleep, _setaudit_addr, _seteuid, _setreuid, _pause, _dprintf, ___error,
                    _strerror, _sleep, _fork, _execv, _waitpid, __exit, _snprintf, __NSConcreteGlobalBlock, _load_launchd_jobs_at_loginwindow_prompt,
                    _socket, _bind, _connect, _poll, _recvfrom, _sendto, _mach_absolute_time, _sysctlbyname, _geteuid,
                    _create_and_switch_to_per_session_launchd, _time, _getppid, _inet_pton, _strcmp, _memcmp, _memcpy, _memset, dyld_stub_binder ]

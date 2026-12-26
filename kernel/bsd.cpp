@@ -51,7 +51,11 @@
 #include "kevent.h"
 #include "proc.h"
 #include "trap.h"
+#include "arch/x86_64/mac_data.h"  // Apfelkern: Data volume.
 #include "vm.h"
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/nano_hint.h"  // Apfelkern: sparse nano allocations
+#endif
 #include "gen/trap_names.inc"
 #ifdef __x86_64__
 #include "fsevents.h"  // Apfelkern
@@ -82,7 +86,7 @@ bool net_ioctl(int fd, uint32_t cmd, uint64_t arg, Sys* out);
 bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 const char* mount_point(int32_t fsid, char* buf);  // Apfelkern
 bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
-void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path);
+void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool listed);
 bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap);
 bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out);
 Sys csops(Ctx& c, const uint64_t* a);
@@ -350,7 +354,7 @@ Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger) 
     return result.error ? Sys::fail(result.error) : Sys::ok(static_cast<uint64_t>(result.fd));
   }
 #endif
-  bool narrow = (lflags & O_CREAT) && (want & 0600) != 0600;
+  bool narrow = !path::in_linux(host_path) && (lflags & O_CREAT) && (want & 0600) != 0600;
   bool creating = (lflags & O_CREAT) && access(host_path, F_OK) != 0;
   int fd = open(host_path, lflags, narrow ? (want | 0600) : want);
   if (fd >= 0 && narrow) d::set_guest_mode(nullptr, fd, want);
@@ -365,6 +369,7 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
   struct stat st;
   if (stat(host_path, &st) != 0) return d::err(errno);
   if (mode == F_OK) return 0;
+  if (path::is_linux_dev(st.st_dev)) return access(host_path, mode) ? d::err(errno) : 0;
   if (access(host_path, mode) != 0) {
     int e = d::err(errno);
     if (e != d::EACCES_) return e;
@@ -379,6 +384,30 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
   if ((mode & W_OK) && !(bits & 2)) return d::EACCES_;
   if ((mode & X_OK) && !(bits & 1)) return d::EACCES_;
   return 0;
+}
+
+// Apfelkern: keep Darwin stat and getattrlist in agreement on mount roots.
+// Based on iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Only the guest-facing result changes. Host locks and comparisons use raw inodes.
+void guest_stat_volume(const char* host, int fd, const struct stat& raw, d::stat64_* out) {
+  int32_t fsid = host ? volume_dev(host) : volume_dev(fd);
+  if (fsid < 0) return;
+  out->dev = fsid;
+  if (!d::g_macos_ssv || !host ||
+      !(S_ISREG(out->mode) || S_ISDIR(out->mode))) return;
+  char guest[path::kMax], buf[path::kMax];
+  if (!path::to_guest(host, guest)) return;
+  const char* on = S_ISDIR(out->mode) ? mount_point(fsid, buf) : nullptr;
+  if (on && !strcmp(guest, on)) { out->ino = 2; return; }
+  out->ino = apfelkern::macdata::object_id(raw);
+  if (!raw.st_nlink || (path::in_share(host) && !path::in_linux(host))) return;
+  // A descriptor can outlive a name. Linux marks the stale readlink result
+  // with a suffix which is also a legal part of an unrelated live filename.
+  if (fd >= 0 && strstr(host, " (deleted)")) {
+    struct stat now;
+    if (lstat(host, &now) || now.st_dev != raw.st_dev || now.st_ino != raw.st_ino) return;
+  }
+  note_inode_path(fsid, out->ino, guest, false);
 }
 
 Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat* pre_st = nullptr) {
@@ -417,7 +446,7 @@ Sys do_stat(const char* host_path, bool follow, uint64_t out, const struct stat*
   d::apply_guest_mode(st, host_path, -1, follow);
   d::stat_from_linux(st, gp<d::stat64_>(out));
   gp<d::stat64_>(out)->flags = d::get_guest_flags(host_path, -1, follow);
-  if (int32_t dev = volume_dev(host_path); dev >= 0) gp<d::stat64_>(out)->dev = dev;
+  guest_stat_volume(host_path, -1, st, gp<d::stat64_>(out));
   return Sys::ok();
 }
 
@@ -431,10 +460,20 @@ Sys do_mmap(const uint64_t* a) {
   int64_t off = static_cast<int64_t>(a[5]);
   if (len == 0) return Sys::fail(d::EINVAL_);
   bool anon = flags & d::MAP_ANON_;
+#ifdef __x86_64__
+  // Apfelkern: non-fixed hints may precede publication of a remote map.
+  // Respect that arena even when the local bitmap still shows a hole.
+  const bool hint_allowed = addr >= memobj::kRemoteHi ||
+      (addr < memobj::kRemoteLo && len <= memobj::kRemoteLo - addr);
+  // No guest range can hold a larger mapping. Keep hint rounding bounded.
+  if (len > vm::kBigHi - vm::kBigLo) return Sys::fail(d::ENOMEM_);
+#else
+  constexpr bool hint_allowed = true;
+#endif
   if (flags & d::MAP_FIXED_) {
     if ((addr & (vm::kPage - 1)) || !vm::range_in_guest(addr, len)) return Sys::fail(d::EINVAL_);
     vm::note_ro_cache_write(addr, len);
-  } else if (!(addr && !(addr & (vm::kPage - 1)) && vm::claim(addr, len))) {  // Apfelkern: claim, not is_free
+  } else if (!(hint_allowed && addr && !(addr & (vm::kPage - 1)) && vm::claim(addr, len))) {  // Apfelkern: claim, not is_free
     bool heap = anon && vm::is_heap_tag(static_cast<uint32_t>(fd) >> 24);
 #ifdef __x86_64__
     // Apfelkern: two cases that macOS serves from its 47-bit address space.
@@ -474,6 +513,13 @@ Sys do_mmap(const uint64_t* a) {
   int lflags = MAP_FIXED | (shared ? MAP_SHARED : MAP_PRIVATE);
   if (anon) lflags |= MAP_ANONYMOUS;
   if (flags & d::MAP_NORESERVE_) lflags |= MAP_NORESERVE;
+#ifdef __x86_64__
+  // Apfelkern: reserve_big claims address space without reserving swap.
+  // Keep that property when placing a private anonymous view over it.
+  // A writable view can be far larger than RAM and swap combined. Only
+  // touched pages should require backing. Leave shared and file maps alone.
+  if (anon && !shared && vm::in_big(addr, len)) lflags |= MAP_NORESERVE;
+#endif
   memobj::on_unmap(addr, len);
   // Code dyld maps from a file (an app's own frameworks and dylibs: everything not in the shared
   // cache or the executable, which the loader rewrites) gets the loader's rewrite too: its inline
@@ -489,6 +535,10 @@ Sys do_mmap(const uint64_t* a) {
     if (!(flags & d::MAP_FIXED_)) vm::release(addr, len);
     return Sys::fail(d::err(e));
   }
+#if defined(__x86_64__) && defined(__linux__)
+  // Apfelkern: BSD mmap bypasses vm::map_anon, including its nano hint.
+  vm::nano_hint::mapped(r, len, prot, lflags);
+#endif
   if (code) {
     struct stat st;
     if (fstat(fd, &st) == 0 && st.st_size > off) {
@@ -578,9 +628,23 @@ Sys do_fcntl(const uint64_t* a) {
     case 102: { // F_GETPATH_NOFIRMLINK
       char guest[path::kMax];
       if (!fd_guest_path(fd, guest)) return Sys::fail(d::EBADF_);
-      size_t len = strnlen(guest, 1023);
-      memcpy(gp<char>(arg), guest, len);
-      gp<char>(arg)[len] = '\0';
+      // Apfelkern: F_GETPATH stays visible. Only NOFIRMLINK expands the backing path.
+      size_t len = strlen(guest);
+      if (cmd == 102 && apfelkern::macdata::joined(guest) &&
+          volume_dev(fd) == apfelkern::macdata::kRoot) {
+        char actual[path::kMax];
+        if (int e = path::resolve(guest, false, actual)) return Sys::fail(e);
+        if (!path::in_share(actual)) {
+          constexpr size_t prefix = sizeof apfelkern::macdata::kOn - 1;
+          if (len + prefix >= 1024) return Sys::fail(d::ENAMETOOLONG_);
+          memmove(guest + prefix, guest, len + 1);
+          memcpy(guest, apfelkern::macdata::kOn, prefix);
+          len += prefix;
+        }
+      }
+      if (len > 1023) len = 1023;
+      guest[len] = 0;
+      if (!copy_out(arg, guest, len + 1)) return Sys::fail(d::EFAULT_);
       return Sys::ok();
     }
     case 48:   // F_NOCACHE
@@ -772,18 +836,48 @@ Sys do_getdirentries64(const uint64_t* a) {
   // without it there is nothing to put a listed entry under, and no table to fill.
   char dir[path::kMax];
   if (n > 0 && fd_guest_path(static_cast<int>(a[0]), dir)) {
-    const uint8_t* block = gp<const uint8_t>(a[1]);
-    const int32_t fsid = volume_dev(static_cast<int>(a[0]));
+    uint8_t* block = gp<uint8_t>(a[1]);
+    const int fd = static_cast<int>(a[0]);
+    const int32_t fsid = volume_dev(fd);
     size_t at = 0;
     bsd_fd::Listed e;
-    while (bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) {
-      // "." and ".." are the folder itself and its parent, not entries of it: a path built
-      // from one names a folder other than the one the id is kept under.
-      if (!e.namlen || bsd_fd::listed_is_dot(e)) continue;
-      char g[path::kMax];
-      int k = snprintf(g, sizeof g, "%s/%.*s", strcmp(dir, "/") ? dir : "", static_cast<int>(e.namlen),
-                       e.name);
-      if (k > 0 && k < static_cast<int>(sizeof g)) note_inode_path(fsid, e.ino, g);
+    while (at < static_cast<size_t>(n)) {
+      size_t record = at;
+      if (!bsd_fd::listed_at(block, static_cast<size_t>(n), &at, &e)) break;
+      if (!e.namlen || e.namlen > NAME_MAX) continue;
+      char leaf[NAME_MAX + 1], g[path::kMax];
+      memcpy(leaf, e.name, e.namlen);
+      leaf[e.namlen] = 0;
+      if (memchr(leaf, 0, e.namlen) || strchr(leaf, '/')) continue;
+      bool dot = !strcmp(leaf, ".") || !strcmp(leaf, "..");
+      if (dot) {
+        strcpy(g, dir);
+        if (leaf[1] && strcmp(g, "/")) {
+          char* slash = strrchr(g, '/');
+          if (!slash) continue;
+          if (slash == g) slash[1] = 0;
+          else *slash = 0;
+        }
+      } else {
+        int k = snprintf(g, sizeof g, "%s/%s", strcmp(dir, "/") ? dir : "", leaf);
+        if (k < 0 || k >= static_cast<int>(sizeof g)) continue;
+      }
+      // Apfelkern: translate directory IDs at the listing boundary too.
+      // Do not stat every regular file in large listings.
+      const unsigned type = block[record+20];
+      if (d::g_macos_ssv && (dot || type == DT_DIR || type == DT_UNKNOWN)) {
+        struct stat st;
+        if (dot && !strcmp(g, "/")) e.ino = 2;
+        else if (!fstatat(fd, leaf, &st, AT_SYMLINK_NOFOLLOW) && S_ISDIR(st.st_mode)) {
+          char hp[path::kMax], buf[path::kMax];
+          if (path::resolve(g, false, hp)) continue;
+          const char* on = mount_point(volume_dev(hp), buf);
+          if (on && !strcmp(g, on)) e.ino = 2;
+          else e.ino = apfelkern::macdata::object_id(st);
+        }
+        memcpy(block + record, &e.ino, sizeof e.ino);
+      }
+      if (!dot && e.ino > 2) note_inode_path(fsid, e.ino, g, true);
     }
   }
   return Sys::ok(static_cast<uint64_t>(n));
@@ -1184,11 +1278,18 @@ std::atomic<int> g_ulock_waiters_lock{0};
 void reset_sync_after_fork() {
   bsd_aio::reset();
   memobj::reset_lock_after_fork();
-  for (auto& w : g_ulock_waiters) w = {0, 0};
+  // Apfelkern: only the forking thread survives here. Avoid copying clean
+  // pages into the child. Volatile keeps the plain conditional stores from
+  // becoming unconditional clears. The normal waiter lock is unchanged.
+  for (volatile UlockWaiters& w : g_ulock_waiters) {
+    if (w.addr) w.addr = 0;
+    if (w.n) w.n = 0;
+  }
   g_ulock_waiters_lock.store(0);
   for (auto& g : g_mutex_grants) {
-    g.addr.store(0);
-    g.grants.store(0);
+    // Either field can be nonzero in the inherited snapshot.
+    if (g.addr.load(std::memory_order_relaxed)) g.addr.store(0);
+    if (g.grants.load(std::memory_order_relaxed)) g.grants.store(0);
   }
   for (auto& q : g_rw_queues) q = RwQueue{};
   g_rw_lock.store(0);
@@ -1614,8 +1715,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // Apfelkern: an O_SYMLINK descriptor names the link on the source
       // volume, just like lstat or fstatat with no-follow flags.
       if (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) {
-        int32_t dev = hp ? volume_dev(hp) : volume_dev(fd);
-        if (dev >= 0) gp<d::stat64_>(a[1])->dev = dev;
+        guest_stat_volume(hp, fd, st, gp<d::stat64_>(a[1]));
       }
       return Sys::ok();
     }
@@ -2498,7 +2598,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         ILOG(kMissing, "terminate_with_payload: pid %d ends pid %d: %s", proc::self_pid(),
              static_cast<int32_t>(a[0]), str ? gstr(str) : "");
         const uint64_t k[3] = {a[0], 9, 0};
-        return proc::kill(c, k);
+        return proc::kill(c, k, 5);
       }
       logf("ikernel: %s (pid %d %s) namespace %llu code %#llx: %s", bsd_name(n), proc::self_pid(), g_exe_path,
            (unsigned long long)a[n == B_abort_with_payload ? 0 : 1],
@@ -2517,20 +2617,28 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       //
       // XNU reads the two as the separate pointers the call declares, answers the descriptor as
       // the call's own result, and leaves both inputs as the caller wrote them.
-      if (!vm::range_in_guest(a[0], 8) || !vm::range_in_guest(a[1], 8)) return Sys::fail(d::EFAULT_);
-      int32_t fsid;
+      // Apfelkern: object 2 identifies the mount itself. It is never cached.
+      int32_t fs[2];
       uint64_t ino;
-      memcpy(&fsid, gp<uint8_t>(a[0]), 4);
-      memcpy(&ino, gp<uint8_t>(a[1]), 8);
+      if (!copy_in(fs, a[0], sizeof fs) || !copy_in(&ino, a[1], sizeof ino))
+        return Sys::fail(d::EFAULT_);
+      const int32_t fsid = fs[0];
       int dflags = static_cast<int>(a[2]);
       char guest[path::kMax], host[path::kMax];
-      if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
-          !find_inode_path(fsid, ino, guest, sizeof guest)) {
-        ILOG(kMissing, "openbyid_np dev %#x ino %llu: not seen", fsid, (unsigned long long)ino);
+      const char* name = guest;
+      const bool root = d::g_macos_ssv && ino == 2;
+      if (root) {
+        name = mount_point(fsid, guest);
+        if (!name) return Sys::fail(d::ENOENT_);
+      } else if (!lookup_inode_path(fsid, ino, guest, sizeof guest) &&
+                 !find_inode_path(fsid, ino, guest, sizeof guest)) {
         return Sys::fail(d::ENOENT_);
       }
-      if (int e = path::resolve(guest, true, host, nullptr, nullptr,
+      if (int e = path::resolve(name, true, host, nullptr, nullptr,
                                 d::g_macos_ssv && (dflags & d::O_NOFOLLOW_ANY_))) return Sys::fail(e);
+      struct stat expected;
+      if (root && (lstat(host, &expected) || !S_ISDIR(expected.st_mode)))
+        return Sys::fail(d::ENOENT_);
       // The flags are open(2)'s, with O_SYMLINK and O_NOFOLLOW_ANY already among them.
       int lflags = d::open_flags_to_linux(dflags);
       if (((lflags & O_ACCMODE) != O_RDONLY || (lflags & (O_CREAT | O_TRUNC | O_APPEND))) &&
@@ -2561,8 +2669,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // come from a call that answers with one of this kernel's own (stat's st_dev,
       // getattrlist's ATTR_CMN_FSID, statfs's f_fsid).
       struct stat got;
-      if (fstat(fd, &got) != 0 || static_cast<uint64_t>(got.st_ino) != ino ||
-          (d::g_macos_ssv ? volume_dev(fd) : volume_dev(host)) != fsid) {
+      if (fstat(fd, &got) != 0 ||
+          (root ? (!S_ISDIR(got.st_mode) || got.st_dev != expected.st_dev ||
+                   got.st_ino != expected.st_ino)
+                : apfelkern::macdata::object_id(got) != ino) ||
+          (d::g_macos_ssv ? !apfelkern::macdata::matches_fd(fd, fsid) : volume_dev(host) != fsid)) {
         close(fd);
         return Sys::fail(d::ENOENT_);
       }
@@ -2588,15 +2699,18 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
     case B_fsgetpath_ext: {
       // fsgetpath(buf, size, fsid_t*, objid) / fsgetpath_ext(buf, size, fsid_t*, objid, flags)
       uint32_t fsid[2];
-      memcpy(fsid, gp<uint8_t>(a[2]), 8);
+      if (!copy_in(fsid, a[2], sizeof fsid)) return Sys::fail(d::EFAULT_);
       char cached[path::kMax];
-      const char* known = loader::known_path(fsid[0], a[3]);
+      // Apfelkern: a root is independent of cached files and mapped images.
+      const char* known = a[3] == 2 ? mount_point(static_cast<int32_t>(fsid[0]), cached)
+                                    : loader::known_path(fsid[0], a[3]);
+      if (a[3] == 2 && !known) return Sys::fail(d::ENOENT_);
       if (!known && lookup_inode_path(static_cast<int32_t>(fsid[0]), a[3], cached, sizeof cached)) {
         char hp[path::kMax];
         struct stat st;
         if (path::resolve(cached, false, hp) == 0 && lstat(hp, &st) == 0 &&
-            volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
-            static_cast<uint64_t>(st.st_ino) == a[3]) {
+            apfelkern::macdata::matches(hp, static_cast<int32_t>(fsid[0])) &&
+            apfelkern::macdata::object_id(st) == a[3]) {
           known = cached;
         }
       }
@@ -2608,8 +2722,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         char hp[path::kMax];
         struct stat st;
         if (apfelkern::mapped_host_path(a[3], hp, sizeof hp) && path::to_guest(hp, cached) &&
-            lstat(hp, &st) == 0 && volume_dev(hp) == static_cast<int32_t>(fsid[0]) &&
-            static_cast<uint64_t>(st.st_ino) == a[3])
+            lstat(hp, &st) == 0 && apfelkern::macdata::matches(hp, static_cast<int32_t>(fsid[0])) &&
+            apfelkern::macdata::object_id(st) == a[3])
           known = cached;
       }
 #endif
@@ -2621,20 +2735,24 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       if (!known && find_inode_path(static_cast<int32_t>(fsid[0]), a[3], walked, sizeof walked)) {
         known = walked;
       }
-      // Object 2 is a volume's root directory (Foundation finds the volume of a file
-      // this way before replacing it atomically).
-      if (!known && a[3] == 2) known = mount_point(static_cast<int32_t>(fsid[0]), walked);
       if (!known) {
         ILOG(kMissing, "fsgetpath dev %#x ino %llu", fsid[0], (unsigned long long)a[3]);
         return Sys::fail(d::ENOENT_);
       }
       size_t len = strlen(known) + 1;
       if (len > a[1]) return Sys::fail(d::ENOSPC_);
-      memcpy(gp<char>(a[0]), known, len);
+      if (!copy_out(a[0], known, len)) return Sys::fail(d::EFAULT_);
       return Sys::ok(len);
     }
     case B_crossarch_trap: return Sys::fail(d::ENOTSUP_);
     case B_fsctl: case B_ffsctl: {
+      // Apfelkern: Darwin FSIOC_CAS_BSDFLAGS is a real transactional
+      // update, including when the expected flags do not match.
+      if (d::g_macos_ssv && static_cast<uint32_t>(a[1]) == 0xc00c4114u) {
+        Sys result;
+        if (fs_call(c, n, a, &result)) return result;
+        return Sys::fail(d::ENOTSUP_);
+      }
       // (path or fd, request, data, options): file-system private requests (APFS 'J'
       // group, ...). Reads answer zeroes: no snapshot, sealed state or device status.
       uint32_t req = static_cast<uint32_t>(a[1]);

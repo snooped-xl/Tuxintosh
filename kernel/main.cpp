@@ -39,12 +39,17 @@
 #include "iosurface.h"
 #include "memobj.h"
 #include "vm.h"
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/nano_hint.h"  // Apfelkern
+#endif
 #ifdef __x86_64__
 #include "pc_hardware.h"  // Apfelkern
 #include "hostnet.h"  // Apfelkern
 #include "hosttime.h"  // Apfelkern
+#include "halt_protocol.h"  // Apfelkern
 #endif
 
+namespace idroid::trap { void init_document_tracking(); }  // Apfelkern
 using namespace idroid;
 
 namespace idroid {
@@ -57,7 +62,7 @@ void usage() {
   fprintf(stderr,
           "usage: ikernel --root DIR [--log trap,missing,load,vm,path,audiovm] [-e KEY=VALUE]... "
           "[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-glass] [--unpaced] "
-          "[--scratch DIR] [--share HOSTDIR GUESTPATH] [--speaker-socket PATH] [--battery-socket PATH] [--torch-socket PATH] "
+          "[--scratch DIR] [--share HOSTDIR GUESTPATH] [--linux-volume MOUNT] [--speaker-socket PATH] [--battery-socket PATH] [--torch-socket PATH] "
           "/guest/program [args...]\n");
   exit(2);
 }
@@ -103,6 +108,7 @@ int main(int argc, char** argv) {
   const char* gpu_host = nullptr;
   bool gpu_glass = false;  // Apfelkern: opt-in Intel display pipe.
   const char* scratch = nullptr;
+  const char *linux_view = nullptr;
   const char *share_host = nullptr, *share_guest = nullptr;  // Apfelkern
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
@@ -191,6 +197,7 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--image-volumes")) apfelkern::disk::enabled = true;  // Apfelkern
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
+    else if (!strcmp(argv[i], "--linux-volume") && i + 1 < argc) linux_view = argv[++i];
     // Apfelkern: --share HOSTDIR GUESTPATH, the shared folder (path.h).
     else if (!strcmp(argv[i], "--share") && i + 2 < argc) { share_host = argv[i + 1]; share_guest = argv[i + 2]; i += 2; }
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
@@ -232,6 +239,9 @@ int main(int argc, char** argv) {
   path::set_root(root);
   if (share_host) path::set_share(share_host, share_guest);  // Apfelkern: without it the boot goes on
 #ifdef __x86_64__
+  if (linux_view && !path::set_linux_volume(linux_view))
+    fprintf(stderr, "ikernel: Linux volume unavailable or mount point occupied\n");
+  apfelkern::halt::protocol.boot(scratch, path::root(), path::share_host());  // Apfelkern
   apfelkern::write_host_network(root);  // Apfelkern: for the session program (arch/x86_64/hostnet.cpp)
   apfelkern::set_host_time_zone(root);  // Apfelkern: the zone links of the root (arch/x86_64/hosttime.cpp)
 #endif
@@ -246,6 +256,10 @@ int main(int argc, char** argv) {
   // Determine System-volume seal policy once from the host-selected guest root and preserve
   // it across all guest fork/exec calls (never derived from guest Mach-O metadata).
   darwin::g_macos_ssv = identity::mac();
+#if defined(__x86_64__) && defined(__linux__)
+  // Apfelkern: one host page-size check for the entire macOS process tree.
+  vm::nano_hint::configure(identity::mac());
+#endif
   {
     // The volume link's socket, beside the root (the app's files directory): a filesystem
     // socket there is this app's alone, its directory being 0700.
@@ -268,6 +282,7 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
+  if (darwin::g_macos_ssv) trap::init_document_tracking();  // Apfelkern
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
   iokit::init();

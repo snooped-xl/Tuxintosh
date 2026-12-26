@@ -258,6 +258,17 @@ fn run_levels(
     patches: u32,
     instances: u32,
 ) -> Vec<Vec<f32>> {
+    run_window(c, le_words(factors), push, [0, 0], [patches, instances])
+}
+
+/// As `run_levels`, allowing exact non-word lengths and nonzero draw bases.
+fn run_window(
+    c: &Control,
+    factors: Vec<u8>,
+    push: (u32, u32, f32),
+    [patch_start, base_instance]: [u32; 2],
+    [patches, instances]: [u32; 2],
+) -> Vec<Vec<f32>> {
     let (edges, insides) = c.counts();
     let per = (edges + insides) as u32;
     let cc = *c;
@@ -267,7 +278,11 @@ fn run_levels(
         Ok(Box::new(move |fb: &mut FunctionBuilder<'_>| {
             let patch = global_id(fb, 0)?;
             let instance = global_id(fb, 1)?;
-            let (outer, inner) = levels(fb, &cc, &src, patch, instance)?;
+            let p = ku(fb, patch_start)?;
+            let i = ku(fb, base_instance)?;
+            let position = fb.binary(BinOp::IAdd, patch, p)?;
+            let index = fb.binary(BinOp::IAdd, instance, i)?;
+            let (outer, inner) = levels(fb, &cc, &src, position, index)?;
             let count = ku(fb, patches)?;
             let row = fb.binary(BinOp::IMul, instance, count)?;
             let row = fb.binary(BinOp::IAdd, row, patch)?;
@@ -283,8 +298,21 @@ fn run_levels(
     });
     let mut push_bytes = vec![0u8; c.push_offset as usize];
     push_bytes.extend((FACTORS + u64::from(push.0)).to_le_bytes());
-    push_bytes.extend(push.1.to_le_bytes());
-    push_bytes.extend(push.2.to_bits().to_le_bytes());
+    let second = if c.step == Step::Constant && c.scale_enabled {
+        u32::try_from(factors.len()).unwrap().checked_sub(push.0).unwrap()
+    } else {
+        push.1
+    };
+    push_bytes.extend(second.to_le_bytes());
+    let last = if per_instance(c.step) && !c.scale_enabled {
+        u32::try_from(factors.len())
+            .unwrap()
+            .checked_sub(push.0)
+            .unwrap()
+    } else {
+        push.2.to_bits()
+    };
+    push_bytes.extend(last.to_le_bytes());
     // No patch index buffer.
     push_bytes.extend(0u64.to_le_bytes());
     let res = Resources {
@@ -292,7 +320,7 @@ fn run_levels(
             Buffer {
                 slot: None,
                 address: Some(FACTORS),
-                bytes: le_words(factors),
+                bytes: factors,
             },
             Buffer {
                 slot: Some(out_slot()),
@@ -620,6 +648,113 @@ fn factors_at_an_even_byte_are_read_from_it() {
     }
 }
 
+/// The interpreter traps on out-of-buffer physical reads. Truncate the *backing* buffer
+/// too, so returning zero after an unchecked load cannot satisfy this test.
+#[test]
+fn exact_factor_windows_cull_partial_records_and_wrapped_products() {
+    for domain in [PatchDomain::Triangle, PatchDomain::Quad] {
+        let mut c = control(domain, Partition::Integer, 64);
+        c.push_offset = 24;
+        let (outer, inner) = c.counts();
+        let size = Control::factor_bytes(domain);
+        let live = h(4.0).to_le_bytes().repeat(outer + inner);
+        for step in [Step::PerInstance, Step::PerPatchAndPerInstance] {
+            c.step = step;
+            let check = |bytes: Vec<u8>, offset, stride, patch, instance, drawn| {
+                let got = run_window(&c, bytes, (offset, stride, 1.0), [patch, instance], [1, 1]);
+                let levels = if drawn { 4.0 } else { 0.0 };
+                assert_eq!(&got[0][..outer], vec![levels; outer],
+                           "{domain:?} {step:?} offset {offset} stride {stride} patch {patch} instance {instance}");
+            };
+            // Exact final half word, offset or stride two past a word. Broadcast is valid.
+            let mut shifted = vec![0, 0];
+            shifted.extend_from_slice(&live);
+            check(shifted.clone(), 2, 0, 0, u32::MAX, true);
+            check(shifted.clone(), 0, 2, 0, 1, true);
+            check(shifted[..shifted.len() - 1].to_vec(), 2, 0, 0, 1, false);
+            check(live.clone(), size, 0, 0, 0, false);
+            check(live.clone(), 0, 0x8000_0000, 0, 2, false);
+            if step == Step::PerPatchAndPerInstance {
+                check(live.clone(), 0, 0, 0x4000_0000, 0, false);
+                // Each product individually fits u64, their sum would be 2^64 + 2.
+                let p = match domain {
+                    PatchDomain::Triangle => 0x6000_0000,
+                    PatchDomain::Quad => 0x4000_0000,
+                };
+                check(shifted, 0, u32::MAX - 1, p, u32::MAX, false);
+                // Adjacent patches of a single draw are checked independently.
+                let got = run_window(&c, live.clone(), (0, 0, 1.0), [0, 0], [2, 1]);
+                assert_eq!(&got[0][..outer], vec![4.0; outer]);
+                assert_eq!(&got[1][..outer], vec![0.0; outer]);
+            }
+        }
+    }
+}
+
+/// The widening and cull sentinels are decided once, at setter time. Every
+/// nonzero finite positive half is a fixed point of the conversion.
+#[test]
+fn constant_scale_words_match_half_rounding_and_the_cull_boundary() {
+    use crate::pipeline::TessellationDescriptor;
+    let encode = |x| f32::from_bits(TessellationDescriptor::factor_scale_bits(x));
+    for code in 0..=u16::MAX {
+        let x = f16_bits_to_f32(code);
+        let want = match code {
+            1..=0x7bff => x,
+            0x7c00 => 4_294_967_296.0,
+            _ => 0.0,
+        };
+        assert_eq!(encode(x).to_bits(), want.to_bits(), "half {code:#06x}");
+    }
+    assert_eq!(encode(2.0005), 2.0);
+    assert_eq!(encode(2.0f32.powi(-25)), 0.0);
+    assert_eq!(encode(2.0f32.powi(-24)), 2.0f32.powi(-24));
+    assert_eq!(encode(65_520.0), encode(f32::INFINITY));
+    assert_eq!(encode(f32::from_bits(0x7f80_0001)), 0.0);
+}
+
+#[test]
+fn constant_scale_guard_rounds_before_clamping_and_checks_the_exact_record() {
+    use crate::pipeline::TessellationDescriptor;
+    for (domain, edges, n) in [(PatchDomain::Triangle, 3, 4), (PatchDomain::Quad, 4, 6)] {
+        let mut c = control(domain, Partition::Integer, 16);
+        c.step = Step::Constant;
+        c.scale_enabled = true;
+        c.push_offset = 24;
+        for (factor, input, expected) in [
+            (4.0, 0.0, 0.0),
+            (4.0, -1.0, 0.0),
+            (4.0, f32::NAN, 0.0),
+            (4.0, f32::NEG_INFINITY, 0.0),
+            (2.0f32.powi(-24), f32::INFINITY, 16.0),
+            (4.0, 2.0f32.powi(-30), 0.0),
+            (4.0, 2.0f32.powi(-15), 1.0),
+            (4.0, 2.0005, 8.0),
+            (0.5, 2.0, 1.0),
+            (17.0, 0.5, 9.0),
+            (5.0, 0.5, 3.0),
+            (0.0, 2.0, 0.0),
+        ] {
+            let mut bytes = vec![0x7e; 2];
+            bytes.extend(h(factor).to_le_bytes().repeat(n));
+            let scale = f32::from_bits(TessellationDescriptor::factor_scale_bits(input));
+            for short in [false, true] {
+                if short {
+                    bytes.pop();
+                }
+                let got = run_window(&c, bytes.clone(), (2, u32::MAX, scale), [9, 7], [2, 1]);
+                for levels in got {
+                    let want = if short { 0.0 } else { expected };
+                    assert_eq!(&levels[..edges], vec![want; edges], "{domain:?}: {input}, short {short}");
+                    if want != 0.0 {
+                        assert_eq!(levels, vec![want; n]);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The address form's push fields: the factors' address at the stage's offset, a `u64`; the
 /// stride and the scale where the stage reads them, or the control-point indices' address under
 /// a control-point index type; and the patch indices' address. Its push range is
@@ -643,13 +778,45 @@ fn the_address_form_pushes_the_addresses_and_what_it_reads() {
             Step::Constant,
             true,
             IndexType::None,
-            vec![factors, (F::TessellationFactorScale, 12), patches],
+            vec![
+                factors,
+                (F::TessellationFactorBytes, 8),
+                (F::TessellationFactorScale, 12),
+                patches,
+            ],
         ),
         (
             Step::PerInstance,
             false,
             IndexType::None,
-            vec![factors, (F::TessellationFactorInstanceStride, 8), patches],
+            vec![
+                factors,
+                (F::TessellationFactorInstanceStride, 8),
+                (F::TessellationFactorBytes, 12),
+                patches,
+            ],
+        ),
+        (
+            Step::PerPatchAndPerInstance,
+            false,
+            IndexType::None,
+            vec![
+                factors,
+                (F::TessellationFactorInstanceStride, 8),
+                (F::TessellationFactorBytes, 12),
+                patches,
+            ],
+        ),
+        (
+            Step::PerPatchAndPerInstance,
+            true,
+            IndexType::None,
+            vec![
+                factors,
+                (F::TessellationFactorInstanceStride, 8),
+                (F::TessellationFactorScale, 12),
+                patches,
+            ],
         ),
         (
             Step::PerPatch,

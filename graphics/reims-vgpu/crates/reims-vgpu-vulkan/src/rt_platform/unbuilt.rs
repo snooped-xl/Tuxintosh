@@ -134,8 +134,8 @@ pub enum Unbuilt {
     /// A reservation of resource indices of a type core never reserves (other than 0, 1 and 5).
     /// It reserves nothing.
     ResourceType,
-    /// A tessellation factor scale other than 1 (`setTessellationFactorScale:`), which rt has no
-    /// call of: its patch draws read the factors as the factor buffer holds them, unscaled.
+    /// Historical counter for skipped scale setters. Preserve its identity for old traces.
+    /// Current render encoders forward the value to the runtime.
     TessellationFactorScale,
 }
 

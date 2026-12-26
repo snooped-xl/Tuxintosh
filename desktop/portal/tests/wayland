@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Test two independent windows and an F6 handoff without a desktop or GPU.
+set -euo pipefail
+ulimit -c 0
+here=$(cd -- "$(dirname -- "$0")" && pwd -P)
+out=${1:-"$here/../../../build/metal/bin/linux-portal"}
+tmp=$(mktemp -d)
+trap 'rm -rf -- "$tmp"' EXIT
+protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
+bindings=()
+for feature in relative-pointer pointer-constraints xdg-decoration xdg-activation xdg-shell; do
+    case "$feature" in
+        xdg-shell) xml=stable/xdg-shell/xdg-shell.xml ;;
+        xdg-activation) xml=staging/xdg-activation/xdg-activation-v1.xml ;;
+        *) xml="unstable/$feature/$feature-unstable-v1.xml" ;;
+    esac
+    wayland-scanner client-header "$protocols/$xml" "$tmp/$feature-client.h"
+    wayland-scanner private-code "$protocols/$xml" "$tmp/$feature-client.c"
+    bindings+=("$tmp/$feature-client.c")
+done
+read -r -a flags <<<"$(pkg-config --cflags --libs wayland-client)"
+"${CC:-cc}" -O2 -Wall -Wextra -Wno-missing-field-initializers -I"$tmp" \
+    "$here/client.c" "${bindings[@]}" -o "$tmp/client" "${flags[@]}"
+timeout 20 python3 -IB "$here/synthetic.py" "$out/apfelkern-wayland" "$tmp/client"

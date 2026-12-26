@@ -1063,5 +1063,8 @@ bool scanout_read(uint32_t id) {
 // The host itself waits three seconds. On transport loss, the existing
 // IOSurface retirement path quarantines the pages instead of reusing them.
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}, 3500) == 0; }
+// Apfelkern: the host only queries ownership. A missed response leaves the
+// slot quarantined, so a later allocator can safely ask again.
+bool surface_retired(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id, 1}, 2) == 0; }
 
 }  // namespace idroid::gpu

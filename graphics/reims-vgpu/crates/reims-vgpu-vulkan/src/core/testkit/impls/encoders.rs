@@ -22,8 +22,8 @@
 //! - **Unbuilt**: an indirect `dispatchThreads`, command predication (`encodeStart*`), a stage-in
 //!   region read from a buffer, mesh draws, tile dispatches, a resolve texture, and the settings
 //!   rt keeps none of at other than Metal's default (a point size, the provoking vertex, an
-//!   attachment marked cleared, vertex amplification, a line width other than 1, a tessellation
-//!   factor scale other than 1, primitive restart or the viewport transform disabled); none or
+//!   attachment marked cleared, vertex amplification, a line width other than 1,
+//!   primitive restart or the viewport transform disabled); none or
 //!   more than 16 viewports or scissor rectangles, and a viewport with a field NaN or infinite
 //!   (but its x origin, which rt reads as 0 where it is NaN, its width with it).
 //! - **The compute encoder's own**: an execution of an indirect command buffer, which holds draws
@@ -808,7 +808,7 @@ pub(super) fn render_refusal(
         | RenderCmd::SetDepthResolveTexture { texture, .. }
         | RenderCmd::SetStencilResolveTexture { texture, .. } => unbuilt_unless(texture.is_none()),
         RenderCmd::SetLineWidth { line_width } => unbuilt_unless(line_width == 1.0),
-        RenderCmd::SetTessellationFactorScale { scale } => unbuilt_unless(scale == 1.0),
+        RenderCmd::SetTessellationFactorScale { .. } => None,
         RenderCmd::SetPrimitiveRestartEnabled { enabled, .. }
         | RenderCmd::SetViewportTransformEnabled { enabled } => unbuilt_unless(enabled),
         RenderCmd::SetVertexAmplificationCount { view_mappings } => {

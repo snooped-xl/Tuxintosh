@@ -45,7 +45,7 @@
 namespace idroid::loader {
 
 SharedCache g_cache;
-uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from LC_BUILD_VERSION
+uint32_t g_platform = 2;  // PLATFORM_IOS by default; updated from Mach-O version commands
 
 namespace {
 
@@ -1095,7 +1095,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (pread(fd, cmds, sizeofcmds, static_cast<off_t>(base) + macho::kHeaderSize) !=
       static_cast<ssize_t>(sizeofcmds)) { close(fd); return 8; }
   uint64_t mh = 0, entry = 0;
-  uint32_t platform = 2;
+  uint32_t platform = 0;
+  bool loads_dyld = false;
+  uint64_t stack_size = 0;
   const long host_page = sysconf(_SC_PAGESIZE);
   // dyld is linked at 0: slide it to a free range above the executable, as XNU does.
   uint64_t slide = 0, dyld_tramp = 0;
@@ -1121,6 +1123,13 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
     if (!size) { close(fd); return 8; }
     if (cmd == 0x32 /* LC_BUILD_VERSION */ && size >= 12) {
       platform = rd<uint32_t>(cmds + off + 8);
+    } else if (cmd == 0x24 /* LC_VERSION_MIN_MACOSX */ && size >= 16 && !platform) {
+      platform = 1;  // macOS targets before LC_BUILD_VERSION
+    } else if (cmd == 0xe /* LC_LOAD_DYLINKER */) {
+      if (size < 12) { close(fd); return 8; }
+      loads_dyld = true;
+    } else if (cmd == 0x80000028 /* LC_MAIN */ && size >= 24) {
+      stack_size = rd<uint64_t>(cmds + off + 16);
     }
 #ifdef __x86_64__
     // Apfelkern: x86_THREAD_STATE64 (flavor 4): rip after rax..r15.
@@ -1205,6 +1214,9 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   if (!mh) return 8;
   out->mh = mh;
   out->entry = entry;
+  out->loads_dyld = loads_dyld;
+  out->stack_size = stack_size;
+  if (!platform) platform = 2;  // PLATFORM_IOS default
   out->platform = platform;
   if (filetype == 2 && platform) g_platform = platform;
   const uint32_t dev = static_cast<uint32_t>(trap::volume_dev(host));
@@ -1212,6 +1224,12 @@ static int map_macho(const char* guest_path, uint32_t filetype, Image* out) {
   out->dev = dev;
   out->ino = st.st_ino;
   return 0;
+}
+
+bool executable_slice(int fd, uint64_t& base, uint64_t& length) {
+  struct stat st;
+  macho::Header header;
+  return image_header(fd, 2 /* MH_EXECUTE */, false, st, base, length, header) == 0;
 }
 
 int bad_arch(const char* host_path) {
@@ -1231,13 +1249,22 @@ int map_dylinker(const char* guest_path, Image* out) { return map_macho(guest_pa
 
 uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const char* const* argv,
                      const char* const* envp, uint64_t* stack_lo, uint64_t* stack_hi, uint32_t main_thread_port) {
-  // iOS: a 1 MiB main stack just below the shared region's neighbourhood; we take 8 MiB.
-  constexpr uint64_t kSize = 8 << 20;
   constexpr uint64_t kTop = 0x170000000ull;
-  uint64_t lo = kTop - kSize;
-  if (!vm::is_free(lo - vm::kPage, kSize + vm::kPage)) fatal("stack range taken");
-  vm::mark(lo - vm::kPage, kSize + vm::kPage, true);  // guard page stays PROT_NONE
-  if (mmap(reinterpret_cast<void*>(lo), kSize, PROT_READ | PROT_WRITE,
+  uint64_t size = 8 << 20;
+#ifdef __x86_64__
+  // Expand a Mac program's main stack for the linker's -stack_size.
+  // Keep at least the default for arguments and dyld. Bound before rounding
+  // (i386/vmparam.h: DFLSSIZ 8 MiB, MAXSSIZ 64 MiB) and retain the guard.
+  if (exe.platform == 1 && exe.stack_size > size) {
+    uint64_t requested = vm::round_up(std::min<uint64_t>(exe.stack_size, 64ull << 20));
+    if (vm::is_free(kTop - requested - vm::kPage, requested + vm::kPage))
+      size = requested;
+  }
+#endif
+  uint64_t lo = kTop - size;
+  if (!vm::is_free(lo - vm::kPage, size + vm::kPage)) fatal("stack range taken");
+  vm::mark(lo - vm::kPage, size + vm::kPage, true);  // guard page stays PROT_NONE
+  if (mmap(reinterpret_cast<void*>(lo), size, PROT_READ | PROT_WRITE,
            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED)
     fatal("stack: %s", strerror(errno));
   *stack_lo = lo;
@@ -1251,7 +1278,7 @@ uint64_t build_stack(const Image& exe, const char* guest_path, int argc, const c
   int napple = 0;
   snprintf(apple[napple++], 160, "ptr_munge=0x%llx", (unsigned long long)rnd[0]);
   snprintf(apple[napple++], 160, "main_stack=0x%llx,0x%llx,0x%llx,0x%llx",
-           (unsigned long long)kTop, (unsigned long long)kSize, (unsigned long long)lo, 0ull);
+           (unsigned long long)kTop, (unsigned long long)size, (unsigned long long)lo, 0ull);
   snprintf(apple[napple++], 160, "executable_file=0x%llx,0x%llx", (unsigned long long)exe.dev,
            (unsigned long long)exe.ino);
   snprintf(apple[napple++], 160, "dyld_file=0x%llx,0x%llx", (unsigned long long)g_cache.dev,

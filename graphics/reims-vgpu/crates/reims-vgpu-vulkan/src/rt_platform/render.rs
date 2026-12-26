@@ -85,7 +85,8 @@
 //!   buffers, textures, samplers and threadgroup memory, and the tile threadgroup memory length
 //!   (rt makes no state with such functions); and, each at Metal's default, a resolve texture of
 //!   nil, a line width of 1, primitive restart enabled, the viewport transform enabled, one vertex
-//!   amplification view and a tessellation factor scale of 1.
+//!   amplification view.
+//! - **Tessellation scale** is encoder state. Forward every setter, including a reset to one.
 //! - **The visibility result mode** is rt's: `Boolean` and `Counting` count the encoder's later
 //!   draws, to the next mode set, and rt's pass writes the count at the mode's offset of its
 //!   visibility result buffer as it ends; `Disabled`, at any offset, ends the count. Metal's
@@ -109,9 +110,7 @@
 //!   width other than 1, which is set nowhere, so the encoder's later lines draw 1 pixel wide: rt
 //!   keeps such a width but refuses each draw of lines under it (`Gap::Draw` of `LineWidth`),
 //!   which would draw them not at all. `tileWidth` and `tileHeight` answer 0, counted under
-//!   [`Unbuilt::RenderPass`]: rt's pass has no tiles. A tessellation factor scale other than 1
-//!   is counted under [`Unbuilt::TessellationFactorScale`]: rt has no call of it, and the
-//!   encoder's later patch draws read their factors unscaled.
+//!   [`Unbuilt::RenderPass`]: rt's pass has no tiles.
 //! - **Metal's refusals**, each encoding nothing, counted (`rt-refused-metal`): a draw with no
 //!   pipeline state set, or with nil set since; a value no Metal enumeration has (a primitive,
 //!   index or fill type, a cull mode, a winding, a depth clip mode, a store action, a visibility
@@ -623,10 +622,9 @@ impl RtRenderEncoder {
                 e.set_alpha_test_reference_value(reference_value);
             }
             RenderCmd::SetLineWidth { line_width } => unbuilt_unless(line_width == 1.0)?,
-            RenderCmd::SetTessellationFactorScale { scale } if scale != 1.0 => {
-                return Err(Stop::Unbuilt(Unbuilt::TessellationFactorScale));
+            RenderCmd::SetTessellationFactorScale { scale } => {
+                e.set_tessellation_factor_scale(scale);
             }
-            RenderCmd::SetTessellationFactorScale { .. } => {}
             RenderCmd::SetPrimitiveRestartEnabled { enabled, .. } => unbuilt_unless(enabled)?,
             RenderCmd::SetViewportTransformEnabled { enabled } => unbuilt_unless(enabled)?,
             RenderCmd::SetVertexAmplificationCount { view_mappings } => {
@@ -822,14 +820,25 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                    e.set_vertex_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                // Apfelkern: slots() checked both array lengths and the range end.
+                // Preserve the copy bookkeeping for each index, including nil.
+                let mut bind = |i: usize, index| -> Result<(), Stop> {
+                    let buffer = buffers[i];
+                    e.set_vertex_buffer(buffer.map(|b| b.rt()), offsets[i], index)?;
                     CopiedBuffers::bind(
                         &mut copied_buffers.vertex,
                         index,
-                        *buffer,
+                        buffer,
                         self.kept.copies(),
                     );
+                    Ok(())
+                };
+                if buffers.len() == 1 {
+                    bind(0, at.start)?;
+                } else {
+                    for (i, index) in at.enumerate() {
+                        bind(i, index)?;
+                    }
                 }
             }
             RenderCmd::SetVertexBuffersAttributeStrides {
@@ -861,14 +870,25 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                for ((buffer, &offset), index) in buffers.iter().zip(offsets).zip(at) {
-                    e.set_fragment_buffer(buffer.map(|b| b.rt()), offset, index)?;
+                // Apfelkern: slots() checked both array lengths and the range end.
+                // Preserve the copy bookkeeping for each index, including nil.
+                let mut bind = |i: usize, index| -> Result<(), Stop> {
+                    let buffer = buffers[i];
+                    e.set_fragment_buffer(buffer.map(|b| b.rt()), offsets[i], index)?;
                     CopiedBuffers::bind(
                         &mut copied_buffers.fragment,
                         index,
-                        *buffer,
+                        buffer,
                         self.kept.copies(),
                     );
+                    Ok(())
+                };
+                if buffers.len() == 1 {
+                    bind(0, at.start)?;
+                } else {
+                    for (i, index) in at.enumerate() {
+                        bind(i, index)?;
+                    }
                 }
             }
             RenderCmd::SetFragmentTexture { texture, index } => {
@@ -3129,11 +3149,11 @@ mod tests {
         assert_eq!(counted(unbuilt), unbuilt_before + 1);
         assert_eq!(counted(gap), gap_before);
         assert_eq!(counted(pass_unbuilt), pass_before + 2);
-        assert_eq!(counted(scale), scale_before + 1);
+        assert_eq!(counted(scale), scale_before);
         // Each command answers whether rt recorded it: refused where it stopped, each stop
         // counted above (the tile size's two are no commands'), recorded otherwise.
         let refused = answers.iter().filter(|a| !a.recorded()).count();
-        assert_eq!(refused, 9 + 1 + 1, "{answers:?}");
+        assert_eq!(refused, 9 + 1, "{answers:?}");
         let last = answers.len() - 1;
         assert_eq!(
             (answers[0], answers[1], answers[last - 1], answers[last]),

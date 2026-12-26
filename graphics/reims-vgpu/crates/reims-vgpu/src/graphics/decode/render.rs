@@ -197,6 +197,30 @@ fn resolve_resource<'a, P: Platform>(
     }
 }
 
+/// Apfelkern: a one-element array still reaches the same array command.
+/// Its tail was already validated before resolving any references. Keep
+/// the general case out of this path to avoid preparing two 16-slot lists.
+#[inline]
+fn send_buffers<'a, P: Platform>(
+    objs: &'a GraphicsDecoder<P>,
+    es: &Tail<'_, RgfxBufferBinding>,
+    (marks, stage, first): (&Marks, Stage, u64),
+    send: impl FnOnce(&[Option<&'a P::Buffer>], &[u64]) -> RaiseResult<()>,
+) -> RaiseResult<()> {
+    if es.len() == 1
+        && let Some(binding) = es.iter().next()
+    {
+        let buffer = refused::bind!(
+            marks,
+            Slot::new(stage, Bound::Buffer, first),
+            objs.get_buffer(binding.buffer_obj_id)
+        );
+        return send(&[buffer], &[binding.offset]);
+    }
+    let (buffers, offsets) = resolve_buffers(objs, es, (marks, stage, first))?;
+    send(buffers.as_slice(), offsets.as_slice())
+}
+
 /// Resolves a buffer-binding array of `stage`'s from slot `first` into its objects (nil for 0)
 /// and their offsets, in order: an object whose create the host refused is nil, and marks its
 /// slot in `marks` ([`refused`]).
@@ -1707,20 +1731,26 @@ pub(crate) fn decode_op<P: Platform>(
                 size_of::<RgfxOpSetVertexBuffers>(),
                 m.range_length as usize,
             )?;
-            let (buffers, offsets) =
-                resolve_buffers(objs, &es, (&pass.refused, Stage::Vertex, m.range_location))?;
-            enc.encode(
-                on,
-                RenderCmd::SetVertexBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
+            send_buffers(
+                objs,
+                &es,
+                (&pass.refused, Stage::Vertex, m.range_location),
+                |buffers, offsets| {
+                    enc.encode(
+                        on,
+                        RenderCmd::SetVertexBuffers {
+                            buffers,
+                            offsets,
+                            range: NsRange {
+                                location: m.range_location,
+                                length: m.range_length,
+                            },
+                        },
+                    )?
+                    .go_on();
+                    Ok(())
                 },
-            )?
-            .go_on();
+            )?;
         }
         RGFX_OP_RENDER_SET_FRAGMENT_BUFFERS => {
             let m: RgfxOpSetFragmentBuffers = body(tag, payload)?;
@@ -1730,23 +1760,26 @@ pub(crate) fn decode_op<P: Platform>(
                 size_of::<RgfxOpSetFragmentBuffers>(),
                 m.range_length as usize,
             )?;
-            let (buffers, offsets) = resolve_buffers(
+            send_buffers(
                 objs,
                 &es,
                 (&pass.refused, Stage::Fragment, m.range_location),
-            )?;
-            enc.encode(
-                on,
-                RenderCmd::SetFragmentBuffers {
-                    buffers: buffers.as_slice(),
-                    offsets: offsets.as_slice(),
-                    range: NsRange {
-                        location: m.range_location,
-                        length: m.range_length,
-                    },
+                |buffers, offsets| {
+                    enc.encode(
+                        on,
+                        RenderCmd::SetFragmentBuffers {
+                            buffers,
+                            offsets,
+                            range: NsRange {
+                                location: m.range_location,
+                                length: m.range_length,
+                            },
+                        },
+                    )?
+                    .go_on();
+                    Ok(())
                 },
-            )?
-            .go_on();
+            )?;
         }
         RGFX_OP_RENDER_SET_TILE_BUFFERS => {
             let m: RgfxOpSetTileBuffers = body(tag, payload)?;

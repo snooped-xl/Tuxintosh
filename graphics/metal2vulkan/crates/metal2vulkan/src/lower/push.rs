@@ -234,6 +234,7 @@ pub const fn shape(f: PushField) -> FieldShape {
         // A synthesized tessellation control stage's words: the scale is a `float`'s bits.
         PushField::TessellationFactorOffset
         | PushField::TessellationFactorInstanceStride
+        | PushField::TessellationFactorBytes
         | PushField::TessellationFactorScale
         | PushField::PatchIndexOffset
         | PushField::PatchIndexBound => FieldShape::U32,

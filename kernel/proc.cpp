@@ -3,7 +3,12 @@
 #include "arch/x86_64/memory_pressure.h"  // Apfelkern
 #include "script.h"  // Apfelkern
 #include "proc.h"
+#include "spawn_cwd.h"
+#include "app_exit_scope.h"  // Apfelkern: lab-only primary lifecycle diagnostics
 #include "proc_activity.h"  // Apfelkern
+#ifdef __x86_64__
+#include "halt_protocol.h"  // Apfelkern
+#endif
 #include "arch/x86_64/host_pid.h"  // Apfelkern
 
 #include "battery.h"
@@ -113,9 +118,14 @@ struct Proc {
   int32_t status;
   int32_t suspend_count;          // > 0: held before entering guest code
   std::atomic<uint32_t> suspend_seq;
+  // Set only on image entry. A plain fork inherits no app classification.
+  uint8_t app_role, service_role;
+  bool app_on_exit, app_terminal;
+  uint32_t app_image;
   Activity activity;              // Apfelkern: per-process, reset on spawn/fork
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
+  uint64_t self_kill;             // Apfelkern: outstanding self-KILL token, under table lock
   char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -154,6 +164,8 @@ struct Table {
   // Apfelkern: share one notification sample across all the guest's processes.
   std::atomic<uint64_t> next_pressure_ns;
   std::atomic<uint32_t> pressure_notice;
+  shm::Lock pressure_lock;  // Apfelkern: history and publication only
+  pressure::SwapHistory pressure_history;
   std::atomic<int32_t> will_shutdown;  // Apfelkern: the IOPM shutdown latch for this boot
   bool subreaper;  // Apfelkern: true only for a verified PID 1 host reaper.
   bool terminal_reboot;  // Apfelkern: set only after an accepted reboot, under the table lock.
@@ -163,6 +175,10 @@ struct Table {
   struct Reaped { int32_t pid; uint32_t execs, forks; int32_t status; };
   uint32_t reap_count;
   Reaped reaped[kMaxProcs];
+  bool app_trace, service_trace;
+  uint32_t service_serial, join_serial;
+  uint64_t kill_serial;  // Apfelkern: independent of optional event tracing
+  uint32_t app_serial, app_epoch, app_phase;
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
 
@@ -170,6 +186,201 @@ Table* g;
 int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
+
+// Apfelkern: private opt-in lab only. Keep the process table unlocked during every log write.
+struct AppEvent {
+  uint64_t born = 0, at = 0;
+  int32_t pid = 0, source = 0, guest_status = -1;
+  uint32_t image = 0, epoch = 0, phase = 0, serial = 0, activity = 0;
+  uint8_t role = 0, sender_role = 0;
+  bool service = false;
+  bool will = false, called = false;
+};
+uint64_t app_now() {
+  timespec t{};
+  clock_gettime(CLOCK_MONOTONIC, &t);
+  return uint64_t(t.tv_sec) * 1000000000ull + uint64_t(t.tv_nsec);
+}
+// All non-atomic subject fields are captured under g->lock. Process slot reuse
+// cannot redirect a send-completion record, or inherit the prior image's class.
+AppEvent app_event(const Proc* p, bool service = false) {
+  AppEvent e;
+  if (!g->app_trace || (service ? (!g->service_trace || (p && p->app_role)) : (p && !p->app_role)))
+    return e;
+  e.service = service;
+  if (service) e.sender_role = self().service_role;
+  e.at = app_now();
+  e.serial = service ? ++g->service_serial : ++g->app_serial;
+  e.source = self().pid;
+  e.epoch = g->app_epoch;
+  e.phase = g->app_phase;
+  e.will = g->will_shutdown.load(std::memory_order_relaxed) != 0;
+  if (p) {
+    e.pid = p->pid;
+    e.born = p->start_abstime;
+    e.image = p->app_image;
+    e.role = service ? p->service_role : p->app_role;
+    e.called = p->app_on_exit;
+    if (e.called) e.guest_status = p->status;
+    e.activity = (p->activity.options & Activity::Track ? 1u : 0u) |
+                 (p->activity.local ? 2u : 0u) | (p->activity.external ? 4u : 0u) |
+                 (p->activity.terminating ? 8u : 0u);
+  }
+  return e;
+}
+AppEvent app_terminal(Proc& p) {
+  if (!g->app_trace || (!p.app_role && !g->service_trace) || p.app_terminal) return {};
+  p.app_terminal = true;
+  return app_event(&p, !p.app_role);
+}
+
+// Apfelkern: only numeric categories leave the kernel, never image paths.
+// Classify once on entry under the table lock. A fork with no exec stays 0.
+uint8_t service_class(int32_t pid, std::string_view path) {
+  if (pid == 1 && path == "/sbin/launchd") return 6;
+  if (path.find(".xpc/") != path.npos) return 3;
+  if (path.find(".appex/") != path.npos) return 4;
+  if (path.find(".app/") != path.npos) return 2;
+  if (path.starts_with("/usr/") || path.starts_with("/System/") ||
+      path.starts_with("/sbin/")) return 1;
+  return 5;
+}
+
+void service_log(const AppEvent& e, const char* event, int route, int sig, int rc,
+                 int st, uint32_t attempt) {
+  if (e.serial == 2049) {
+    logf("ikernel: service_exit_v1 overflow");
+    return;
+  }
+  logf("ikernel: service_exit_v1 event=%s seq=%u ns=%llu epoch=%u phase=%u will=%d source=%d "
+       "sender=%u target=%d born=%llu image=%u class=%u activity=%u on_exit=%d "
+       "route=%d signal=%d rc=%d attempt=%u host_signal=%d exitcode=%d",
+       event, e.serial, (unsigned long long)e.at, e.epoch, e.phase, int(e.will), e.source,
+       unsigned(e.sender_role), e.pid, (unsigned long long)e.born, e.image, unsigned(e.role),
+       e.activity, int(e.called), route, sig, rc, attempt,
+       st >= 0 && WIFSIGNALED(st) ? WTERMSIG(st) : 0,
+       st >= 0 && WIFEXITED(st) ? WEXITSTATUS(st) : -1);
+}
+void app_log(const AppEvent& e, const char* event, int route = 0, int sig = 0, int rc = 0,
+             int st = -1, uint32_t attempt = 0) {
+  if (!e.serial || e.serial > 2049) return;
+  const int saved = errno;
+  if (e.service) {
+    service_log(e, event, route, sig, rc, st, attempt);
+  } else if (e.serial == 2049) {
+    logf("ikernel: app_exit_v1 overflow");
+  } else {
+    const bool signaled = st >= 0 && WIFSIGNALED(st);
+    const bool exited = st >= 0 && WIFEXITED(st);
+    logf("ikernel: app_exit_v1 event=%s seq=%u ns=%llu epoch=%u phase=%u will=%d source=%d "
+         "target=%d born=%llu image=%u role=%u activity=%u on_exit=%d guest_status=%d "
+         "route=%d signal=%d rc=%d attempt=%u signaled=%d host_signal=%d exited=%d exitcode=%d",
+         event, e.serial, (unsigned long long)e.at, e.epoch, e.phase, int(e.will), e.source,
+         e.pid, (unsigned long long)e.born, e.image, unsigned(e.role), e.activity,
+         int(e.called), e.guest_status, route, sig, rc, attempt, int(signaled),
+         signaled ? WTERMSIG(st) : 0, int(exited), exited ? WEXITSTATUS(st) : -1);
+  }
+  errno = saved;
+}
+void service_boundary(const char* event) {
+  if (!g->service_trace) return;
+  AppEvent e;
+  {
+    shm::Hold h(g->lock);
+    e = app_event(nullptr, true);
+  }
+  app_log(e, event);
+}
+
+AppEvent app_target(int32_t pid, pid_t host, int sig, bool service_only = false) {
+  if (service_only && !g->service_trace) return {};
+  if (!g->app_trace || (sig != SIGTERM && sig != SIGKILL)) return {};
+  shm::Hold h(g->lock);
+  for (const auto& p : g->procs)
+    if (p.used && !p.exited && p.pid == pid && p.host_pid == host)
+      return app_event(&p, service_only || !p.app_role);
+  return {};
+}
+void app_result(AppEvent e, int route, int sig, int rc) {
+  if (!e.serial) return;
+  const uint32_t attempt = e.serial;
+  {
+    shm::Hold h(g->lock);
+    e.serial = e.service ? ++g->service_serial : ++g->app_serial;
+    e.at = app_now();
+    e.epoch = g->app_epoch;
+    e.phase = g->app_phase;
+    e.will = g->will_shutdown.load(std::memory_order_relaxed) != 0;
+  }
+  app_log(e, "result", route, sig, rc, -1, attempt);
+}
+
+// Apfelkern: an on_exit notification precedes the actual Linux exit. Keep
+// already announced app images observable until an eligible parent has a
+// terminal status. Never notify the guest or release any resources here.
+bool app_pending(const Proc& p) {
+  return g->app_trace && p.used && p.exited && p.ppid == self().pid && p.app_role &&
+         p.app_on_exit && !p.app_terminal && p.host_pid > 1 &&
+         !p.host_identity.error && p.host_identity.inode;
+}
+
+// Only the verified Linux child may supply evidence. Both the transient
+// handle and its fork guard go out of scope before reacquiring g->lock.
+bool read_verified_child(pid_t host, const apfelkern::host_pid::Identity& expected, siginfo_t& si,
+                         bool retry_interrupts = true) {
+  namespace hp = apfelkern::host_pid;
+  if (hp::mode != hp::Mode::Verified || expected.error || !expected.inode ||
+      host <= 1 || host == getpid()) return false;
+  hp::Guard guard;
+  hp::Handle file(host);
+  hp::Identity observed{};
+  if (file.fd < 0 || file.inspect(observed, false) || observed.inode != expected.inode ||
+      observed.device != expected.device) return false;
+  long result;
+  do {
+    si = {};
+    result = syscall(SYS_waitid, hp::pidfd_wait, file.fd, &si,
+                     WEXITED | WNOHANG | WNOWAIT, nullptr);
+  } while (retry_interrupts && result < 0 && errno == EINTR);
+  return result == 0 && (!si.si_pid || (si.si_pid == host &&
+      (si.si_code == CLD_EXITED || si.si_code == CLD_KILLED || si.si_code == CLD_DUMPED)));
+}
+
+// Return true only if a verified child is still running. A concurrent wait
+// can collect it at any point and wins if it records its evidence first.
+bool app_observe_ended(int slot, int32_t pid, pid_t host) {
+  apfelkern::host_pid::Identity expected{};
+  uint64_t born;
+  uint32_t image;
+  uint8_t role;
+  {
+    shm::Hold h(g->lock);
+    const Proc& p = g->procs[slot];
+    if (!app_pending(p) || p.pid != pid || p.host_pid != host) return false;
+    expected = p.host_identity;
+    born = p.start_abstime;
+    image = p.app_image;
+    role = p.app_role;
+  }
+  siginfo_t si{};
+  if (!read_verified_child(host, expected, si)) return false;
+  AppEvent observed;
+  {
+    shm::Hold h(g->lock);
+    Proc& p = g->procs[slot];
+    if (!app_pending(p) || p.pid != pid || p.host_pid != host ||
+        p.start_abstime != born || p.app_image != image || p.app_role != role ||
+        p.host_identity.inode != expected.inode || p.host_identity.device != expected.device)
+      return false;
+    if (!si.si_pid) return true;
+    observed = app_terminal(p);
+  }
+  const int status = si.si_code == CLD_EXITED ? (si.si_status & 255) << 8 :
+                     (si.si_status & 127) | (si.si_code == CLD_DUMPED ? 128 : 0);
+  app_log(observed, "poll", 0, 0, 0, status);
+  return false;
+}
+
 
 // Apfelkern: the first observation of an exit transfers direct children,
 // including unreaped zombies, to launchd. Called under the table lock both
@@ -225,6 +436,7 @@ void note_exec() {
   {
     shm::Hold h(g->lock);
     self().execs++;
+    self().self_kill = 0;  // Apfelkern: a new image never joins its predecessor
   }
   shm::wake_all(&g->events);
 }
@@ -356,6 +568,15 @@ void init_first(int32_t pid) {
   // Linux otherwise adopts them into a host ancestor outside this table.
   g->subreaper = false;
   g->terminal_reboot = false;
+  g->app_phase = g->app_epoch = g->app_serial = 0;
+  const char* opt_in = getenv("APFELKERN_OSLAB_APP_EXIT");
+  g->app_trace = pid == 1 && opt_in && !strcmp(opt_in, "1") &&
+                 !strcmp(path::root(), "/mac") && !strcmp(path::shm_dir(), "/scratch/.ikernel-shm") &&
+                 !access("/mac/Library/oslab-case", F_OK);
+  const char* service_opt = getenv("APFELKERN_OSLAB_SERVICE_EXIT");
+  g->service_serial = g->join_serial = 0;
+  g->kill_serial = 0;
+  g->service_trace = g->app_trace && service_opt && !strcmp(service_opt, "1");
 #ifdef __x86_64__
   if (pid == 1) {
     g->subreaper = prctl(PR_SET_CHILD_SUBREAPER, 1L, 0L, 0L, 0L) == 0;
@@ -365,6 +586,7 @@ void init_first(int32_t pid) {
 #endif
   g->next_pressure_ns = 0;  // Apfelkern
   g->pressure_notice = pressure::kNormal;
+  g->pressure_history.native = pressure::kNormal;  // Apfelkern: separate native hysteresis
   g->will_shutdown = 0;  // Apfelkern
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
@@ -384,6 +606,34 @@ void init_first(int32_t pid) {
   p.asid = 100000;
   p.start_abstime = commpage::absolute_time();
   g_self = 0;
+  app_exit_phase(0);
+  service_boundary("begin");
+}
+
+// Apfelkern: an observed monitor transition is not a successful quit.
+void app_exit_phase(int phase) {
+  if (!g || !g->app_trace) return;
+  AppEvent e;
+  {
+    shm::Hold h(g->lock);
+    if (phase == 5 && g->app_phase == 5) return;
+    if (phase == 2 || phase == 5) ++g->app_epoch;
+    g->app_phase = phase;
+    e = app_event(nullptr);
+  }
+  app_log(e, "phase");
+}
+
+// A sequence fence precedes the attempt, including failed Confirm calls.
+// Do not change epoch or phase until the real transition succeeds.
+void app_exit_fence() {
+  if (!g || !g->app_trace) return;
+  AppEvent fence;
+  {
+    shm::Hold h(g->lock);
+    fence = app_event(nullptr);
+  }
+  app_log(fence, "preconfirm");
 }
 
 int32_t self_pid() { return self().pid; }
@@ -446,8 +696,26 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
       snprintf(path_buf, sizeof path_buf, "%s", apfelkern::disk::helper);
   }
   snprintf(g_exe_path, 1024, "%s", path_buf);
+#ifdef __x86_64__
+  apfelkern::halt::protocol.image(self_pid(), path_buf, argc, argv);  // Apfelkern
+#endif
   snprintf(self().path, sizeof self().path, "%s", path_buf);
   set_comm(self(), path_buf);
+  if (g->app_trace) {
+    AppEvent old, image;
+    {
+      shm::Hold h(g->lock);
+      Proc& p = self();
+      old = app_event(&p);
+      p.app_role = exit_trace::classify(path_buf);
+      if (g->service_trace) p.service_role = service_class(p.pid, path_buf);
+      p.app_image = p.execs;
+      p.app_on_exit = p.app_terminal = false;
+      image = app_event(&p);
+    }
+    app_log(old, "replaced");
+    app_log(image, "image");
+  }
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
@@ -525,7 +793,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   loader::Image dyld;
   // Apfelkern: a static program starts at its own entry point, with argc at the stack pointer
   // (build_stack puts the program's header under it, for dyld).
-  const bool is_static = exe.entry != 0;
+  // Older dynamic programs also have an LC_UNIXTHREAD entry. Only dyld can
+  // enter those after binding their imports and running their initializers.
+  const bool is_static = exe.entry != 0 && !exe.loads_dyld;
   if (is_static) {
     dyld.entry = exe.entry;
     sp += 8;
@@ -567,9 +837,12 @@ void on_exit(int status) {
   if (!g) return;
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
+  AppEvent announced;
   {
     shm::Hold h(g->lock);
     self().status = status;
+    if (g->app_trace) self().app_on_exit = true;
+    announced = app_event(&self());
     // Apfelkern: an unobserved, abruptly terminated parent has already
     // lost its host children. Notify the process that can actually wait.
     if (g->subreaper && self().ppid > 1 && ::getppid() == g->procs[0].host_pid)
@@ -581,6 +854,7 @@ void on_exit(int status) {
     }
   }
   shm::wake_all(&g->events);
+  app_log(announced, "on_exit");
   torch::on_process_exit();
   ipc::task_destroy(self().task, self().pid);
   shm::Hold h(g->lock);
@@ -600,19 +874,34 @@ void on_exit(int status) {
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
 // Apfelkern: independent of memorystatus_level and the existing low-memory
-// policy. Called only by subscribers, without any process or kevent lock.
+// policy. Used by subscribers and pressure queries outside the kevent lock.
 // At most one reader per second per boot. A terminated sampler cannot strand
 // the other processes behind a lock.
 uint32_t pressure_notice(uint64_t now_ns) {
   if (!g) return pressure::kNormal;
   uint64_t next = g->next_pressure_ns.load(std::memory_order_relaxed);
   if (now_ns >= next && g->next_pressure_ns.compare_exchange_strong(next, now_ns + 1000000000ull)) {
-    uint32_t prior = g->pressure_notice.load();
-    uint32_t current = pressure::sample(prior);
-    if (current != prior) g->pressure_notice.store(current);
+    // Apfelkern: pressure edges are advisory. The existing timer remains
+    // the sole sampler. A delayed read never overwrites a later decision.
+    pressure::SwapSample input{};
+    const auto headroom = pressure::observe(&input);
+    input.roomy &= headroom.valid && headroom.recovering && !headroom.warning;
+    shm::Hold h(g->pressure_lock);
+    auto& history = g->pressure_history;
+    if (now_ns <= history.stamp) return g->pressure_notice.load();
+    history.native = headroom.observed_state(history, now_ns);
+    const uint32_t current = pressure::effective(history.advance(now_ns, input), history.native);
+    if (current != g->pressure_notice.load()) g->pressure_notice.store(current);
     return current;
   }
   return g->pressure_notice.load();
+}
+
+// Apfelkern: a client may query the level immediately inside its callback,
+// or poll it without installing a listener. Reuse the same per-boot sampler
+// in either case and preserve the existing critical host signal.
+int32_t dispatch_pressure_level() {
+  return static_cast<int32_t>(pressure_notice(app_now()));
 }
 
 bool host_mem_available_bytes(uint64_t* out) {
@@ -715,13 +1004,21 @@ void shed_under_pressure() {
   if (pct >= 12) return;
   const bool severe = pct < 6;
 
+  // Apfelkern: only launchd uses this list. Keep one small process-local
+  // snapshot instead of 134 KiB of path buffers in every thread's TLS.
+  // Serialize the cooldown table too if two slow sweeps overlap.
+  static std::atomic_flag sweeping = ATOMIC_FLAG_INIT;
+  if (sweeping.test_and_set(std::memory_order_acquire)) return;
+  struct ReleaseSweep {
+    ~ReleaseSweep() { sweeping.clear(std::memory_order_release); }
+  } release_sweep;
   struct Victim {
-    int32_t pid;
-    int32_t host;
-    int tier;
-    char path[256];
+    uint64_t birth;
+    uint32_t image;
+    int32_t pid, host;
+    int slot, tier;
   };
-  static thread_local Victim victims[kMaxProcs];
+  static Victim victims[kMaxProcs];
   int n = 0;
   {
     shm::Hold h(g->lock);
@@ -737,11 +1034,8 @@ void shed_under_pressure() {
         tier = 1;  // a non-core system daemon binary, never an app or protected daemon
       else
         continue;
-      victims[n].pid = p.pid;
-      victims[n].host = p.host_pid;
-      victims[n].tier = tier;
-      snprintf(victims[n].path, sizeof victims[n].path, "%s", p.path);
-      ++n;
+      victims[n++] = {p.start_abstime, p.execs, p.pid, p.host_pid,
+                      static_cast<int>(&p - g->procs), tier};
     }
   }
   // A batch a tick, lowest tier first. Shed processes come back (chronod respawns a shed
@@ -759,8 +1053,24 @@ void shed_under_pressure() {
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
+      // Apfelkern: the snapshot is advisory. A service can exit, exec
+      // or be reaped between selection and delivery. Recheck its image
+      // under the table lock and use the established host PID binding.
+      const auto& selected = victims[i];
+      apfelkern::host_pid::Identity identity;
+      char path[sizeof(Proc::path)];
+      {
+        shm::Hold h(g->lock);
+        const Proc& p = g->procs[selected.slot];
+        if (!p.used || p.exited || p.pid != selected.pid || p.host_pid != selected.host ||
+            p.start_abstime != selected.birth || p.execs != selected.image)
+          continue;
+        identity = p.host_identity;
+        memcpy(path, p.path, sizeof path);
+        path[sizeof path - 1] = 0;
+      }
       uint64_t vh = 1469598103934665603ull;
-      for (const char* s = victims[i].path; *s; ++s) {
+      for (const char* s = path; *s; ++s) {
         vh ^= static_cast<uint8_t>(*s);
         vh *= 1099511628211ull;
       }
@@ -776,14 +1086,18 @@ void shed_under_pressure() {
           free_slot = j;
       }
       if (recent) continue;
-      if (::kill(victims[i].host, SIGKILL) != 0) continue;
+      const AppEvent victim = app_target(victims[i].pid, victims[i].host, SIGKILL);
+      app_log(victim, "send", 4, SIGKILL);
+      const int sent_error = apfelkern::host_pid::send(selected.host, identity, SIGKILL, false);
+      app_result(victim, 4, SIGKILL, sent_error);
+      if (sent_error) continue;
       ++killed;
       if (free_slot >= 0) {
         shed[free_slot].hash = vh;
         shed[free_slot].at_ns = now;
       }
       logf("ikernel: jetsam: pid %d (%s, host %d) shed at memory level %d (available %ld of %ld kB)",
-           victims[i].pid, victims[i].path, victims[i].host, g->mem_level.load(), avail_kb, total_kb);
+           selected.pid, path, selected.host, g->mem_level.load(), avail_kb, total_kb);
     }
   }
 }
@@ -798,7 +1112,8 @@ void shed_under_pressure() {
 bool poll_children() {
   struct Child { int slot; pid_t host; int32_t pid; };
   static thread_local Child kids[kMaxProcs];
-  int n = 0;
+  // The two disjoint sets share the existing buffer, one entry per slot.
+  int n = 0, app_begin = kMaxProcs;
   {
     shm::Hold h(g->lock);
     // Apfelkern: a process can be killed externally before any observer
@@ -822,7 +1137,11 @@ bool poll_children() {
     }
     for (int k = 0; k < kMaxProcs; ++k) {
       Proc& p = g->procs[k];
-      if (!p.used || p.exited || p.ppid != self().pid || p.host_pid <= 0) continue;
+      if (!p.used || p.ppid != self().pid || p.host_pid <= 0) continue;
+      if (p.exited) {
+        if (app_pending(p)) kids[--app_begin] = {k, p.host_pid, p.pid};
+        continue;
+      }
       kids[n++] = {k, p.host_pid, p.pid};
     }
   }
@@ -835,6 +1154,7 @@ bool poll_children() {
       continue;
     }
     int task = -1;
+    AppEvent observed;
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[kids[i].slot];
@@ -843,14 +1163,24 @@ bool poll_children() {
       // exits are reported by the process itself).
       logf("ikernel: pid %d (%s, host %d) ended without notice: %s %d", p.pid, p.path, kids[i].host,
            si.si_code == CLD_EXITED ? "exit status" : "host signal", si.si_status);
+      observed = app_terminal(p);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       mark_exited(p);
       __atomic_fetch_add(&self().child_exits, 1, __ATOMIC_RELEASE);  // Apfelkern
       task = take_task(p);
     }
+    const int host_status = si.si_code == CLD_EXITED ? (si.si_status & 255) << 8 :
+                            (si.si_status & 127) | (si.si_code == CLD_DUMPED ? 128 : 0);
+    app_log(observed, "poll", 0, 0, 0, host_status);
     if (task >= 0) ipc::task_destroy(task, kids[i].pid);
     torch::release_process(static_cast<int32_t>(kids[i].host));
     shm::wake_all(&g->events);
+  }
+  if (app_begin < kMaxProcs) {
+    const int saved = errno;
+    for (int i = app_begin; i < kMaxProcs; ++i)
+      if (app_observe_ended(kids[i].slot, kids[i].pid, kids[i].host)) running = true;
+    errno = saved;
   }
   if (self().pid == 1) shed_under_pressure();
   return running;
@@ -859,9 +1189,14 @@ bool poll_children() {
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
+  spawn_cwd::Plan files;
+  if (a[2]) {
+    const auto* desc = reinterpret_cast<const uint64_t*>(a[2]);
+    if (int e = files.prepare(desc[3], desc[2])) return trap::Sys::fail(e);
+  }
   char hpath[path::kMax];
   const char* gpath = reinterpret_cast<const char*>(a[1]);
-  if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+  if (int e = path::resolve(gpath, true, hpath, nullptr, files.base())) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
   if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Apfelkern
   // Apfelkern: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
@@ -872,7 +1207,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (r != 1) return trap::Sys::fail(r);
     script_path = gpath;
     gpath = script_line.word[0];
-    if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
+    if (int e = path::resolve(gpath, true, hpath, nullptr, files.base())) return trap::Sys::fail(e);
     if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
     if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);
     apfelkern::ScriptLine nested;
@@ -880,7 +1215,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
 
   short flags = 0;
-  uint64_t fa = 0, pa = 0;
+  uint64_t pa = 0;
   uint32_t sigdefault = 0;
   uint32_t sigmask = 0;
   int32_t spawn_pgroup = 0;
@@ -891,7 +1226,6 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   if (a[2]) {
     const uint64_t* desc = reinterpret_cast<const uint64_t*>(a[2]);
     uint64_t attr = desc[1];
-    fa = desc[3];
     pa = desc[5];
     if (desc[6] >= 8 && desc[7] && !identity::mac()) {
       // _posix_spawn_mac_policy_extensions: {alloc, count, {policy name[128], data, length}...}.
@@ -1101,7 +1435,10 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (pr.err) {
         int32_t want_pgid = spawn_pgroup ? spawn_pgroup : pid;
         if (proc::pgid_of(pid) != want_pgid) {
-          ::kill(host, SIGKILL);
+          const AppEvent failed = app_target(pid, host, SIGKILL, true);
+          app_log(failed, "send", 6, SIGKILL);
+          const int rc = ::kill(host, SIGKILL);
+          app_result(failed, 6, SIGKILL, rc == 0 ? 0 : errno);
           int st = 0;
           while (waitpid(host, &st, 0) < 0 && errno == EINTR) {}
           discard_child(pslot, slot, pid, host);
@@ -1139,22 +1476,18 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   // File actions.
   bool keep[1025] = {};
-  if (fa) {
-    int count;
-    memcpy(&count, reinterpret_cast<uint8_t*>(fa) + 4, 4);
-    for (int i = 0; i < count && i < 256; ++i) {
-      const uint8_t* act = reinterpret_cast<const uint8_t*>(fa) + 8 + i * 1040;
-      int type, fd;
-      memcpy(&type, act, 4);
-      memcpy(&fd, act + 4, 4);
+  if (files.count) {
+    for (int i = 0; i < files.count; ++i) {
+      const auto& action = files.actions[i];
+      const int type = action.type, fd = action.fd;
       // Apfelkern: a private queue is not a guest descriptor. Ignore such
       // actions before changing keep/close-on-exec state or opening any file.
       // Read a DUP2 destination only once, including for an exec in place.
-      int target = fd;
-      if (type == 2) memcpy(&target, act + 8, 4);
+      const int target = type == 2 ? action.argument() : fd;
       if (type >= 0 && type <= 3 && (apfelkern::activation::internal(fd) ||
           (type == 2 && apfelkern::activation::internal(target)))) continue;
-      if (target >= 0 && target < 1024 && type != 1) keep[target] = true;
+      // CHDIR has no fd. FCHDIR consumes a descriptor, but does not inherit it.
+      if (target >= 0 && target < 1024 && (type == 0 || type == 2 || type == 3)) keep[target] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
       // descriptor an action closes or replaces is no longer the socket it held back.
       if (type == 1) {
@@ -1166,12 +1499,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       if (type >= 0 && type <= 3) apfelkern::cloexec::note(target, false);
       switch (type) {
         case 0: {  // OPEN
-          int oflag;
+          const int oflag = action.argument();
           uint16_t mode;
-          memcpy(&oflag, act + 8, 4);
-          memcpy(&mode, act + 12, 2);
+          memcpy(&mode, action.data + 4, 2);
           char hp[path::kMax];
-          const char* gpth = reinterpret_cast<const char*>(act + 14);
+          const char* gpth = action.path_arg();
           if (path::resolve(gpth, !(oflag & (d::O_NOFOLLOW_ | d::O_SYMLINK_)), hp) == 0) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
@@ -1205,11 +1537,27 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           break;
         }
         case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
-        case 5: path::chdir(reinterpret_cast<const char*>(act + 8)); break;  // CHDIR
+        case 5: case 6: {  // CHDIR, FCHDIR
+          char dir[path::kMax];
+          int e = type == 6 ? spawn_cwd::from_fd(fd, dir) : 0;
+          if (!e) e = path::chdir(type == 6 ? dir : action.path_arg());
+          if (!e && setexec) path::thread_cwd_clear();
+          const char* expected = files.changes.before(i + 1);
+          if (!e && (!expected || strcmp(path::cwd(), expected) != 0)) e = d::ENOENT_;
+          // An entry may have been removed after validation. Do not start
+          // the requested helper in the wrong directory in that case.
+          if (e) {
+            if (setexec) return finish(trap::Sys::fail(e));
+            on_exit(127 << 8);
+            _exit(127);
+          }
+          break;
+        }
         default: ILOG(kMissing, "posix_spawn file action %d", type); break;
       }
     }
   }
+  files.release();  // exec_image never unwinds this frame.
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
       if (!keep[fd] && fd != kLogFd && !apfelkern::activation::internal(fd)) {  // Apfelkern
@@ -1350,7 +1698,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   threads::reset_after_fork();
   kevent::reset_after_fork();
   gpu::reset_after_fork();
-  iosurface::reset_after_fork();
+  iosurface::reset_after_fork(false);  // Apfelkern: exec, unchanged process
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
@@ -1707,20 +2055,30 @@ void reap_auto_reaped_children() {
     pid_t r = waitpid(-1, &st, WNOHANG);
     if (r <= 0) break;
     int32_t out_pid = 0;
-    int reap_task = -1;
+    int reap_task = -1, surface_task = -1;  // Apfelkern
+    AppEvent observed;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          observed = app_terminal(*p);
           record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
+          surface_task = p->task;
           reap_task = take_task(*p);
         }
       }
     }
+    app_log(observed, "autoreap", 0, 0, 0, st);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    // Apfelkern: ordinary exit already retired IPC. This is the first point
+    // where no thread of the old image can still be initializing a surface.
+    if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
+      torch::release_process(static_cast<int32_t>(r));
+    }
   }
 }
 
@@ -1737,6 +2095,7 @@ void finish_reboot() {
     if (g->terminal_reboot) return;
     g->terminal_reboot = true;
   }
+  app_exit_phase(6);
   // Enumerate only this kernel's children, by the identity captured
   // at their creation. A descendant must first be adopted by PID 1.
   struct Target { int32_t pid; pid_t host; hp::Identity identity; };
@@ -1773,7 +2132,11 @@ void finish_reboot() {
     }
     for (int i = 0; i < count; ++i) {
       const auto& t = candidates[i];
-      const int rc = hp::end_child(t.host, t.identity, hard ? SIGKILL : SIGTERM);
+      const int sig = hard ? SIGKILL : SIGTERM;
+      const AppEvent last = app_target(t.pid, t.host, sig);
+      app_log(last, "send", 3, sig);
+      const int rc = hp::end_child(t.host, t.identity, sig);
+      app_result(last, 3, sig, rc);
       if (rc == ECHILD) continue;  // Still has another parent. Retry after adoption.
       if (!rc) ++messages[hard];
       else if (rc != ESRCH) ++errors;
@@ -1785,6 +2148,7 @@ void finish_reboot() {
   }
   logf("ikernel: terminal guest cleanup term=%u kill=%u errors=%u unresolved=%u drained=%d",
        messages[0], messages[1], errors, unresolved, drained);
+  service_boundary("end");
 }
 
 // wait4(pid, status*, options, rusage*)
@@ -1839,20 +2203,30 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     if (r < 0) return trap::Sys::fail(d::err(errno));
     if (r == 0) return trap::Sys::ok(0);
     int32_t out_pid = 0;
-    int reap_task = -1;
+    int reap_task = -1, surface_task = -1;  // Apfelkern
+    AppEvent observed;
     {
       shm::Hold h(g->lock);
       Proc* p = by_host_pid(r);
       if (p) {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
+          observed = app_terminal(*p);
           record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
+          surface_task = p->task;
           reap_task = take_task(*p);
         }
       }
     }
-    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);  // when the child could not (killed)
-    if (WIFEXITED(st) || WIFSIGNALED(st)) torch::release_process(static_cast<int32_t>(r));
+    app_log(observed, "wait4", 0, 0, 0, st);
+    if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
+    // Apfelkern: ordinary exit already retired IPC. This is the first point
+    // where no thread of the old image can still be initializing a surface.
+    if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);  // when the child could not (killed)
+    if (WIFEXITED(st) || WIFSIGNALED(st)) {
+      if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
+      torch::release_process(static_cast<int32_t>(r));
+    }
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);
     if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
@@ -1863,7 +2237,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
 
 // Apfelkern: keep activity and termination under the same lock. Deliver after
 // unlocking, using the monotonic guest pid, never a cached slot or a process group.
-trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate) {
+trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate, int route) {
   if (pid <= 0) return trap::Sys::fail(terminate ? d::EINVAL_ : d::ESRCH_);
   Activity::Result decision{};
   {
@@ -1896,14 +2270,103 @@ trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t fl
   if (decision.error) return trap::Sys::fail(decision.error);
   if (decision.signal) {
     const uint64_t args[] = {static_cast<uint64_t>(pid), static_cast<uint64_t>(decision.signal), 0};
-    const auto sent = kill(c, args);
+    const auto sent = kill(c, args, route);
     if (sent.err) return sent;
   }
   return trap::Sys::ok(decision.value);
 }
 
+// Apfelkern: one observation budget for a direct KILL, including any
+// overlap with a child's own request and the original post-send watcher.
+constexpr uint64_t kKillBudgetNs = 100000000;
+struct ChildKill {
+  int32_t pid;
+  pid_t host;
+  uint64_t born;
+  uint32_t image;
+  uint64_t token;
+  apfelkern::host_pid::Identity identity;
+};
+enum class KillPlan { Send, Ended, Gone };
+
+// A request marker authorizes a bounded wait, never an exit inference.
+// Only a verified native terminal status or the original guest zombie
+// rule can make a second send unnecessary. Never consume a child's status.
+KillPlan join_child_kill(ChildKill child, uint64_t deadline, int route, AppEvent& send) {
+  enum Reason { Terminal = 1, Announced, Unavailable, Returned, Interrupted, Timeout, Busy };
+  unsigned waits = 0;
+  bool kicked = false, interrupted = false, timeout = false;
+  for (;;) {
+    // Snapshot before observing the child. A concurrent notification then
+    // either changes the observation or makes the wait return immediately.
+    const uint32_t seq = g->events.load(std::memory_order_acquire);
+    siginfo_t si{};
+    const bool known = read_verified_child(child.host, child.identity, si, false);
+    uint32_t index = 0, after = 0, epoch = 0, phase = 0;
+    uint64_t at = 0;
+    int32_t source = 0;
+    int reason = 0;
+    {
+      shm::Hold h(g->lock);
+      const Proc* p = by_pid(child.pid);
+      if (!p || p->host_pid != child.host || p->start_abstime != child.born ||
+          p->host_identity.error || p->host_identity.inode != child.identity.inode ||
+          p->host_identity.device != child.identity.device) return KillPlan::Gone;
+      const bool same = p->execs == child.image && p->ppid == self().pid;
+      // A self request may have started during the first pidfd query.
+      // Reserve any actual send in this same critical section. Never log
+      // an attempt on behalf of a recycled entry or the previous image.
+      if (same && !child.token) child.token = p->self_kill;
+      if (same && known && si.si_pid == child.host && p->self_kill == child.token)
+        reason = Terminal;
+      else if (p->exited) reason = Announced;
+      else if (!same || !child.token || p->self_kill != child.token) reason = Returned;
+      else if (!known) reason = Unavailable;
+      else if (interrupted) reason = Interrupted;
+      else if (timeout || app_now() >= deadline) reason = Timeout;
+      else if (waits >= 64) reason = Busy;  // bounded even in a process event storm
+      if (reason) {
+        if (same && g->service_trace && (child.token || reason == Terminal)) {
+          index = ++g->join_serial;
+          after = g->service_serial;
+          epoch = g->app_epoch;
+          phase = g->app_phase;
+          at = app_now();
+          source = self().pid;
+        }
+        if (reason != Terminal && reason != Announced) send = app_event(p, !p->app_role);
+      }
+    }
+    if (reason) {
+      if (index && index <= 2048) {
+        const int saved = errno;
+        logf("ikernel: kill_join_v1 index=%u after=%u ns=%llu epoch=%u phase=%u source=%d "
+             "target=%d born=%llu image=%u route=%d token=%llu reason=%d waits=%u "
+             "host_signal=%d exitcode=%d",
+             index, after, (unsigned long long)at, epoch, phase, source, child.pid,
+             (unsigned long long)child.born, child.image, route, (unsigned long long)child.token,
+             reason, waits, reason == Terminal && si.si_code != CLD_EXITED ? si.si_status : 0,
+             reason == Terminal && si.si_code == CLD_EXITED ? si.si_status : -1);
+        errno = saved;
+      } else if (index == 2049) logf("ikernel: kill_join_v1 overflow");
+      return reason == Terminal || reason == Announced ? KillPlan::Ended : KillPlan::Send;
+    }
+    // Kick the existing process watcher once. Never sleep with a shared
+    // lock, temporary pidfd or fork guard. Check once more after timeout.
+    if (!kicked) {
+      shm::wake_all(&g->events);
+      kicked = true;
+      continue;
+    }
+    const uint64_t now = app_now();
+    if (now >= deadline) { timeout = true; continue; }
+    ++waits;
+    timeout = !shm::wait(&g->events, seq, static_cast<int64_t>(deadline - now), &interrupted);
+  }
+}
+
 // kill(pid, signum, posix)
-trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
+trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
   int32_t gpid = static_cast<int32_t>(a[0]);
   int sig = darwin_signal_to_linux(static_cast<int>(a[1]));
   if (gpid == -1) {
@@ -1914,7 +2377,10 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Signal a guest process group: gpid == 0 targets self's group; gpid < -1 targets -gpid.
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
-    pid_t targets[kMaxProcs];
+    // Apfelkern: retain the slot and guest PID. The Linux PID alone
+    // can refer to an unrelated process by the time we send the signal.
+    int slots[kMaxProcs];
+    int32_t guest_targets[kMaxProcs];
     int ntargets = 0;
     int zombies = 0;  // Apfelkern: see below
     {
@@ -1936,7 +2402,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
             !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&  // Apfelkern: synchronous wait
             !guest_signal_is_caught(static_cast<int>(a[1])))
           continue;
-        targets[ntargets++] = p.host_pid;
+        guest_targets[ntargets] = p.pid;
+        slots[ntargets++] = static_cast<int>(&p - g->procs);
       }
     }
     if (ntargets == 0) return zombies ? trap::Sys::ok() : trap::Sys::fail(d::ESRCH_);
@@ -1944,14 +2411,42 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     int sent = 0;
     int last_err = 0;
     for (int i = 0; i < ntargets; ++i) {
-      if (::kill(targets[i], sig) == 0) ++sent;
-      else last_err = errno;
+      const int32_t pid = guest_targets[i];
+      pid_t host;
+      apfelkern::host_pid::Identity identity;
+      {
+        shm::Hold h(g->lock);
+        const Proc& p = g->procs[slots[i]];
+        if (!p.used || p.pid != pid || p.host_pid <= 0) {
+          if (!last_err) last_err = ESRCH;
+          continue;
+        }
+        if (p.exited) {
+          ++zombies;
+          continue;
+        }
+        host = p.host_pid;
+        identity = p.host_identity;
+      }
+      const AppEvent group = app_target(pid, host, sig);
+      app_log(group, "send", 2, sig);
+      const int failure = apfelkern::host_pid::send(host, identity, sig, pid == self().pid);
+      app_result(group, 2, sig, failure);
+      if (!failure) ++sent;
+      else if (!last_err || failure != ESRCH) last_err = failure;
     }
-    if (sent == 0 && last_err) return trap::Sys::fail(d::err(last_err));
+    // A zombie counted at the group lookup still satisfies the request
+    // if all remaining members vanished. Preserve other delivery errors.
+    if (!sent && last_err && !(zombies && last_err == ESRCH))
+      return trap::Sys::fail(d::err(last_err));
     return trap::Sys::ok();
   }
   pid_t hpid;
   apfelkern::host_pid::Identity identity{};  // Apfelkern
+  const uint64_t deadline = sig == SIGKILL ? app_now() + kKillBudgetNs : 0;
+  ChildKill child{};
+  uint64_t ticket = 0;
+  AppEvent direct{};
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
@@ -1962,6 +2457,17 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     // Passing zero to Linux kill would instead signal the caller's entire group.
     if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
     identity = p->host_identity;
+    if (sig == SIGKILL && gpid > 1 && hpid > 1 && p->start_abstime &&
+        apfelkern::host_pid::mode == apfelkern::host_pid::Mode::Verified &&
+        !identity.error && identity.inode) {
+      if (p == &self() && hpid == getpid()) {
+        // Record the attempt and marker atomically, without depending on tracing.
+        ticket = p->self_kill = ++g->kill_serial;
+        direct = app_event(p, !p->app_role);
+      } else if (p->ppid == self().pid && hpid != getpid()) {
+        child = {gpid, hpid, p->start_abstime, p->execs, p->self_kill, identity};
+      }
+    }
   }
   if (sig && gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
       // Apfelkern: a blocked signal can be consumed synchronously with
@@ -1972,8 +2478,26 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
     return trap::Sys::ok();
   }
   // Apfelkern: a numeric PID can be reused after the table lookup.
-  if (int err = apfelkern::host_pid::send(hpid, identity, sig, gpid == self().pid))
-    return trap::Sys::fail(d::err(err));
+  if (child.pid) {
+    const auto plan = join_child_kill(child, deadline, route, direct);
+    if (plan == KillPlan::Gone) return trap::Sys::fail(d::ESRCH_);
+    if (plan == KillPlan::Ended) {
+      shm::wake_all(&g->events);
+      return trap::Sys::ok();
+    }
+  } else if (!ticket) direct = app_target(gpid, hpid, sig);
+  app_log(direct, "send", route, sig);
+  const int sent_error = apfelkern::host_pid::send(hpid, identity, sig, gpid == self().pid);
+  if (ticket) {
+    {
+      shm::Hold h(g->lock);
+      Proc* p = by_pid(gpid);
+      if (p && p == &self() && p->self_kill == ticket) p->self_kill = 0;
+    }
+    shm::wake_all(&g->events);  // even an interrupted or failed request can return
+  }
+  app_result(direct, route, sig, sent_error);
+  if (sent_error) return trap::Sys::fail(d::err(sent_error));
   if (sig == SIGCONT) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
@@ -1996,6 +2520,8 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a) {
       buf[n] = 0;
       const char* paren = strrchr(buf, ')');
       if (paren && (paren[2] == 'Z' || paren[2] == 'X')) break;
+      // The event join and this existing watcher share one 100 ms budget.
+      if (app_now() + 2000000 > deadline) break;
       usleep(2000);
     }
     shm::wake_all(&g->events);

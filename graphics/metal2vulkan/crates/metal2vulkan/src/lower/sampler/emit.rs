@@ -957,6 +957,15 @@ fn sampled_value_live(
     // bias past the device's limit scales.
     let plane = coord;
     let (coord, _) = layered(cx, fb, s, coord)?;
+    // Never ask the hardware for the undefined swizzled opaque-black tap.
+    // The replacement has no implicit derivatives and uses a single texel.
+    let (coord, replacement) = if s.nearest_black {
+        let (hit, color) = nearest_black(cx, fb, s, coord)?;
+        let safe = f32_splat(fb, 0.5f32.to_bits(), 2)?;
+        (fb.select(hit, safe, coord)?, Some((hit, color)))
+    } else {
+        (coord, None)
+    };
     // A sample's or gather's coordinate and operands, which a texture held as its planes samples
     // its chroma plane with or gathers its texels at (`super::planes`).
     let mut sampled = None;
@@ -1047,7 +1056,13 @@ fn sampled_value_live(
         None => texel,
     };
     let texel = live_or_zero(fb, live, texel)?;
-    texel_value(cx, fb, s, image, texel)
+    let held = held_value(cx, fb, s, image, texel)?;
+    // The border word names Metal's final RGBA values, never XR storage codes.
+    let held = match replacement {
+        Some((hit, color)) => fb.select(hit, color, held)?,
+        None => held,
+    };
+    with_word(cx, fb, &s.result, held, None)
 }
 
 /// The plane coordinate of `s`, read from the AIR operand as given: the device's sampler, and an
@@ -1215,6 +1230,85 @@ const PAIR_PIXEL: u8 = 1;
 /// The test of the slot's word for a nearest pixel sampler of one isotropic level, made once per
 /// pair.
 const PAIR_NEAREST: u8 = 2;
+/// The two border-axis predicates and the final RGBA texel, once per pair.
+const PAIR_BLACK_AXES: u8 = 3;
+const PAIR_BLACK_COLOR: u8 = 4;
+
+/// A sampler word masked by the first value must equal the second. The two
+/// border modes (4 and 5) differ only in the low bit of the address field.
+/// All filter bits clear means nearest, isotropic and no mip filtering.
+fn black_axis(axis: usize) -> (u32, u32) {
+    use crate::metal::{SamplerAddressMode, SamplerBorderColor};
+    let shift = SamplerWord::ADDRESS_SHIFT[axis];
+    let mask = SamplerWord::nearest_pixel(false) | SamplerWord::BORDER | (0b110 << shift);
+    let want = (SamplerBorderColor::OpaqueBlack.as_raw() << SamplerWord::BORDER_SHIFT)
+        | (SamplerAddressMode::ClampToZero.as_raw() << shift);
+    (mask, want)
+}
+
+// TextureWord::BORDER_TEXELS encodes the three border colors per channel,
+// opaque black at 3*c + 1, after format expansion and the view's swizzle.
+const BLACK_SHIFTS: [u32; 4] = [1, 4, 7, 10];
+
+/// Whether a nearest normalized sample crosses a border axis, and the texel
+/// that replaces it. Both ID words are already pushed for this pair. There
+/// is no new descriptor, per-bind pipeline specialization or second sample.
+fn nearest_black(
+    cx: &mut EmitCx<'_>,
+    fb: &mut FunctionBuilder<'_>,
+    s: &Sampling,
+    coord: SValue,
+) -> BResult<(SValue, SValue)> {
+    let (Source::Combined(key), Pixel::Spec(n)) = (s.source, s.pixel) else {
+        return Err(cx.fail("a nearest border replacement without a slot pair"));
+    };
+    let axes = cx.pixel_pair(fb, (key.texture, n, 2, PAIR_BLACK_AXES), |cx, fb| {
+        let word = sampler_word(cx, fb, Pixel::Spec(n))?;
+        let axis = |fb: &mut FunctionBuilder<'_>, index| {
+            let (mask, want) = black_axis(index);
+            let mask = fb.u32_const(mask)?;
+            let mask = fb.module().const_value(mask)?;
+            let want = fb.u32_const(want)?;
+            let want = fb.module().const_value(want)?;
+            let bits = fb.binary(BinOp::BitwiseAnd, word, mask)?;
+            fb.binary(BinOp::IEqual, bits, want)
+        };
+        let enabled = [axis(fb, 0)?, axis(fb, 1)?];
+        let b = fb.module().ty(SType::Bool)?;
+        let b2 = vec(fb, b, 2)?;
+        fb.composite_construct(b2, &enabled)
+    })?;
+    let color = cx.pixel_pair(fb, (key.texture, n, 2, PAIR_BLACK_COLOR), |cx, fb| {
+        let (_, word) = identity_id(cx, fb, key.texture)?;
+        let u = fb.uint_ty(32)?;
+        let u4 = vec(fb, u, 4)?;
+        let words = fb.composite_construct(u4, &[word; 4])?;
+        let shifts = BLACK_SHIFTS
+            .into_iter()
+            .map(|bit| fb.u32_const(bit))
+            .collect::<BResult<Vec<_>>>()?;
+        let shifts = fb.module().constant(Constant::Composite {
+            ty: u4,
+            parts: shifts.into(),
+        })?;
+        let shifts = fb.module().const_value(shifts)?;
+        let bits = fb.binary(BinOp::ShiftRightLogical, words, shifts)?;
+        let one = fb.u32_const(1)?;
+        let one = fb.module().const_value(one)?;
+        let ones = fb.composite_construct(u4, &[one; 4])?;
+        let bits = fb.binary(BinOp::BitwiseAnd, bits, ones)?;
+        let f = f32_ty(fb)?;
+        let f4 = vec(fb, f, 4)?;
+        fb.convert(ConvOp::ConvertUToF, bits, f4)
+    })?;
+    let zero = f32_splat(fb, 0, 2)?;
+    let one = f32_splat(fb, 1f32.to_bits(), 2)?;
+    let below = fb.binary(BinOp::FOrdLessThan, coord, zero)?;
+    let above = fb.binary(BinOp::FOrdGreaterThanEqual, coord, one)?;
+    let outside = fb.binary(BinOp::LogicalOr, below, above)?;
+    let on_border = fb.binary(BinOp::LogicalAnd, axes, outside)?;
+    Ok((fb.unary(UnOp::Any, on_border)?, color))
+}
 
 /// Part `part` of texture slot `texture`'s pair with runtime sampler slot `n`: whether the slot's
 /// word masked by `mask` states a pixel sampler ([`word_states`]), tested once per pair.
@@ -2110,6 +2204,68 @@ mod centre_tests;
 #[cfg(test)]
 mod tests {
     use super::{metal_bias_of, BIAS_EXPONENT_MAX, BIAS_EXPONENT_MIN};
+
+    #[test]
+    fn nearest_black_axis_masks_match_sampler_descriptors() {
+        use crate::bind::SamplerDescriptor;
+        use crate::metal::sampler::SamplerWord;
+        use crate::metal::{
+            SamplerAddressMode as A, SamplerBorderColor as B, SamplerMinMagFilter, SamplerMipFilter,
+        };
+        let modes = [
+            A::ClampToEdge,
+            A::MirrorClampToEdge,
+            A::Repeat,
+            A::MirrorRepeat,
+            A::ClampToZero,
+            A::ClampToBorderColor,
+        ];
+        for s in modes {
+            for t in modes {
+                let mut d = SamplerDescriptor::new();
+                d.s_address_mode = s;
+                d.t_address_mode = t;
+                d.r_address_mode = A::ClampToBorderColor;
+                d.border_color = B::OpaqueBlack;
+                let mut other = [d; 7];
+                other[0].normalized_coordinates = false;
+                other[1].min_filter = SamplerMinMagFilter::Linear;
+                other[2].mag_filter = SamplerMinMagFilter::Linear;
+                other[3].mip_filter = SamplerMipFilter::Nearest;
+                other[4].max_anisotropy = 2;
+                other[5].border_color = B::TransparentBlack;
+                other[6].border_color = B::OpaqueWhite;
+                for (axis, mode) in [s, t].into_iter().enumerate() {
+                    let (mask, want) = super::black_axis(axis);
+                    let matches = |d| SamplerWord::of(d).0 & mask == want;
+                    assert_eq!(
+                        matches(&d),
+                        matches!(mode, A::ClampToZero | A::ClampToBorderColor)
+                    );
+                    assert!(other.iter().all(|v| !matches(v)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn nearest_black_texel_uses_expanded_swizzled_channels() {
+        use crate::metal::resource_word::TextureWord;
+        use crate::metal::{PixelFormat as P, TextureSwizzle as S, TextureSwizzleChannels as C};
+        let argb = C::new(S::Alpha, S::Red, S::Green, S::Blue);
+        let constant = C::new(S::Zero, S::One, S::Red, S::Green);
+        for (format, swizzle, expected) in [
+            (P::RGBA8Unorm, C::DEFAULT, [0, 0, 0, 1]),
+            (P::RGBA8Unorm, argb, [1, 0, 0, 0]),
+            (P::RG16Float, constant, [0, 1, 0, 0]),
+            (P::A8Unorm, C::DEFAULT, [0, 0, 0, 0]),
+        ] {
+            let word = TextureWord::of(format, swizzle)
+                .expect("known color format")
+                .0;
+            assert_eq!(super::BLACK_SHIFTS.map(|bit| (word >> bit) & 1), expected);
+        }
+    }
 
     /// `Frexp`'s exponent of finite `x`: `x = m · 2^e` with `|m|` in `[1/2, 1)`; 0 for zero.
     fn frexp_exponent(x: f32) -> i32 {

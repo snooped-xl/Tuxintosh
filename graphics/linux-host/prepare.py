@@ -12,6 +12,13 @@ lines = data.decode().splitlines(keepends=True)
 # Original line spans, applied bottom up. Keep the memory, IRQ, queue,
 # shared-event and surface code shared with the exact Rust and kext revision.
 changes = {
+    # Apfelkern: reapers poll without tying a host thread up. Existing
+    # one-argument calls keep waiting for the normal retirement response.
+    (764, 764): """          rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]),
+                                   rq.scalars_in == 2 && rq.in[1] == 1);""",
+    (3422, 3423): """  int32_t surface_gone(int fd, uint32_t surface, bool poll_only) {
+    std::unique_lock<std::mutex> hold(surface_lock_);
+    if (poll_only) return surfaces_.count(surface) ? kIOReturnTimeout : kIOReturnSuccess;""",
     (5, 5): "//   gpu-host [-v] [--surface-ram MiB] SOCKET",
     (23, 25): "// Apfelkern owns scanout. No native window or Android performance hints.",
     (34, 35): """// Private and discrete Managed storage use Vulkan GPU addresses where supported.

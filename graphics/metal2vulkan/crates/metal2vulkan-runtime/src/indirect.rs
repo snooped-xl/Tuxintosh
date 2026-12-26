@@ -1025,7 +1025,14 @@ pub(crate) fn tokens(
                 DrawPlace::Block(..) => return Err(IndirectCommandsKind::DrawInput),
             },
             FieldValue::IndirectRange => range = true,
-            FieldValue::VertexStride(_) => return Err(IndirectCommandsKind::DrawInput),
+            // An indirect command has no token for a per-instance factor stride or range.
+            // Never inherit the encoder's bounds while the command supplies its own address.
+            FieldValue::VertexStride(_)
+            | FieldValue::TessellationFactorInstanceStride
+            | FieldValue::TessellationFactorBytes
+            | FieldValue::TessellationFactorScale => {
+                return Err(IndirectCommandsKind::DrawInput);
+            }
             _ => {}
         }
     }

@@ -1,0 +1,115 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Probe races between Linux direct writes, the FUSE cache and Apple feed."""
+from pathlib import Path
+import contextlib,json,os,runpy,sqlite3,tempfile,time,uuid
+here=Path(__file__).resolve().parent
+base=here.parent
+Desktop=runpy.run_path(str(base/'desktop.py'))['Desktop']
+clock=time.monotonic
+def exchange(desk,ipc,action,payload):
+    token=str(uuid.uuid4())
+    part=ipc/('hint-'+token)
+    part.write_bytes(json.dumps(dict(id=token,v=1,**payload)).encode())
+    part.rename(ipc/(action+'-'+token+'.json'))
+    reply=ipc/(('batch-' if action=='sync' else 'reply-')+token+'.json')
+    start=clock()
+    while True:
+        assert desk.indexer.poll() is None
+        try:result=json.loads(reply.read_bytes());break
+        except FileNotFoundError:
+            if clock()-start>5:raise TimeoutError(action)
+            time.sleep(.0002)
+    reply.unlink()
+    assert token==result['id']
+    return result
+
+VOLUME='/Volumes/Linux'
+HOME=VOLUME+'/home/demo'
+DOCS=HOME+'/Documents'
+def wait(check,seconds=4):
+    start=time.monotonic()
+    while time.monotonic()-start<seconds:
+        if check():return
+        time.sleep(.018)
+    raise AssertionError('index did not converge within deadline')
+def search(query):
+    return [i['path'] for i in exchange(desk,ipc,'query',dict(scope=VOLUME,query=query))['items']]
+def refresh():
+    global cursor
+    r=exchange(desk,ipc,'sync',cursor)
+    if r['reset']:donated.clear()
+    cursor={'epoch':r['epoch'],'after':r['after']}
+    for item in r['items']:
+        if item.get('deleted'):donated.pop(item['path'],None)
+        else:donated[item['path']]=item
+    return not r['more'] and not r['indexing']
+def matches(path,text):
+    return refresh() and donated.get(path,{}).get('text')==text
+with tempfile.TemporaryDirectory(prefix='index-churn-') as temp:
+    d=Path(temp)
+    app=d/'app';app.mkdir()
+    fixture=d/'source'
+    docs=fixture/'home/demo/Documents'
+    docs.mkdir(parents=True)
+    root=d/'guest';state=d/'state'
+    ipc=root/'Users/darwin/Library/Caches/Apfelkern/LinuxSearch'
+    (root/'Volumes').mkdir(parents=True)
+    (app/'linux-volume').symlink_to(base.parent/'build/metal/bin/linux-volume')
+    (app/'linux-search.py').symlink_to(here/'linux-search.py')
+    corpus=docs/'Quarter.md'
+    corpus.write_text('champagne')
+    masked=docs/'Opt Out';masked.mkdir()
+    (masked/'.metadata_never_index').touch()
+    (masked/'note.md').write_text('translucent')
+    nested=docs/'Deep'/'Leaves';nested.mkdir(parents=True)
+    (nested/'item.txt').write_text('honeysuckle')
+    (docs/'My Local.desktop').write_text('[Desktop Entry]\nName=personal-only\n')
+    for directory in ('usr/share/applications','usr/local/share/applications','usr/share/applications/subfolder'):
+        path=fixture/directory
+        path.mkdir(parents=True)
+        (path/'Duplicate.desktop').write_text('[Desktop Entry]\nName=donotindex\n')
+    rootdoc=fixture/'usr/share/Name.txt';rootdoc.write_text('donotindex')
+    donated={};cursor={}
+    with contextlib.closing(Desktop(app,root,state,fixture,'/home/demo')) as desk:
+        mount=desk.start()
+        assert os.path.ismount(mount)
+        wait(refresh)
+        assert matches(DOCS+'/Quarter.md','champagne')
+        assert not search('translucent') and not search('Duplicate') and not search('donotindex')
+        assert search('Local.desktop')==[DOCS+'/My Local.desktop']
+        assert donated[DOCS+'/My Local.desktop']['text']==''
+        assert donated[VOLUME+'/usr/share/Name.txt']['text']==''
+        assert not any(p.endswith('Duplicate.desktop') or '/Opt Out' in p for p in donated)
+        print('Standard menu duplicates suppressed. Personal filenames preserved. System contents excluded.')
+        # Rapid, equal-size changes beneath a still warm directory.
+        for n in range(18):
+            corpus.write_text('current%02d'%n)
+            time.sleep(.007)
+        wait(lambda:matches(DOCS+'/Quarter.md','current17'))
+        assert search('current17')==[DOCS+'/Quarter.md'] and not search('champagne')
+        assert not search('current16')
+        print('Host edits inside the FUSE attribute TTL converged without a rescan.')
+        # Initially opted out folders have no directory watch. Removal must
+        # bring them back without scanning the host or a manual rebuild.
+        (masked/'.metadata_never_index').unlink()
+        wait(lambda:matches(DOCS+'/Opt Out/note.md','translucent'),6)
+        assert search('translucent')==[DOCS+'/Opt Out/note.md']
+        (masked/'.noindex').touch()
+        wait(lambda:refresh() and not any('/Opt Out' in p for p in donated))
+        assert not search('translucent')
+        (masked/'.noindex').unlink()
+        wait(lambda:matches(DOCS+'/Opt Out/note.md','translucent'),6)
+        print('Startup opt-out, marker removal, live exclusion and re-inclusion passed.')
+        # Replacing a watched directory with a regular file generates both
+        # parent and old-directory notifications. The stale event must not
+        # delete a replacement already indexed from its parent.
+        (nested/'item.txt').unlink()
+        nested.rmdir()
+        nested.write_text('replacement')
+        wait(lambda:refresh() and DOCS+'/Deep/Leaves/item.txt' not in donated and DOCS+'/Deep/Leaves' in donated and not donated[DOCS+'/Deep/Leaves']['dir'])
+        assert search('Leaves')==[DOCS+'/Deep/Leaves']
+        assert not search('honeysuckle')
+        print('Directory replaced by file retained the current entry and removed the old child.')
+    assert not desk.run.exists()
+    print('Change tests passed.')

@@ -104,6 +104,7 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
+  MACH_SEND_INVALID_REPLY = 0x10000009,  // Apfelkern
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
@@ -126,6 +127,8 @@ enum : uint32_t {
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
+// Apfelkern: destroy all rights at name in the caller's own task space.
+int port_destroy(uint32_t target, uint32_t name);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);
@@ -139,7 +142,9 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
+// Apfelkern: the two-argument entry is used by the guard and unguard traps.
 int port_set_context(uint32_t name, uint64_t context);
+int port_set_user_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
 
 // --- messages ----------------------------------------------------------------------

@@ -3565,19 +3565,16 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   feature-set tables. It is built because a guest already uses the bicubic constexpr sampler in
   kernels, which is why the kernel half exists. Filling the field for a draw completes that one form
   and adds none.
-- An opaque-black border sampled through a view whose component mapping is not the identity (a
-  swizzle, or the mapping a pixel format takes: `A8Unorm` is held in `R8_UNORM` read through
-  `(0, 0, 0, r)` on every device, as rt uses Vulkan 1.3 and takes no format of
-  `VK_KHR_maintenance5`, so `A8_UNORM` is not used; where indirect command buffers enable
-  `VK_KHR_maintenance5`, that changes nothing here) is the device's answer on a device that
-  does not report `borderColorSwizzleFromImage`
-  (`VkPhysicalDeviceBorderColorSwizzleFeaturesEXT`, `VK_EXT_border_color_swizzle`): Vulkan leaves
-  that texel undefined, and the NVIDIA driver reads `(0, 0, 0, 1)` through such a view, where
-  Metal reads the border through the swizzle. A sampler in the arrays meets every view, so no
-  sampler's create info names a view's mapping, and no exact form exists on such a device. The
-  sampler state carries the static note `PrecisionNote::SwizzledOpaqueBlackBorder`
-  (`SamplerState::precision_note`), on every device (Sampler states); so does a pipeline whose
-  function samples through a constexpr sampler of such a border, among its `precision_notes`.
+- For an opaque-black border sampled through a view with a nonidentity component mapping,
+  Metal applies the format expansion and the view's mapping to the border. On devices without
+  `borderColorSwizzleFromImage`, the translator reconstructs the mapped color from the view's
+  texture word for normalized, nearest, isotropic 2D float4 samples at an explicit level.
+  This covers ordinary bound single-plane color textures without offsets or mip filtering.
+  It keeps the ordinary texel in range and selects the mapped value for a border tap.
+  Other paths, including linear footprints, argument buffers, constexpr samplers and depth
+  comparisons, still depend on the device. A shared Vulkan sampler cannot specify a unique
+  view mapping. Keep `PrecisionNote::SwizzledOpaqueBlackBorder` for samplers that may be
+  used on those paths.
 - A drawable's texture (see "Presenting") has no view of another pixel format
   (`Gap::TextureView`), and a draw that reads it as an attachment of its own pass is `Gap::Draw`
   of `AttachmentRead`: the swapchain's image lists no other format and has no feedback usage.
@@ -6435,13 +6432,13 @@ cache is answered compile-required on both.
   point, at its position), its synthesized control stage, the function as the evaluation stage,
   and the fragment function. The control stage reads each patch's factors from the encoder's
   tessellation factor buffer through their device address, which a draw pushes beside the
-  functions' values, at the patch's position; it binds no descriptor, and nothing about the
-  factors happens on the CPU at a draw. A draw through a patch index buffer pushes its address
+  functions' values, at the patch's position. The CPU checks direct factor ranges without
+  reading any GPU data. A draw through a patch index buffer pushes its address
   too, and the control stage takes each patch's `[[patch_id]]` from the `uint` there at its
   position, its position without one; an indexed patch draw (`drawIndexedPatches`, through a state
   of a control-point index type) pushes its control-point index buffer's address, and control
   point `j` of a patch is the vertex the index there at `patch_id * N + j` names. Each index is
-  read through the address unchecked, as the factors are. The evaluation stage reads its control
+  read through the address unchecked. The evaluation stage reads its control
   points' and per-patch attributes from their buffers through the slots' pushed addresses, at the
   descriptor's layout strides, which the state fixes. Its `[[patch_id]]`, `[[instance_id]]` and
   `[[base_instance]]` are patch inputs the control stage writes from the patch index,
@@ -6452,11 +6449,18 @@ cache is answered compile-required on both.
   modes, windings and
   maximum factors are the control stage's own, each as Metal states it (the translator's control
   stage), with its precision notes.
-- Refused at creation for a post-tessellation vertex function, naming what is not built: a
-  per-instance factor step function (`PerInstance`, `PerPatchAndPerInstance`) and an enabled
-  factor scale (`Gap::RenderPipeline` of `Tessellation`), whose instance stride and scale no draw
-  pushes. No replay stream's tessellation state uses either. A layout whose stride is set per
-  bind is fetched at the low 32 bits of the stride its bind set, which a patch draw pushes.
+- Direct and indirect patch draws pass the bound byte stride for `PerInstance` and
+  `PerPatchAndPerInstance` steps. A stride that cannot be represented as an even 32-bit byte
+  count is `DrawKind::TessellationFactorStride` when consumed. Active direct patch draws also
+  check both ends of the aligned factor reads against the buffer and reject wrapping offsets
+  with `DrawKind::TessellationFactorRange`. Indirect draw arguments are GPU data, so this
+  CPU check does not cover their factor spans. Executing a Metal indirect
+  command buffer with such a step is still unsupported. Its command layout has no stride token.
+  An enabled factor scale requires a constant step and no control-point index type. Its
+  bound at byte 8 precedes the scale at byte 12. A direct draw requires one complete
+  record. A GPU argument draw culls on an incomplete record. Other scaled steps remain
+  unsupported. A vertex layout whose stride is set per bind is
+  fetched at the low 32 bits of the stride its bind set, which a patch draw pushes.
 
 ### Known gaps of render pipeline states
 
@@ -6477,8 +6481,8 @@ cache is answered compile-required on both.
   (`DepthStencilFormats`: Vulkan's pipeline takes one format for both,
   `VUID-VkGraphicsPipelineCreateInfo-renderPass-06589`), a `rasterSampleCount` that is not a
   power of two from 1 to 64 (`SampleCount`: Vulkan's rasterization takes one of its sample
-  count bits), vertex amplification, a post-tessellation vertex function's per-instance factor
-  step function or enabled factor scale (`Tessellation`;
+  count bits), vertex amplification, a post-tessellation vertex function's enabled factor
+  scale (`Tessellation`;
   a descriptor's tessellation state with any other vertex function is ignored, as Metal ignores it),
   stages the translator synthesizes beside the functions' and a tessellation's, a specialization
   other than the sample and
@@ -7662,19 +7666,15 @@ cache is answered compile-required on both.
   a declared write of a Shared buffer, or of a texture over one, reaches the host once the command
   buffer completes. A declared write of a texture with no storage element refuses the encoder's
   later draws that may reach one beyond their slots (the known gaps of textures).
-- Not built, and so not methods: the store action options setters, tile functions and
-  `setTessellationFactorScale:` (read only by a state that enables the scale, which is refused).
-- A draw through fixed-function vertex input of a layout of `MTLBufferLayoutStrideDynamic`, at a
-  stride its bind set that Vulkan's vertex input does not fetch at, is refused, `Gap::Draw` of
-  `DrawKind::VertexStride`, where Metal draws it: a stride past the device's
-  `maxVertexInputBindingStride`, `MTLAttributeStrideStatic` among them (Metal reads the element
-  at the bind offset and zeros past it, `vertex-stride-*-static`, where its API validation stops
-  the draw), one not a multiple of the component size of an attribute the layout holds (Metal
-  reads the bytes it reaches, `vertex-stride-*-misaligned`: strides 1, 2 and 6 of a `uint`), and
-  one other than 0 below where an attribute ends. A state made with
-  `supportIndirectCommandBuffers`, which fetches in its shader, draws at each of them as Metal
-  does.
-  `useHeap:stages:` is `use_heap`, in the compute encoder's form: the command buffer keeps the
+- The encoder retains the scale across pipeline changes. An enabled pipeline starts
+  with a culling scale. It multiplies by the half-rounded value before clamping.
+- The store action options setters and tile functions remain unsupported.
+- A vertex layout with `MTLBufferLayoutStrideDynamic` uses shader fetch. The bound byte
+  stride may be unaligned or smaller than an attribute. `MTLAttributeStrideStatic` supplied
+  on this path selects the element at the bind offset and returns zero beyond the buffer.
+  The `vertex-stride-*` tests cover buffers, offset changes, plural binds and inline bytes.
+  A constant step still reads one element and can keep its fixed zero stride.
+- `useHeap:stages:` is `use_heap`, in the compute encoder's form: the command buffer keeps the
   block, declares no access, and moves each texture of the heap not yet moved from undefined.
 - Refused by `Gap::RenderPass`, naming its `RenderPassKind`: a depth and a stencil attachment
   that are not one texture's same level and slice (`DepthStencilViews`: Vulkan's rendering takes

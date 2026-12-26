@@ -38,3 +38,10 @@ PLAN.md
 /graphics/linux-host/build/
 /graphics/linux-host/bin/
 /graphics/linux-host/lib/
+
+# Downloads, generated bundles and local verification reports
+/graphics/guest/reims-graphics.bundle/
+/graphics/guest/verification.json
+/desktop/portal/target/
+/desktop/volume/linux-volume
+/desktop/guest/*.app/

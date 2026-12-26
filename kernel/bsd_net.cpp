@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "commpage.h"
+#include "necp_dns.h"  // Apfelkern: real Linux DNS state for NECP clients.
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
@@ -1709,7 +1710,8 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       // Network.framework associates a connected socket with its NECP path.
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
-      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size)) value = kInterfaceIndex;
+      if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
+        value = loopback(peer) ? 1 : kInterfaceIndex;  // Apfelkern: report the actual local interface
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
@@ -1725,7 +1727,80 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 // The process's NECP descriptors. Like XNU's necp_fd_data (bsd/net/necp_client.c),
 // each open description owns its clients and flows. Its eventfd stays readable
 // as long as any client has an unread result.
+// Apfelkern: a path to a literal loopback endpoint remains usable when
+// there is no default route. Darwin TLV and sockaddr layouts from the
+// public XNU bsd/net/necp.h and bsd/sys/socket.h interfaces. Keep ordinary
+// Internet path monitors independent from this per-client result.
+uint32_t local_endpoint_flags(const uint8_t* data, size_t size) {
+  if (!data || !size || size > 65536) return 0;
+  uint32_t family = 0;
+  unsigned seen = 0;
+  sockaddr_storage target{};
+  for (size_t offset = 0; offset < size;) {
+    if (size - offset < 5) return 0;
+    const unsigned type = data[offset];
+    uint32_t n = 0;
+    memcpy(&n, data + offset + 1, 4);
+    offset += 5;
+    if (n > size - offset) return 0;
+    const uint8_t* v = data + offset;
+    offset += n;
+    if (type == 9 || type == 100) {  // bound or prohibited interface
+      bool lo = n >= 3 && !memcmp(v, "lo0", 3) && (n == 3 || v[3] == 0);
+      if ((type == 9) != lo) return 0;
+    }
+    if ((type == 101 || type == 111) && (n != 1 || (type == 111) != (v[0] == 1)))
+      return 0;  // incompatible prohibited or required interface type
+    if (type != 201 && type != 13) continue;
+    // Apfelkern: Network.framework supplies both a policy address
+    // and a remote endpoint. Route only if the addresses agree.
+    const unsigned bit = type == 13 ? 1u : 2u;
+    if (seen & bit) return 0;
+    if (type == 13) {  // a packed prefix followed by the sockaddr
+      if (!n) return 0;
+      ++v;
+      --n;
+    }
+    if (n < 2 || v[0] > n) return 0;
+    sockaddr_storage addr{};
+    if (v[1] == 2 && v[0] == sizeof(sockaddr_in)) {
+      memcpy(&addr, v, sizeof(sockaddr_in));
+      addr.ss_family = AF_INET;
+      family = 4;  // HAS_IPV4
+    } else if (v[1] == 30 && v[0] == sizeof(sockaddr_in6)) {
+      memcpy(&addr, v, sizeof(sockaddr_in6));
+      addr.ss_family = AF_INET6;
+      family = 8;  // HAS_IPV6
+    } else return 0;
+    if (!loopback(addr)) return 0;
+    if (seen) {
+      if (addr.ss_family != target.ss_family) return 0;
+      if (family == 4) {
+        if (reinterpret_cast<const sockaddr_in&>(addr).sin_addr.s_addr !=
+            reinterpret_cast<const sockaddr_in&>(target).sin_addr.s_addr) return 0;
+      } else {
+        const auto& a = reinterpret_cast<const sockaddr_in6&>(addr);
+        const auto& b = reinterpret_cast<const sockaddr_in6&>(target);
+        if (!IN6_ARE_ADDR_EQUAL(&a.sin6_addr, &b.sin6_addr) || a.sin6_scope_id != b.sin6_scope_id) return 0;
+      }
+    }
+    seen |= bit;
+    target = addr;
+  }
+  if (!family) return 0;
+  // A UDP connect checks this local route without transmitting a packet.
+  int sock = socket(target.ss_family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+  if (sock < 0) return 0;
+  if (family == 4) reinterpret_cast<sockaddr_in&>(target).sin_port = htons(9);
+  else reinterpret_cast<sockaddr_in6&>(target).sin6_port = htons(9);
+  int rc = connect(sock, reinterpret_cast<sockaddr*>(&target),
+                   family == 4 ? sizeof(sockaddr_in) : sizeof(sockaddr_in6));
+  close(sock);
+  return rc == 0 ? (0x21u | family) : 0;  // IS_LOCAL | SATISFIED
+}
+
 struct NecpClient {
+  uint32_t local_flags;  // Apfelkern: per-endpoint, never a global route
   uint8_t id[16];
   bool read;
 };
@@ -1741,8 +1816,7 @@ struct NecpState {
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
   bool signalled = false;
-  bool up = false;
-  uint32_t source = 0;  // the IPv4 source address the clients last heard of
+  apfelkern::necp::Route route;  // Apfelkern: source and DNS state last presented to this descriptor
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1825,16 +1899,15 @@ void stop_unused_route_watch() {
 
 void refresh_route() {
   const uint32_t source = net_ipv4_source();
-  const bool up = source != 0;
+  // Apfelkern: a DNS-only change must invalidate existing path monitors.
+  const auto servers = source ? apfelkern::necp::host_servers() : apfelkern::necp::Servers{};
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
     // A VPN can take the default path without it going down: the route stays up
     // while its source address changes. Compare that too, so clients re-evaluate
     // their flows instead of keeping the old path.
-    if (up == state.up && source == state.source) continue;
-    state.up = up;
-    state.source = source;
+    if (!state.route.update(source, servers)) continue;
     for (auto& c : state.clients()) c.read = false;
     state.sync(desc.fds.front().number);
   }
@@ -1860,7 +1933,10 @@ Sys necp_open() {
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
+size_t necp_result(const uint8_t* id, const apfelkern::necp::Route& route, uint32_t local_flags, uint8_t* out) {
+  const bool up = route.source != 0;
+  // Apfelkern: use the guest lo0 index and MTU for local destinations.
+  const uint32_t index = local_flags ? 1 : kInterfaceIndex;
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
     out[n] = type;
@@ -1869,18 +1945,26 @@ size_t necp_result(const uint8_t* id, bool up, uint8_t* out) {
     n += 5 + length;
   };
   auto put32 = [&](uint8_t type, uint32_t value) { put(type, &value, 4); };
-  put32(7, up ? 0x24u : 0u);  // FLAGS: HAS_IPV4 | SATISFIED
+  put32(7, local_flags ? local_flags : (up ? 0x24u : 0u));  // FLAGS: HAS_IPV4 | SATISFIED
   put(1, id, 16);             // CLIENT_ID
   put32(2, 1);                // POLICY_RESULT: pass
-  if (up) {
-    put32(5, kInterfaceIndex);  // INTERFACE_INDEX
-    put32(10, 1500);            // EFFECTIVE_MTU
-    const uint32_t iface[2] = {1, kInterfaceIndex};  // INTERFACE: generation, index
+  if (local_flags || up) {
+    put32(5, index);  // INTERFACE_INDEX
+    put32(10, local_flags ? 16384 : 1500);            // EFFECTIVE_MTU
+    // Apfelkern: NECP_CLIENT_RESULT_NETAGENT for routed en0 only. A loopback
+    // endpoint is locally reachable but has no default DNS agent of its own.
+    if (!local_flags && route.has_dns()) {
+      apfelkern::necp::AgentRef ref{route.generation, {}};
+      memcpy(ref.id, apfelkern::necp::kAgentId, sizeof ref.id);
+      put(6, &ref, sizeof ref);
+    }
+    const uint32_t iface[2] = {local_flags ? 1u : route.generation, index};
     put(8, iface, sizeof iface);
   }
   return n;
 }
-constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
+constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8
+                                  + 5 + sizeof(apfelkern::necp::AgentRef);
 
 Sys necp_action(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
@@ -1892,6 +1976,33 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
+  // Apfelkern: NECP_CLIENT_ACTION_COPY_AGENT. No synthetic fallback resolver.
+  // See tiann/iDroid ca2915208c09509a937cadf853dd00339ddb4754 (kernel/bsd_net.cpp).
+  if (a[1] == 8) {
+    using namespace apfelkern::necp;
+    if (!a[2] || a[3] != sizeof kAgentId || !a[4] || !size) return Sys::fail(d::EINVAL_);
+    AgentHeader header{};
+    if (!copy_in(header.id, a[2], sizeof header.id)) return Sys::fail(d::EFAULT_);
+    if (memcmp(header.id, kAgentId, sizeof header.id)) return Sys::fail(d::ENOENT_);
+    refresh_route();
+    Servers servers{};
+    {
+      shm::Hold hold(owner->state->lock);
+      if (!owner->state->route.has_dns()) return Sys::fail(d::ENOENT_);
+      servers = owner->state->route.servers;
+    }
+    const auto xml = dns_plist(servers);
+    if (xml.empty()) return Sys::fail(d::ENOENT_);
+    if (size < sizeof header + xml.size()) return Sys::fail(d::EINVAL_);
+    memcpy(header.domain, "SystemConfig", sizeof "SystemConfig");
+    memcpy(header.type, "DNSAgent", sizeof "DNSAgent");
+    memcpy(header.description, "DNS Agent", sizeof "DNS Agent");
+    header.flags = 3;  // NETAGENT_FLAG_REGISTERED | NETAGENT_FLAG_ACTIVE
+    header.data_size = static_cast<uint32_t>(xml.size());
+    if (!copy_out(a[4], &header, sizeof header) || !copy_out(a[4] + sizeof header, xml.data(), xml.size()))
+      return Sys::fail(d::EFAULT_);
+    return Sys::ok();
+  }
   if (a[1] == 9) {  // COPY_INTERFACE
     // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
     // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -1920,6 +2031,14 @@ Sys necp_action(const uint64_t* a) {
   const uint8_t* want = a[2] ? id : wildcard;
 
   auto& state = *owner->state;
+  // Apfelkern: walk a bounded snapshot. The client may concurrently
+  // change or release the original variable-length parameters.
+  uint32_t local_flags = 0;
+  if (action == 1 && size && size <= 65536) {
+    std::vector<uint8_t> parameters(size);
+    if (!copy_in(parameters.data(), a[4], size)) return Sys::fail(d::EFAULT_);
+    local_flags = local_endpoint_flags(parameters.data(), size);
+  }
   if (action == 1) {
     if (!size) return Sys::fail(d::EINVAL_);
     start_route_watch();  // subscribe before sampling
@@ -1935,6 +2054,8 @@ Sys necp_action(const uint64_t* a) {
     case 1: {  // ADD
       if (clients.size() == std::size(state.client)) return Sys::fail(d::ENOMEM_);
       NecpClient c{};
+      c.local_flags = local_flags;
+      ILOG(kTrap, "necp path local=%u default=%d", local_flags, int(state.route.source != 0));
       if (!fill_random(c.id, 16)) return Sys::fail(d::EIO_);
       c.id[9] &= ~1;
       memcpy(id, c.id, 16);
@@ -1965,7 +2086,7 @@ Sys necp_action(const uint64_t* a) {
       if (!c) return Sys::fail(d::ENOENT_);
       if (action != 4 && c->read) return Sys::ok();  // nothing new
       uint8_t out[kNecpResultMax];
-      size_t n = necp_result(c->id, state.up, out);
+      size_t n = necp_result(c->id, state.route, c->local_flags, out);
       if (size < n) {
         if (action == 26) c->read = true;
         state.sync(fd);
@@ -2419,9 +2540,11 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if (a[7] && !vm::range_in_guest(a[7], sizeof(uint32_t))) { *out = Sys::fail(d::EFAULT_); return true; }
       Endpoints ep;
       memcpy(&ep, gp<void>(a[1]), sizeof ep);
-      if ((ep.srcif && ep.srcif != kInterfaceIndex) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
+      if ((ep.srcif && ep.srcif != kInterfaceIndex && ep.srcif != 1) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
+      // Apfelkern: a lo0-scoped connect must not escape onto a default route.
+      if (!e && ep.srcif == 1 && !loopback(dst.storage)) e = d::err(ENETUNREACH);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
       if (!e && dst.storage.ss_family == AF_INET &&

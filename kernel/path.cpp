@@ -9,6 +9,8 @@
 #include <string>
 #include <string_view>
 #include <sys/file.h>
+#include <sys/vfs.h>
+#include <dirent.h>
 #include <sys/syscall.h>
 #include <sys/xattr.h>
 #include <cstdlib>
@@ -48,6 +50,11 @@ void pop(char* p, size_t* len) {
 }
 
 // Apfelkern: the shared folder (path.h). Both paths have no slash at their end.
+constexpr char kLinuxGuest[] = "/Volumes/Linux";
+constexpr size_t kLinuxLen = sizeof kLinuxGuest - 1;
+char g_linux_host[kMax];
+size_t g_linux_len;
+dev_t g_linux_dev;
 char g_share_host[kMax], g_share_guest[kMax];
 size_t g_share_host_len, g_share_guest_len;
 
@@ -57,6 +64,12 @@ bool under(const char* p, const char* top, size_t top_len) {
 
 bool to_host(const char* guest, char* host) {
   size_t n = strlen(guest);
+  if (g_linux_len && under(guest, kLinuxGuest, kLinuxLen)) {
+    if (g_linux_len + n - kLinuxLen + 1 > kMax) return false;
+    memcpy(host, g_linux_host, g_linux_len);
+    memcpy(host + g_linux_len, guest + kLinuxLen, n - kLinuxLen + 1);
+    return true;
+  }
   if (under(guest, g_share_guest, g_share_guest_len)) {  // Apfelkern
     if (g_share_host_len + n - g_share_guest_len + 1 > kMax) return false;
     memcpy(host, g_share_host, g_share_host_len);
@@ -70,6 +83,17 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
+// Apfelkern: every lookup, even a miss, writes the slot lock. Keep its cache
+// line apart from names so a forked child can read inherited names without
+// copying their pages. Pack only the occupied slots at the front of the pool.
+struct SysCacheName {
+  char key[256];
+};
+SysCacheName g_sys_names[kSysCacheSlots];
+// Apfelkern: keep two name slots in the space formerly used by one.
+// Only long symlink pairs touch a second array, at the same unique index.
+char g_long_sys_targets[kSysCacheSlots][256];
+std::atomic<size_t> g_sys_name_count{0};
 struct alignas(64) SysCacheSlot {
   std::atomic_flag busy{};
   bool valid{false};
@@ -77,8 +101,14 @@ struct alignas(64) SysCacheSlot {
   uint16_t klen{0};
   uint16_t tlen{0};
   uint64_t hash{0};
-  char key[256];
-  char target[256];
+  SysCacheName* name{nullptr};
+
+  // Apfelkern: both lengths are set under busy before accessing a target.
+  // Keep both NULs, including for an empty or maximum-length target.
+  char* target() const {
+    if (size_t(klen) + tlen + 2 <= sizeof name->key) return name->key + klen + 1;
+    return g_long_sys_targets[name - g_sys_names];
+  }
 };
 SysCacheSlot g_sys_cache[kSysCacheSlots];
 
@@ -114,14 +144,15 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_ou
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
   bool hit = false;
-  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.key, key, klen) == 0) {
+  if (slot.valid && slot.hash == h && slot.klen == klen && memcmp(slot.name->key, key, klen) == 0) {
     if (slot.kind == 1) {
       *kind_out = 1;
       hit = true;
     } else if (slot.kind == 2 && slot.tlen < 256) {
       *kind_out = 2;
       if (tlen_out) *tlen_out = slot.tlen;
-      memcpy(target_out, slot.target, slot.tlen + 1);
+      // Apfelkern: the slot lock covers both storage locations.
+      memcpy(target_out, slot.target(), slot.tlen + 1);
       hit = true;
     }
   }
@@ -134,14 +165,25 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   if (klen >= 256 || (kind == 2 && tlen >= 256)) return;
   SysCacheSlot& slot = g_sys_cache[h & (kSysCacheSlots - 1)];
   if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+  // The slot lock serializes its first reservation and publishes the name.
+  // Each slot keeps one unique index for life, including across reset_routes().
+  if (!slot.name) {
+    const size_t index = g_sys_name_count.fetch_add(1, std::memory_order_relaxed);
+    if (index >= kSysCacheSlots) {
+      slot.busy.clear(std::memory_order_release);
+      return;
+    }
+    slot.name = &g_sys_names[index];
+  }
   slot.valid = false;
   slot.hash = h;
   slot.klen = static_cast<uint16_t>(klen);
   slot.kind = kind;
-  memcpy(slot.key, key, klen + 1);
+  memcpy(slot.name->key, key, klen + 1);
   if (kind == 2) {
     slot.tlen = static_cast<uint16_t>(tlen);
-    memcpy(slot.target, target, tlen + 1);
+    // Apfelkern: a collision can switch between inline and overflow.
+    memcpy(slot.target(), target, tlen + 1);
   } else {
     slot.tlen = 0;
   }
@@ -258,14 +300,49 @@ bool set_share(const char* host_dir, const char* guest) {
   return true;
 }
 
-bool in_share(const char* host) { return host && under(host, g_share_host, g_share_host_len); }
-bool is_share_top(const char* host) { return in_share(host) && host[g_share_host_len] == 0; }
+bool set_linux_volume(const char* dir) {
+  char vol[kMax], host[kMax], at[kMax];
+  struct stat st{}, here{};
+  struct statfs fs{};
+  if (!realpath(dir, host) || !*host || !strcmp(host, "/") || stat(host, &st) ||
+      !S_ISDIR(st.st_mode) || statfs(host, &fs) || fs.f_type != 0x65735546 ||
+      under(host, g_root, g_root_len) || under(g_root, host, strlen(host)) ||
+      in_share(host) || under(g_share_host, host, strlen(host)) ||
+      resolve(kLinuxGuest, false, vol, at) != 0 || strcmp(at, kLinuxGuest) ||
+      !under(vol, g_root, g_root_len) || in_share(vol)) return false;
+  if ((mkdir(vol, 0755) && errno != EEXIST) || lstat(vol, &here) ||
+      !S_ISDIR(here.st_mode) || here.st_dev == st.st_dev) return false;
+  DIR* d = opendir(vol);
+  if (!d) return false;
+  bool empty = true;
+  errno = 0;
+  while (auto* ent = readdir(d)) {
+    if (strcmp(ent->d_name, ".") && strcmp(ent->d_name, "..")) { empty = false; break; }
+  }
+  if (errno) empty = false;
+  closedir(d);
+  if (!empty) return false;
+  strcpy(g_linux_host, host);
+  g_linux_len = strlen(host);
+  g_linux_dev = st.st_dev;
+  reset_routes();
+  return true;
+}
+bool is_linux_dev(unsigned long long dev) { return g_linux_len && g_linux_dev == dev; }
+const char* linux_host() { return g_linux_host; }
+bool in_linux(const char* host) { return host && under(host, g_linux_host, g_linux_len); }
+bool in_share(const char* host) { return in_linux(host) || (host && under(host, g_share_host, g_share_host_len)); }
+bool is_share_top(const char* host) { return in_linux(host) ? host[g_linux_len] == 0 : in_share(host) && host[g_share_host_len] == 0; }
 const char* share_host() { return g_share_host; }
 
 bool to_guest(const char* host, char* out) {
   const char* rest;
   size_t top = 0;
-  if (in_share(host)) {
+  if (in_linux(host)) {
+    rest = host + g_linux_len;
+    top = kLinuxLen;
+    memcpy(out, kLinuxGuest, top);
+  } else if (in_share(host)) {
     rest = host + g_share_host_len;
     top = g_share_guest_len;
     memcpy(out, g_share_guest, top);

@@ -244,8 +244,8 @@ pub struct TessellationState {
     /// control stage binds no buffer and reads the factors and the indices through their
     /// addresses: its fields (`PushField::TessellationFactorAddress`,
     /// `PushField::PatchIndexAddress`, and where read `PushField::ControlPointIndexAddress` or the
-    /// instance stride and the scale) are a vertex-stage placement of `PipelineInterface::push`
-    /// from this offset.
+    /// instance stride, remaining factor bytes or scale) are a vertex-stage placement of
+    /// `PipelineInterface::push` from this offset.
     pub push_offset: u32,
     /// The descriptor's `tessellationControlPointIndexType`: other than `None`, the pipeline
     /// draws indexed patches only (`DrawCall::IndexedPatches`), whose control-point index buffer

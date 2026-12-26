@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>  // Apfelkern: retry deadlines
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -22,6 +23,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
+#include "proc.h"  // Apfelkern: distinguish recycled task slots
 #include "shm.h"
 #include "vm.h"
 
@@ -63,12 +65,44 @@ struct Surface {
   bool on_gpu;  // the GPU was asked to work on it in place
   bool scrub_later;  // Apfelkern: GPU finished, clearing the range needs another try
   uint64_t ram_at, ram_len;
+  // Apfelkern: a short-lived failure to map the metadata page at a remote
+  // release must not lose the debit or pin the pixel storage indefinitely.
+  uint32_t pending_debits;
+  // Apfelkern: quarantined GPU storage, retried on subsequent allocations.
+  uint64_t ack_after;
+  // Apfelkern: reclaim a scrub interrupted by the verified death of its owner.
+  int32_t scrub_pid;
+};
+
+// Apfelkern: a reaping process cannot see the former client's local mappings.
+// Hold references to its surfaces in the common arena until the task leaves.
+// A fork does not give the child the parent's claims. Mach ports have separate
+// references which survive exec and disappear with their last send right.
+struct Client {
+  Client* next;
+  uint32_t id;
+  int32_t pid;
+  int refs;
+  unsigned uses;
+};
+constexpr unsigned kBuckets = 32;
+struct Owner {
+  int32_t live_pid;
+  Client* bucket[kBuckets];
 };
 
 struct Table {
   shm::Lock lock;
   uint32_t next_id;
   std::atomic<uint32_t> pending_clears;
+  std::atomic<uint32_t> debit_retries;  // Apfelkern: avoid a table scan on the normal path
+  std::atomic<uint32_t> pending_acks;
+  unsigned ack_cursor;
+  // Apfelkern: earliest pending retry after a full unsuccessful scan.
+  uint64_t next_poll;
+  // Apfelkern: scan 512 bytes on task exit, touching just the current scrubs.
+  uint64_t scrubbing[(kMaxSurfaces + 63) / 64];
+  Owner owners[ipc::kMaxTasks];  // Apfelkern
   Surface s[kMaxSurfaces];
 };
 
@@ -96,6 +130,30 @@ Surface* find(uint32_t id) {
   for (auto& s : g->s)
     if (s.used && !s.dying && s.id == id) return &s;
   return nullptr;
+}
+
+// Apfelkern: under the table lock. A task may already have a new occupant
+// when the previous owner finishes draining its holds outside the IPC lock.
+Client** client_slot(uint32_t id) {
+  const auto pid = proc::self_pid();
+  Owner& o = g->owners[ipc::current_task()];
+  if (o.live_pid != pid) return nullptr;
+  Client** link = &o.bucket[id % kBuckets];
+  while (*link && ((*link)->id != id || (*link)->pid != pid)) link = &(*link)->next;
+  return link;
+}
+
+bool reserve_client(Surface& s) {
+  Client** slot = client_slot(s.id);
+  if (!slot || s.refs == INT32_MAX) return false;
+  if (!*slot) {
+    *slot = shm::make<Client>();
+    (*slot)->pid = proc::self_pid();
+    (*slot)->id = s.id;
+  }
+  ++(*slot)->refs;
+  ++s.refs;
+  return true;
 }
 
 // Room for `len` bytes in the surface RAM of `size` bytes, among the surfaces there (g->lock
@@ -161,12 +219,93 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return min_extent <= size;
 }
 
+// Apfelkern: IOSurfaceIsInUse reads the common state word in all clients.
+void adjust_uses(uint64_t addr, bool add, uint32_t amount = 1) {
+  auto& n = *reinterpret_cast<std::atomic<uint64_t>*>(addr + kStUseCount);
+  if (add) {
+    n.fetch_add(amount);
+    return;
+  }
+  uint64_t v = n.load();
+  while (v && !n.compare_exchange_weak(v, v > amount ? v - amount : 0)) {}
+}
+
+// Apfelkern: the local mutex stays held through each access to the mapping.
+// The table lock is never held while opening a file or talking to the GPU.
+void retry_debits(const Local& l) {
+  if (!g->debit_retries.load(std::memory_order_relaxed)) return;
+  shm::Hold h(g->lock);
+  if (Surface* s = find(l.id); s && s->pending_debits) {
+    adjust_uses(l.addr, false, s->pending_debits);
+    s->pending_debits = 0;
+    g->debit_retries.fetch_sub(1, std::memory_order_relaxed);
+  }
+}
+
+// A Mach send right can die in a process that has never looked up the
+// surface. Its reference pins the storage until after this call returns.
+bool change_shared_use(uint32_t id, bool add) {
+  {
+    std::lock_guard<std::mutex> hold(g_local_lock);
+    for (const Local& l : g_local) {
+      if (l.id != id) continue;
+      retry_debits(l);
+      adjust_uses(l.addr, add);
+      return true;
+    }
+  }
+  bool ram;
+  uint64_t at;
+  {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (!s) return false;
+    ram = s->in_ram;
+    at = ram ? s->ram_at : 0;
+  }
+  // The sender may have passed the right on without ever mapping it.
+  // Only temporarily map its state page. No client or pixel mapping is made.
+  int fd = -1;
+  uint64_t size = 0;
+  if (ram) {
+    if (!gpu::surface_ram(&fd, &size)) size = 0;
+  } else {
+    char f[path::kMax + 64];
+    file_of(id, f, sizeof f);
+    do fd = open(f, O_RDWR | O_CLOEXEC | O_NOFOLLOW); while (fd == -1 && errno == EINTR);
+    struct stat st{};
+    if (fd != -1 && !fstat(fd, &st) && S_ISREG(st.st_mode) && st.st_size > 0)
+      size = static_cast<uint64_t>(st.st_size);
+  }
+  void* page = MAP_FAILED;
+  if (fd >= 0) {
+    if (at <= size && kStatePage <= size - at)
+      page = mmap(nullptr, kStatePage, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(at));
+    close(fd);
+  }
+  if (page == MAP_FAILED) {
+    if (!add) {
+      shm::Hold h(g->lock);
+      if (Surface* s = find(id); s && !s->pending_debits++)
+        g->debit_retries.fetch_add(1, std::memory_order_relaxed);
+    }
+    if (g_map_diagnostics.fetch_add(1) < 8)
+      logf("ikernel: IOSurface %u: metadata unavailable during %s", id, add ? "acquire" : "release");
+    return false;
+  }
+  Local l{id, reinterpret_cast<uint64_t>(page), kStatePage, 0, ram, at};
+  retry_debits(l);
+  adjust_uses(l.addr, add);
+  munmap(page, kStatePage);
+  return true;
+}
+
 // Maps surface id here (or adds a reference to its mapping): its own file, or with `in_ram`
 // its part of the surface RAM from `ram_at`.
 bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_ram = false, uint64_t ram_at = 0) {
   std::lock_guard<std::mutex> hold(g_local_lock);
   for (auto& l : g_local)
-    if (l.id == id) { l.refs++; *out = l; return true; }
+    if (l.id == id) { retry_debits(l); l.refs++; *out = l; return true; }
   char f[path::kMax + 64];
   uint64_t len = kStatePage + alloc_size;
   int fd = -1;
@@ -206,6 +345,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   }
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
+  if (!create) retry_debits(*out);
   return true;
 }
 
@@ -218,6 +358,23 @@ void detach(uint32_t id) {
     g_local.erase(g_local.begin() + static_cast<long>(i));
     return;
   }
+}
+
+// Apfelkern: both transitions hold the table lock. A reaper may inherit
+// the lock of a killed thread. Publish the index before starting a scrub,
+// and the next disposition before releasing the owner. An extra bit after
+// interruption is harmless. A stale reaper cannot act on a new occupant.
+void begin_scrub(Surface& s) {
+  const unsigned i = static_cast<unsigned>(&s - g->s);
+  g->scrubbing[i / 64] |= uint64_t{1} << (i % 64);
+  std::atomic_thread_fence(std::memory_order_release);
+  s.scrub_pid = proc::self_pid();
+}
+void finish_scrub(Surface& s) {
+  const unsigned i = static_cast<unsigned>(&s - g->s);
+  std::atomic_thread_fence(std::memory_order_release);
+  s.scrub_pid = 0;
+  g->scrubbing[i / 64] &= ~(uint64_t{1} << (i % 64));
 }
 
 // Apfelkern: the GPU has let go. A temporary fd shortage must not either
@@ -246,6 +403,7 @@ void clear_released(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
       s.scrub_later = true;
       g->pending_clears.fetch_add(1, std::memory_order_relaxed);
     }
+    finish_scrub(s);
     return;
   }
 }
@@ -260,6 +418,7 @@ void retry_clear() {
     shm::Hold h(g->lock);
     for (auto& s : g->s) {
       if (!s.used || !s.dying || !s.scrub_later) continue;
+      begin_scrub(s);
       s.scrub_later = false;
       g->pending_clears.fetch_sub(1, std::memory_order_relaxed);
       id = s.id; at = s.ram_at; len = s.ram_len;
@@ -269,17 +428,73 @@ void retry_clear() {
   if (id) clear_released(id, at, len);
 }
 
-void drop_global(uint32_t id) {
+// Apfelkern: an exiting app can still own the GPU connection that holds
+// its last surfaces. Waiting here for the same process to exit deadlocks
+// until the transport timeout. Leave such pages in the existing dying set.
+// A later allocator must receive the GPU acknowledgement before scrubbing.
+uint64_t retry_clock() {
+  using namespace std::chrono;
+  return static_cast<uint64_t>(duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count()) + 1;
+}
+
+bool retry_retirement() {
+  if (!g->pending_acks.load(std::memory_order_relaxed)) return false;
+  uint32_t id = 0, slot = 0;
+  const uint64_t now = retry_clock();
+  {
+    shm::Hold h(g->lock);
+    if (now < g->next_poll) return false;
+    uint64_t next = now + 250;
+    for (unsigned i = 0; i < kMaxSurfaces; ++i) {
+      slot = g->ack_cursor++ % kMaxSurfaces;
+      Surface& s = g->s[slot];
+      if (!s.used || !s.dying || !s.ack_after) continue;
+      if (s.ack_after > now) {
+        next = std::min(next, s.ack_after);
+        continue;
+      }
+      s.ack_after = now + 250;  // recover even if the polling process dies
+      id = s.id;
+      break;
+    }
+    if (!id) g->next_poll = next;
+  }
+  if (!id || !gpu::surface_retired(id)) return false;
+  uint64_t at, len;
+  {
+    shm::Hold h(g->lock);
+    Surface& s = g->s[slot];
+    if (!s.used || !s.dying || s.id != id || !s.ack_after) return false;
+    begin_scrub(s);
+    s.ack_after = 0;
+    g->pending_acks.fetch_sub(1, std::memory_order_relaxed);
+    at = s.ram_at;
+    len = s.ram_len;
+  }
+  clear_released(id, at, len);
+  return true;
+}
+
+// Apfelkern: a dead image can own several references to one surface.
+void drop_global(uint32_t id, int count = 1, bool retiring = false) {
   bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
   {
     shm::Hold h(g->lock);
     Surface* s = find(id);
-    if (s && --s->refs <= 0) {
+    if (s && (s->refs -= count) <= 0) {
       gone = true;
+      if (s->pending_debits) g->debit_retries.fetch_sub(1, std::memory_order_relaxed);
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
       else s->used = false;
+      if (in_ram && !(on_gpu && retiring)) begin_scrub(*s);
+      if (in_ram && on_gpu && retiring) {
+        g->next_poll = 0;
+        s->ack_after = 1;
+        g->pending_acks.fetch_add(1, std::memory_order_relaxed);
+        return;
+      }
     }
   }
   if (!gone) return;
@@ -292,12 +507,66 @@ void drop_global(uint32_t id) {
   // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
   // surface's last holder has: the part is given out again only once it has.
   if (on_gpu && !gpu::surface_gone(id)) {
-    logf("ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-         id, (unsigned long long)ram_len);
+    shm::Hold h(g->lock);
+    for (auto& s : g->s) {
+      if (!s.used || !s.dying || s.id != id) continue;
+      s.ack_after = retry_clock() + 250;
+      g->pending_acks.fetch_add(1, std::memory_order_relaxed);
+      finish_scrub(s);
+      break;
+    }
     return;
   }
-  // Its memory back to the system, and zeros for the surface that takes the part next.
   clear_released(id, ram_at, ram_len);
+}
+
+// Apfelkern: unlink a claim first. Until drop_global, the backing is pinned
+// independently of both the process table and the lifetime of the local map.
+bool release_client(uint32_t id, bool mapped) {
+  Client* last = nullptr;
+  {
+    shm::Hold h(g->lock);
+    Client** link = client_slot(id);
+    if (!link || !*link) return false;
+    if (!--(*link)->refs) {
+      last = *link;
+      *link = last->next;
+    }
+  }
+  if (last) {
+    if (last->uses) change_shared_use(id, false);
+    shm::free(last);
+  }
+  if (mapped) detach(id);
+  drop_global(id);
+  return true;
+}
+
+// Apfelkern: remove one client at a time. The rest stay reachable in
+// shared memory if a reaper itself exits during the release.
+void release_image(int task, int32_t pid) {
+  if (!g || task < 0 || task >= ipc::kMaxTasks) return;
+  unsigned i = 0;
+  while (i < kBuckets) {
+    Client* c = nullptr;
+    {
+      shm::Hold h(g->lock);
+      Owner& o = g->owners[task];
+      for (; i < kBuckets; ++i) {
+        Client** link = &o.bucket[i];
+        while (*link && (*link)->pid != pid) link = &(*link)->next;
+        if (*link) {
+          c = *link;
+          *link = c->next;
+          break;
+        }
+      }
+    }
+    if (!c) break;
+    if (c->uses) change_shared_use(c->id, false);
+    drop_global(c->id, c->refs, true);
+    shm::free(c);
+  }
 }
 
 // The create/lookup reply ("lock result"): 0x88 bytes, then one 0x98-byte record per
@@ -351,12 +620,12 @@ int32_t lookup(uint32_t id, std::vector<uint8_t>& out) {
     shm::Hold h(g->lock);
     Surface* s = find(id);
     if (!s) return kIOReturnNotFound;
-    s->refs++;
+    if (!reserve_client(*s)) return kIOReturnNoMemory;
     p = s->p;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id); return kIOReturnNoMemory; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { release_client(id, false); return kIOReturnNoMemory; }
   reply(p, id, l, out);
   return 0;
 }
@@ -463,11 +732,77 @@ bool layout(Props& p) {
   return layout_at(p, kRowAlign);
 }
 
-void port_gone(uint32_t id) { drop_global(id); }
+// Apfelkern: the last send right ends this port's single implicit use.
+void port_gone(uint32_t id) {
+  change_shared_use(id, false);
+  drop_global(id);
+}
+
+// Apfelkern: called on verified task destruction, including by a reaper.
+void task_gone(int task, int32_t pid) { release_image(task, pid); }
+
+// Apfelkern: only an actual host wait proves that no thread can still
+// punch a hole in a range. Never reclaim based on an elapsed deadline.
+// The holder may have died before asking the GPU, so require a fresh ack.
+void after_wait(int32_t pid) {
+  if (!g || pid <= 0) return;
+  {
+    shm::Hold h(g->lock);
+    bool recovered = false;
+    for (unsigned i = 0; i < (kMaxSurfaces + 63) / 64; ++i) {
+      uint64_t bits = g->scrubbing[i];
+      while (bits) {
+        const unsigned index = i * 64 + __builtin_ctzll(bits);
+        bits &= bits - 1;
+        Surface& s = g->s[index];
+        if (!s.used || !s.scrub_pid) {
+          finish_scrub(s);
+          continue;
+        }
+        if (!s.dying || s.scrub_pid != pid) continue;
+        if (!s.scrub_later && !s.ack_after) {
+          if (s.on_gpu) s.ack_after = 1;
+          else s.scrub_later = true;
+        }
+        recovered = true;
+      }
+    }
+    if (recovered) {
+      // The owner may have stopped between a flag and its summary count.
+      // Reconcile both under the same lock before handing off the slot.
+      uint32_t clears = 0, acks = 0;
+      for (auto& s : g->s) {
+        if (!s.used || !s.dying) continue;
+        clears += s.scrub_later;
+        acks += s.ack_after != 0;
+      }
+      g->pending_acks.store(acks, std::memory_order_relaxed);
+      g->pending_clears.store(clears, std::memory_order_relaxed);
+      g->next_poll = 0;
+      for (auto& s : g->s)
+        if (s.used && s.dying && s.scrub_pid == pid) finish_scrub(s);
+    }
+  }
+  retry_clear();
+  if (!g->pending_acks.load(std::memory_order_relaxed)) return;
+  // Start no more than 32 polls, for up to 5 ms. A final request or
+  // punch can finish later. Never wait for an in-flight holder to go away.
+  const uint64_t until = retry_clock() + 5;
+  for (unsigned i = 0; i < 32 && retry_clock() < until; ++i)
+    if (!retry_retirement()) break;
+}
+
+// Apfelkern: IPC owns task slot allocation. Never acquire IPC under this lock.
+void task_owner(int task, int32_t pid) {
+  if (!g) return;  // task zero precedes IOSurface initialization
+  shm::Hold h(g->lock);
+  g->owners[task].live_pid = pid;
+}
 
 void init() {
   if (!g) g = shm::make<Table>();
   g->next_id = 1;
+  task_owner(ipc::current_task(), proc::self_pid());
 }
 
 // How many refused creates this process has logged: allocation failures, and the compressed
@@ -478,13 +813,21 @@ static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void reset() {
   new (&g_local_lock) std::mutex();
+  // Apfelkern: the old mappings and GPU connection still exist before VM reset.
+  if (g) release_image(ipc::current_task(), proc::self_pid());
   g_local.clear();
   g_map_diagnostics = 0;
   g_fails_logged = 0;
   g_fallbacks_logged = 0;
 }
 
-void reset_after_fork() {
+void reset_after_fork(bool child) {
+  // Apfelkern: the child inherits the VM, not the parent's client claims.
+  // In-place exec uses the old mappings to drain its own uses in reset().
+  if (child) {
+    for (const auto& l : g_local) vm::release(l.addr, l.len);
+    g_local.clear();
+  }
   // Held, perhaps, by a thread of the parent's that is not here.
   new (&g_local_lock) std::mutex();
   g_map_diagnostics = 0;
@@ -544,14 +887,23 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       uint64_t ram_size = 0, ram_at = 0;
       const uint64_t ram_len = kStatePage + p.alloc_size;
       bool in_ram = gpu::surface_ram(nullptr, &ram_size);  // Apfelkern: size only
-      if (in_ram) retry_clear();
+      if (in_ram) {
+        retry_clear();
+        // At most two short probes per allocation, outside the table lock.
+        retry_retirement();
+        retry_retirement();
+      }
       {
         shm::Hold h(g->lock);
         in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
         for (auto& s : g->s)
           if (!s.used) {
             id = g->next_id++;
-            s = {true, id, 1, p, in_ram, false, false, false, ram_at, ram_len};
+            s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0};
+            if (!reserve_client(s)) {
+              s.used = false;
+              return kIOReturnNoMemory;
+            }
             break;
           }
       }
@@ -561,7 +913,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       }
       Local l;
       if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
-        drop_global(id);
+        release_client(id, false);
         create_failed("cannot map its memory", p, kIOReturnNoMemory);
         return kIOReturnNoMemory;
       }
@@ -628,15 +980,27 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return rc;
     }
     case 35: {  // create a mach port(id, options) -> name
-      if (in.empty()) return kIOReturnBadArgument;
+      // Apfelkern: a port keeps its own use, separate from local use counts.
+      // Reserve the backing first and publish the right only after the debit
+      // on its eventual final release has a matching increment.
+      if (in.empty() || in[0] > UINT32_MAX || out.empty()) return kIOReturnBadArgument;
+      const auto id = static_cast<uint32_t>(in[0]);
       {
         shm::Hold h(g->lock);
-        Surface* s = find(static_cast<uint32_t>(in[0]));
+        Surface* s = find(id);
         if (!s) return kIOReturnNotFound;
-        s->refs++;  // held until the last send right goes away
+        if (s->refs == INT32_MAX) return kIOReturnNoMemory;
+        ++s->refs;
       }
-      if (out.empty()) out.resize(1);
-      out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, in[0]);
+      if (!change_shared_use(id, true)) {
+        drop_global(id);
+        return kIOReturnNoMemory;
+      }
+      out[0] = ipc::kobject_port(mig::Kobj::kIoSurface, id);
+      if (!out[0] || out[0] == UINT32_MAX) {
+        port_gone(id);
+        return kIOReturnNoMemory;
+      }
       return 0;
     }
     // Properties and bookkeeping the kernel only stores: values, attachments, purgeable
@@ -653,12 +1017,26 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
   uint32_t id = static_cast<uint32_t>(p[0]);
   switch (index) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      auto* n = reinterpret_cast<std::atomic<uint64_t>*>(l.addr + kStUseCount);
-      if (index == 0) n->fetch_add(1);
-      else if (n->load()) n->fetch_sub(1);
-      return 0;
+      // Apfelkern: an unmapping cannot race the use-count update.
+      std::lock_guard<std::mutex> hold(g_local_lock);
+      for (const Local& l : g_local) {
+        if (l.id != id) continue;
+        retry_debits(l);
+        // Apfelkern: one global use per using process. An unbalanced
+        // decrement must not borrow another client's or a live port's use.
+        shm::Hold h(g->lock);
+        Client** slot = client_slot(id);
+        if (!slot || !*slot) return static_cast<uint32_t>(kIOReturnNotFound);
+        unsigned& uses = (*slot)->uses;
+        if (!index) {
+          if (uses == UINT32_MAX) return static_cast<uint32_t>(kIOReturnBadArgument);
+          if (!uses++) adjust_uses(l.addr, true);
+        } else if (uses && !--uses) {
+          adjust_uses(l.addr, false);
+        }
+        return 0;
+      }
+      return static_cast<uint32_t>(kIOReturnNotFound);
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
       Local l;
@@ -684,9 +1062,7 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       // the client it already had, and once more as that client ends.
       Local l;
       if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      detach(id);
-      drop_global(id);
-      return 0;
+      return release_client(id, true) ? 0 : static_cast<uint32_t>(kIOReturnNotFound);
     }
     case 8: case 9:  // remove bridged values / bulk attachments
       return 0;
@@ -705,19 +1081,18 @@ bool hold(uint32_t id, Props* layout_out, void** base) {
     Surface* s = find(id);
     if (!s) return false;
     p = s->p;
-    s->refs++;
+    if (!reserve_client(*s)) return false;
     in_ram = s->in_ram, ram_at = s->ram_at;
   }
   Local l;
-  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { drop_global(id); return false; }
+  if (!attach(id, p.alloc_size, false, &l, in_ram, ram_at)) { release_client(id, false); return false; }
   *layout_out = p;
   *base = reinterpret_cast<void*>(l.addr + kStatePage);
   return true;
 }
 
 void unhold(uint32_t id) {
-  detach(id);
-  drop_global(id);
+  release_client(id, true);
 }
 
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {

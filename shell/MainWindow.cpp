@@ -47,19 +47,6 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
   });
   view_ = new PanelView(link_, options_.unpaced, this);
   connect(view_, &PanelView::filesDropped, this, &MainWindow::dropFiles);
-  connect(view_, &PanelView::spotlightRequested, this, [this] {
-    if (closing_ || options_.root.isEmpty() || !link_->connected()) return;
-    // The guest consumes only the presence of this empty file. There is
-    // no clipboard payload, host command or app path supplied by the user.
-    const QString folder = ClipboardShare::folderIn(options_.root);
-    QFile request(folder + QStringLiteral("/open-spotlight"));
-    if (!QDir().mkpath(folder) || !request.open(QIODevice::WriteOnly | QIODevice::NewOnly)) {
-      if (!request.exists()) qWarning() << "Apfelkern could not request Spotlight";
-      return;
-    }
-    request.close();
-    qInfo() << "Apfelkern requested Spotlight";
-  });
   setCentralWidget(view_);
 
   log_ = new QPlainTextEdit(this);
@@ -283,9 +270,6 @@ void MainWindow::startKernel() {
     if (!kernelLog_.open(QIODevice::WriteOnly | QIODevice::Truncate)) log(tr("shell: cannot write %1").arg(kernelLog_.fileName()));
   }
   log(tr("shell: %1 %2").arg(options_.kernel, args.join(QLatin1Char(' '))));
-  // Never replay a tap after a crash or a restart.
-  if (!options_.root.isEmpty())
-    QFile::remove(ClipboardShare::folderIn(options_.root) + QStringLiteral("/open-spotlight"));
   process_.start(options_.kernel, args);
 }
 

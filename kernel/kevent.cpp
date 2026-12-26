@@ -8,12 +8,14 @@
 #include <pthread.h>
 #include <poll.h>
 #include <sys/epoll.h>
+#include <sys/mman.h>
 #include <sys/eventfd.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
 #include <atomic>
+#include <type_traits>
 #include <cerrno>
 #include <new>
 #include <climits>
@@ -80,7 +82,7 @@ struct Knote {
   uint64_t deadline; // timers (mach absolute)
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
-  int edge_fd = -1;
+  int edge_fd;  // -1 when attached without a private edge descriptor
   uint64_t edge_token;  // Apfelkern: generation cookie for an edge or Mach port hook
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
@@ -94,7 +96,7 @@ struct Knote {
   uint32_t delivered;         // events handed out (diagnostics)
   uint32_t activations;       // activate() calls: tells one that came while g_lock was dropped
   uint16_t kq_prev, kq_next;  // 1-based intrusive doubly-linked list on owning Kq (0 = null)
-  int16_t timer_pos = -1;     // index in g_timer_knotes (-1 = not listed)
+  int16_t timer_pos;          // index in g_timer_knotes (-1 = not listed)
 };
 
 struct Kq {
@@ -127,7 +129,18 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 // thundering-herding every thread sleeping on any workloop in the process.
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
-Knote g_knotes[kMaxKnotes];
+// Apfelkern: keep unused pages demand-zero. Install nonzero sentinels only on attachment.
+static_assert(std::is_trivially_default_constructible_v<Knote>);
+alignas(4096) constinit Knote g_knotes[kMaxKnotes]{};
+#if defined(__x86_64__) && defined(MADV_NOHUGEPAGE)
+// Apfelkern: on Linux x86-64, adjacent globals can otherwise fault in the entire
+// table on hosts with transparent huge pages enabled. Hint only our
+// page-aligned range before ordinary constructors touch nearby globals.
+__attribute__((constructor(101))) void knote_page_hint() {
+  static_assert(sizeof(g_knotes) % 4096 == 0);
+  (void)madvise(g_knotes, sizeof g_knotes, MADV_NOHUGEPAGE);
+}
+#endif
 // One past the highest knote slot this process has used (slots are handed out lowest
 // first, so the used ones sit at the bottom): what a scan of the table has to cover. The
 // table is megabytes; a process has tens to hundreds of knotes.
@@ -622,6 +635,9 @@ int free_knote() {
 
 void attach_knote(int i, int kq) {
   Knote& k = g_knotes[i];
+  k = {};  // Apfelkern: initialize on attachment, including slot reuse
+  k.edge_fd = -1;
+  k.timer_pos = -1;
   k.used = true;
   k.kq = kq;
   uint16_t head = g_kqs[kq].knote_head;
@@ -993,9 +1009,8 @@ int apply(int kq, const Kev& c) {
     if (!(c.flags & EV_ADD)) return d::ENOENT_;
     i = free_knote();
     if (i < 0) return d::ENOMEM_;
-    Knote& k = g_knotes[i];
-    k = {};
     attach_knote(i, kq);
+    Knote& k = g_knotes[i];
     k.kev = c;
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
@@ -1106,7 +1121,10 @@ int apply(int kq, const Kev& c) {
       }
     }
     if (c.filter == EVFILT_MEMORYSTATUS) {  // Apfelkern: update interest without replay.
-      if (c.fflags & ~k.kev.fflags & pressure::kWarn) k.p_execs = pressure::kNormal;
+      // Apfelkern: adding another severity must not replay the current
+      // subscription. Re-arm only a newly requested active severity.
+      const uint32_t added = c.fflags & ~k.kev.fflags;
+      if (added & k.p_execs & (pressure::kWarn | pressure::kCritical)) k.p_execs = pressure::kNormal;
       k.kev.fflags = c.fflags;
       k.p_pending &= c.fflags;
       k.active = k.p_pending != 0;
@@ -1636,7 +1654,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
     }
     g_knotes[i].kev = c;
@@ -1663,7 +1680,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }
@@ -1678,7 +1694,6 @@ int apply_workloop(int kq, const Kev& c) {
     if (i < 0) {
       i = free_knote();
       if (i < 0) return d::ENOMEM_;
-      g_knotes[i] = {};
       attach_knote(i, kq);
       g_knotes[i].kev = c;
     }

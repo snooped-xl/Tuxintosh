@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Package download only. No installation and no package maintainer scripts.
+set -eu
+cd "$(dirname "$0")"
+umask 077
+mkdir -p .vendor
+tmp=$(mktemp -d .vendor/verify-XXXXXXXX)
+trap 'rm -f -- "$tmp"/*.deb "$tmp/gnome-ssh-askpass" "$tmp/copyright"; rmdir "$tmp"' EXIT
+version=1:9.6p1-3ubuntu13.20
+package=ssh-askpass-gnome:amd64
+deb_hash=2b7c608c3f0819622aa3478daee42bb8feb2b188ced26e979246dc48a31cc02d
+elf_hash=55df6a82f7a141592e3dc0f19d460f511850445317c524cc069cedc1851787c9
+license_hash=b6be93136b065505bf4fa315914a8c31c2a07865e7b5152dc1cbca324d86c860
+apt-cache show "$package=$version" | grep -Fxq "SHA256: $deb_hash"
+(cd "$tmp" && apt-get download "$package=$version")
+set -- "$tmp"/*.deb
+[ "$#" -eq 1 ] && [ -f "$1" ] || exit 1
+printf '%s  %s\n' "$deb_hash" "$1" | sha256sum -c --status
+dpkg-deb --fsys-tarfile "$1" | tar -xOf - ./usr/lib/openssh/gnome-ssh-askpass > "$tmp/gnome-ssh-askpass"
+dpkg-deb --fsys-tarfile "$1" | tar -xOf - ./usr/share/doc/ssh-askpass-gnome/copyright > "$tmp/copyright"
+printf '%s  %s\n' "$elf_hash" "$tmp/gnome-ssh-askpass" "$license_hash" "$tmp/copyright" | sha256sum -c --status
+chmod 0500 "$tmp/gnome-ssh-askpass"
+mv -fT -- "$tmp/gnome-ssh-askpass" gnome-ssh-askpass
+mv -fT -- "$tmp/copyright" gnome-ssh-askpass.copyright

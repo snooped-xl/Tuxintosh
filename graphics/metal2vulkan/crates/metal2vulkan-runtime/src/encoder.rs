@@ -2308,6 +2308,9 @@ impl Parameters {
                 FieldValue::Word(_)
                 | FieldValue::VertexStride(_)
                 | FieldValue::TessellationFactors
+                | FieldValue::TessellationFactorInstanceStride
+                | FieldValue::TessellationFactorBytes
+                | FieldValue::TessellationFactorScale
                 | FieldValue::PatchIndices
                 | FieldValue::ControlPointIndices
                 | FieldValue::AlphaTestReference

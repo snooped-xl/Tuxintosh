@@ -9,6 +9,7 @@
 #include <sys/sysinfo.h>
 #ifdef __x86_64__
 #include <sys/stat.h>
+#include "halt_protocol.h"  // Apfelkern
 #include "path.h"  // Apfelkern: private shutdown request in this boot's scratch directory
 #endif
 #include <sys/uio.h>
@@ -265,8 +266,8 @@ const Entry kEntries[] = {
 #endif
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {
-      int32_t lvl = proc::memorystatus_level();
-      return i32(lvl >= 25 ? 1 : lvl >= 12 ? 2 : 4);
+      // Apfelkern: pressure level and the notification must agree.
+      return i32(proc::dispatch_pressure_level());
     }},
     {"vm.swapusage", {2, 5}, [] {
       struct SwapUsage { uint64_t total, avail, used; uint32_t page_size, encrypted; };
@@ -377,6 +378,41 @@ constexpr char kResolve4Name[] = "net.idroid.resolve4";
 constexpr char kHaltName[] = "kern.apfelkern_halt_requested";
 constexpr int32_t kHaltOid = 0x1ffd;
 
+// Apfelkern: fixed-size monitor API. Legacy remains read-only, even on
+// interactive boots. Neither reserved name can fall through to dynamic keys.
+constexpr char kTransitionName[] = "kern.apfelkern_halt_transition";
+constexpr int32_t kTransitionOid = 0x1ffc;
+
+Sys halt_transition(const uint64_t* a, bool name_to_oid) {
+  auto& protocol = apfelkern::halt::protocol;
+  const int32_t pid = proc::self_pid(), parent = proc::ppid_of(pid);
+  const auto& cred = proc::cred();
+  char image[128]{};
+  if (proc::assumed_identity() || !proc::path_of(parent, image, sizeof image) ||
+      !protocol.authorized(pid, cred.ruid, cred.euid, parent, proc::task_of_pid(parent) >= 0, image))
+    return Sys::fail(d::EPERM_);
+  if (!name_to_oid && (a[4] || a[5])) {
+    int32_t action = 0;
+    if (a[2] || a[3] || !a[4] || a[5] != sizeof action) return Sys::fail(d::EINVAL_);
+    if (!copy_in(&action, a[4], sizeof action)) return Sys::fail(d::EFAULT_);
+    if (action < apfelkern::halt::Ready || action > apfelkern::halt::Cancel)
+      return Sys::fail(d::EINVAL_);
+    if (action == apfelkern::halt::Confirm) proc::app_exit_fence();
+    const int result = protocol.step(action);
+    if (result >= 0) proc::app_exit_phase(action);
+    return result < 0 ? Sys::fail(d::err(-result)) : Sys::ok();
+  }
+  if (!a[3]) return Sys::fail(d::EFAULT_);
+  uint64_t cap = 0, size = sizeof(int32_t);
+  if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (!a[2]) return Sys::ok();
+  if (cap < size) return Sys::fail(d::ENOMEM_);
+  const int32_t value = name_to_oid ? kTransitionOid : protocol.step(apfelkern::halt::Inspect);
+  if (value < 0) return Sys::fail(d::err(-value));
+  return copy_out(a[2], &value, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
+
 Sys halt_request(const uint64_t* a, bool name_to_oid) {
   if (!name_to_oid && (a[4] || a[5])) return Sys::fail(d::EPERM_);
   const char* dir = path::shm_dir();
@@ -399,7 +435,9 @@ Sys halt_request(const uint64_t* a, bool name_to_oid) {
     const int32_t parent = proc::ppid_of(proc::self_pid());
     if (parent > 1 && proc::task_of_pid(parent) < 0) return Sys::fail(d::ESRCH_);
     struct stat st{};
-    value = lstat(file, &st) == 0 && S_ISREG(st.st_mode) && st.st_uid == getuid();
+    value = !apfelkern::halt::protocol.interactive() && lstat(file, &st) == 0 &&
+            S_ISREG(st.st_mode) && st.st_uid == getuid();
+    if (value) proc::app_exit_phase(5);
   }
   if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
   uint64_t cap = 0, size = sizeof value;
@@ -589,6 +627,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     size_t nl = a[5];
     while (nl && nm[nl - 1] == 0) --nl;
 #ifdef __x86_64__
+    if (nl == sizeof kTransitionName - 1 && !memcmp(nm, kTransitionName, nl))
+      return halt_transition(a, true);  // Apfelkern
     if (nl == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, nl))
       return halt_request(a, true);  // Apfelkern
 #endif
@@ -688,6 +728,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
 #ifdef __x86_64__
+  if (n == 1 && name[0] == kTransitionOid) return halt_transition(a, false);  // Apfelkern
   if (n == 1 && name[0] == kHaltOid) return halt_request(a, false);  // Apfelkern
 #endif
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
@@ -733,6 +774,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (!g_boottime.sec) g_boottime.sec = time(nullptr) - 60;
   const char* nm = reinterpret_cast<const char*>(a[0]);
 #ifdef __x86_64__
+  if (a[1] == sizeof kTransitionName - 1 && !memcmp(nm, kTransitionName, a[1]))
+    return halt_transition(a, false);  // Apfelkern
   if (a[1] == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, a[1]))
     return halt_request(a, false);  // Apfelkern
 #endif

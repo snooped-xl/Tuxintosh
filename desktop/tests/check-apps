@@ -1,0 +1,97 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Use synthetic XDG trees and temporary guests only. No applications are started."""
+import hashlib, json, os, plistlib, runpy, shutil, stat, subprocess, tempfile
+from pathlib import Path
+
+here=Path(__file__).resolve().parent
+src=here.parent
+def manager(path,icons):
+    api=runpy.run_path(str(path))["sync_root"].__globals__
+    api["PORTAL"]=icons.parent/"fixture-portal"
+    api["PORTAL"].mkdir(exist_ok=True)
+    (api["PORTAL"]/"SurfaceHost").write_bytes(b"fixture for wrapper copy check")
+    api["IconIndex"]._roots=lambda self:([(icons,0)],[])
+    return api
+
+with tempfile.TemporaryDirectory(dir=here) as tmp:
+    d=Path(tmp);home=d/"home"; home.mkdir()
+    usr=d/"usr"; local=home/".local/share";guest=d/"guest";guest.mkdir()
+    sysapps=usr/"applications"; apps=local/"applications"; icons=local/"icons"
+    for p in (sysapps,apps,icons):p.mkdir(parents=True)
+    os.environ.clear()
+    os.environ.update(PATH="/usr/bin:/bin",HOME=str(home),LANG="en_GB.UTF-8@variant",
+                      XDG_DATA_HOME=str(local),XDG_DATA_DIRS="relative:"+str(usr)+":"+str(usr),
+                      XDG_CURRENT_DESKTOP="COSMIC:GNOME")
+    api=manager(src/"linux-apps",icons)
+    assert api["desktop_dirs"]()==[apps,sysapps]
+    def put(app_id,name,extra="",directory=sysapps):
+        p=directory/(app_id+".desktop")
+        p.parent.mkdir(parents=True,exist_ok=True)
+        p.write_text("[Desktop Entry]\nType=Application\nName="+name+"\nExec=/usr/bin/true argument-to-never-index %U\n"+extra+"\n")
+        return p
+    put("kitty","Kitty","GenericName=Terminal Emulator\nKeywords=Console;Terminal;\nTryExec=true\nCategories=System;TerminalEmulator;")
+    put("apfelkern","Launcher")
+    put("hidden","System hidden")
+    put("hidden","Masked","Hidden=true",apps)
+    put("nodisplay","No Display","NoDisplay=true")
+    put("other","Other","OnlyShowIn=KDE;")
+    put("miss","Missing","TryExec=/nonexistent/tuxintosh-missing-probe")
+    put("wrong","Wrong","NotShowIn=COSMIC;")
+    put("badquote","Bad",'Exec="unterminated')
+    put("acme/sub","Nested","OnlyShowIn=GNOME;\nNotShowIn=KDE;")
+    put("uk","US","Name[en_GB]=UK\nName[en_GB@variant]=England\nKeywords[en_GB@variant]=Rain;Sleet;\nKeywords=US;")
+    put("collision","Notes")
+    put("apple","Calendar")
+    (guest/"System/Applications/Calendar.app").mkdir(parents=True)
+    put("private","Private","Keywords=Sanity; /not/a/path ;safe;")
+    put("swap","Old")
+    put("owner","Synthetic owner")
+    put("filter","Future")
+    put("priority","Under","OnlyShowIn=GNOME;\nNotShowIn=COSMIC;")
+    put("priority2","Priority","OnlyShowIn=COSMIC;\nNotShowIn=GNOME;")
+    put("user","System User");put("user","Local User",directory=apps)
+    native=guest/"Applications/Notes.app";native.mkdir(parents=True)
+    (native/"native.txt").write_text("test")
+    cat=api["scan_desktop_entries"]()
+    assert set(cat)=={"kitty","acme-sub","uk","collision","apple","private","swap","owner","filter","priority2","user"},set(cat)
+    assert cat["uk"]["name"]=="England" and "Sleet" in api["search_terms"](cat["uk"])
+    assert cat["user"]["name"]=="Local User"
+    assert all("/" not in v for v in api["search_terms"](cat["private"]))
+    def sync():return api["sync_root"](guest,src)
+    def manifest():return json.loads((guest/api["GUEST_LINUX"].lstrip("/")/"manifest.json").read_text())["apps"]
+    def read_info(app):return plistlib.loads((app/"Contents/Info.plist").read_bytes())
+    first=sync()
+    assert first["created"]==len(cat)
+    base=guest/"Applications"
+    info=read_info(base/"Kitty.app")
+    assert info["TuxintoshApplication"] and info["ApfelkernTerminal"]
+    assert {"Kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"]) or {"kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"])
+    assert "argument-to-never-index" not in str(info)
+    assert "LSUIElement" not in info and info["CFBundleExecutable"]=="SurfaceHost"
+    assert read_info(base/"Notes (Linux).app")["CFBundleDisplayName"]=="Notes (Linux)"
+    assert read_info(base/"Calendar (Linux).app")["CFBundleDisplayName"]=="Calendar (Linux)"
+    old=(base/"Kitty.app/Contents/Resources/AppIcon.icns").stat().st_mtime_ns
+    for _ in range(2):
+        warm=sync();assert all(not warm[k] for k in ("changed","created","removed","icons")),warm
+    # Rename one launcher, hide a second, leave a user document in a third wrapper.
+    owned=base/"Synthetic owner.app";(owned/"keep.me").write_text("preserve")
+    put("owner","Synthetic owner","Hidden=true",apps)
+    put("filter","Future","NoDisplay=true",apps)
+    put("swap","New")
+    put("kitty","Kitty","Keywords=Console;Profile;")
+    change=sync()
+    assert change["removed"]==2 and change["changed"]==1 and change["created"]==1 and change["icons"]==1,change
+    assert (owned/"keep.me").read_text()=="preserve" and (native/"native.txt").read_text()=="test"
+    assert not (base/"Old.app").exists() and not (base/"Future.app").exists() and (base/"New.app").is_dir()
+    assert (base/"Kitty.app/Contents/Resources/AppIcon.icns").stat().st_mtime_ns==old
+    assert "Profile" in read_info(base/"Kitty.app")["TuxintoshSearchTerms"]
+    # SurfaceHost validation stays byte-exact, including same-length tampering.
+    exe=base/"Kitty.app/Contents/MacOS/SurfaceHost";real=exe.read_bytes()
+    exe.write_bytes(b"X"+real[1:])
+    fix=sync();assert fix["changed"]==1 and fix["icons"]==0 and exe.read_bytes()==real,fix
+    assert set(manifest())==set(cat)-{"owner","filter"}
+    setup=guest/api["GUEST_SETUP"].lstrip("/")
+    subprocess.run(["/bin/sh","-n",setup],check=True)
+    assert "argument-to-never-index" not in setup.read_text() and b"mdimport" not in setup.read_bytes()
+    print("PASS visibility, locale, deduplication, nested IDs, Kitty, wrapper metadata, app collision, cleanup, safe native preservation, binary repair, startup syntax",flush=True)

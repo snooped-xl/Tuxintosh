@@ -12,5 +12,6 @@ entry = data / 'applications' / 'tuxintosh.desktop'
 entry.parent.mkdir(parents=True, exist_ok=True)
 # Desktop Exec arguments use double quotes and backslash escapes.
 quoted = '"' + str(launcher).replace('\\', '\\\\').replace('"', '\\"').replace('`', '\\`').replace('$', '\\$').replace('%', '%%') + '"'
-entry.write_text('[Desktop Entry]\nType=Application\nName=Tuxintosh\nComment=Launch the macOS desktop\nExec=' + quoted + '\nIcon=computer\nTerminal=false\nCategories=System;\nStartupWMClass=Apfelkern\n')
+icon = str(root / 'logo-light.png').replace('\\', '\\\\')
+entry.write_text('[Desktop Entry]\nType=Application\nName=Tuxintosh\nComment=Launch the macOS desktop\nExec=' + quoted + '\nIcon=' + icon + '\nTerminal=false\nCategories=System;\nStartupWMClass=Apfelkern\n')
 print('Installed ' + str(entry))

@@ -33,7 +33,9 @@
 //!    offset or static binding stride is not such a multiple is **pulled** (item 4), and so is one
 //!    whose static stride breaks the portability subset's rule (a multiple of
 //!    `minVertexInputBindingStrideAlignment` and at least as large), or that ends past its static
-//!    stride where the subset withholds `vertexAttributeAccessBeyondStride`;
+//!    stride where the subset withholds `vertexAttributeAccessBeyondStride`. A binding whose
+//!    stride is supplied at draw time uses the shader so it accepts any byte spacing. A
+//!    constant step keeps its known zero stride even if the layout is dynamic;
 //! 4. a fixed-function attribute whose offset or binding stride exceeds
 //!    `maxVertexInputAttributeOffset` / `maxVertexInputBindingStride` is **pulled** (read through
 //!    the buffer's device address, as item 7 does), as is an item 3 case. The pulled form needs
@@ -239,7 +241,11 @@ fn resolve<'a>(
         // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
         // device address instead (item 3): the device always has addresses and 64-bit integers
         // (`identity_domains`), so the pulled form needs nothing more.
-        let fetch = if limit.is_some() || unaligned {
+        // Apfelkern: per-bind layouts do not promise alignment,
+        // stride or coverage of the last attribute at pipeline creation.
+        // Use the existing per-bind shader fetch for these layouts alone.
+        // A constant step has an emitted stride of zero and remains fixed.
+        let fetch = if emitted.is_none() || limit.is_some() || unaligned {
             AttributeFetch::Pulled
         } else {
             fetch

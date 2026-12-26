@@ -2019,7 +2019,38 @@ fn select_one(
         cx.derivatives.insert(value);
     }
     let clamp_reference = clamps_reference(cx, comparison, sampler)?;
+    // Keep the native path on devices that swizzle borders from the image.
+    // Only a single normalized tap has a whole-texel replacement. The sampler
+    // word decides its filter and address modes at execution. Exclude implicit
+    // derivatives, offsets, planes and handles, which have different footprints
+    // or carry different state. An explicit level without mip filtering reads
+    // the same texel at every LOD.
+    let features = &cx.profile.fields().enabled.features;
+    let nearest_black = !(features.contains(&VkFeature::BorderColorSwizzle)
+        && features.contains(&VkFeature::BorderColorSwizzleFromImage))
+        && plane
+        && !decodes
+        && !two_plane
+        && matches!(source, Source::Combined(_))
+        && matches!(pixel, Pixel::Spec(_))
+        && matches!(
+            form,
+            Some(TexelForm {
+                conv: TexelConv::F32,
+                lanes: 4
+            })
+        )
+        && matches!(
+            op,
+            SampleOp::Sample {
+                lod: Lod::Level(_) | Lod::Base { .. },
+                dref: None,
+                offset: None,
+                ..
+            }
+        );
     let sampling = Sampling {
+        nearest_black,
         source,
         op,
         coord: id(cx, coord)?,

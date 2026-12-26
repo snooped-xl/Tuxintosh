@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "vm.h"
+#if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/nano_hint.h"  // Apfelkern: sparse nano allocations
+#endif
 
 #include <atomic>
 #include <cerrno>
@@ -29,6 +32,65 @@ std::atomic_flag g_lock = ATOMIC_FLAG_INIT;
 uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
 std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
+
+// Apfelkern: the low page bitmap omits the host-tracked sparse arenas.
+// Count mapped bytes, including no-access reservations but excluding holes.
+// The map is authoritative after a partial unmap, a fixed replacement or
+// an inherited mapping. Never charge these bytes to physical footprint.
+#ifdef __x86_64__
+std::atomic<uint64_t> g_sparse_generation{0};
+void sparse_changed() { g_sparse_generation.fetch_add(1, std::memory_order_release); }
+
+uint64_t sparse_bytes() {
+  static thread_local uint64_t generation = 0, cached = 0;
+  const uint64_t current = g_sparse_generation.load(std::memory_order_acquire);
+  if (generation == current) return cached;
+  int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return cached;  // leave the cache dirty for the next query
+  uint64_t total = 0, from = 0, to = 0;
+  // Consume only the hexadecimal interval prefix, even across read boundaries.
+  enum { Start, End, Rest } state = Start;
+  char buf[8192];
+  bool valid = true;
+  for (;;) {
+    ssize_t n = read(fd, buf, sizeof buf);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) { valid = n == 0 && state == Start; break; }
+    const char* p = buf;
+    const char* end = buf + n;
+    while (p < end) {
+      if (state == Rest) {
+        const auto* next = static_cast<const char*>(memchr(p, '\n', static_cast<size_t>(end-p)));
+        if (!next) break;
+        p = next + 1;
+        state = Start;
+        from = to = 0;
+        continue;
+      }
+      const char c = *p++;
+      if (state == Start && c == '-') { state = End; continue; }
+      if (state == End && c == ' ') {
+        if (to > from && in_host_tracked(from, to-from)) total += to-from;
+        state = Rest;
+        continue;
+      }
+      uint64_t& v = state == Start ? from : to;
+      if (c >= '0' && c <= '9') v = (v << 4) | static_cast<unsigned>(c - '0');
+      else if (c >= 'a' && c <= 'f') v = (v << 4) | static_cast<unsigned>(c - 'a' + 10);
+      else { close(fd); return cached; }
+    }
+  }
+  close(fd);
+  if (valid && current == g_sparse_generation.load(std::memory_order_acquire)) {
+    cached = total;
+    generation = current;
+  }
+  return valid ? total : cached;
+}
+#else
+void sparse_changed() {}
+uint64_t sparse_bytes() { return 0; }
+#endif
 
 constexpr int kMaxRoRanges = 256;
 Range g_ro_ranges[kMaxRoRanges];
@@ -189,6 +251,7 @@ void reserve_all() {
 
 void reset() {
   memobj::reset_local();
+  sparse_changed();  // Apfelkern: exec removes host-tracked mappings.
 #ifdef __x86_64__
   munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern
   munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
@@ -205,6 +268,7 @@ void reset() {
 
 void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
+  sparse_changed();  // Apfelkern
 #ifdef __x86_64__
   munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern: the nano allocator's regions
   munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
@@ -261,6 +325,9 @@ static bool in_alloc_range(uint64_t addr, uint64_t len) {
 }
 
 void mark(uint64_t addr, uint64_t len, bool v) {
+#ifdef __x86_64__
+  if (in_host_tracked(addr, len)) { sparse_changed(); return; }  // Apfelkern
+#endif
   if (!in_alloc_range(addr, len)) return;  // Apfelkern
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
@@ -294,7 +361,7 @@ bool claim(uint64_t addr, uint64_t len) {
 uint64_t mapped_bytes() {
   constexpr uint64_t kNestingPages = (kNestingEnd - kNestingStart) / kPage;
   uint64_t used = g_used_pages.load(std::memory_order_relaxed);
-  return (used > kNestingPages ? used - kNestingPages : 0) * kPage;
+  return (used > kNestingPages ? used - kNestingPages : 0) * kPage + sparse_bytes();
 }
 
 uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
@@ -305,6 +372,18 @@ uint64_t allocate(uint64_t len, uint64_t hint, uint64_t align) {
   auto search = [&](uint64_t from, uint64_t to) -> uint64_t {
     uint64_t p = step == 1 ? from : (from + step - 1) / step * step;
     while (p + n <= to) {
+#ifdef __x86_64__
+      // An anywhere allocation can spill out of its preferred range. Skip
+      // the remote arena even when a large aligned candidate straddles it.
+      // Marking it in g_bits would count unpopulated pages as guest memory.
+      constexpr auto remote_lo = (memobj::kRemoteLo - kGuestLo) / kPage;
+      constexpr auto remote_hi = (memobj::kRemoteHi - kGuestLo) / kPage;
+      static_assert(kDefaultRangeEnd <= memobj::kRemoteLo && memobj::kRemoteHi <= kHeapRangeLo);
+      if (p < remote_hi && p + n > remote_lo) {
+        p = (remote_hi + step - 1) / step * step;
+        continue;
+      }
+#endif
       uint64_t w = p >> 6;
       uint64_t bit = p & 63;
       uint64_t rem = g_bits[w] >> bit;
@@ -363,7 +442,7 @@ void release(uint64_t addr, uint64_t len) {
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
 #ifdef __x86_64__
   if (in_host_tracked(addr, len)) {  // Apfelkern: not reserved, so given back to the host
-    munmap(reinterpret_cast<void*>(addr), len);
+    if (!munmap(reinterpret_cast<void*>(addr), len)) sparse_changed();  // Apfelkern
     return;
   }
 #endif
@@ -382,6 +461,10 @@ bool is_heap_tag(uint32_t tag) {
   }
 }
 
+#ifdef __x86_64__
+static uint64_t map_big(uint64_t hint, uint64_t len, uint64_t align, int prot);
+#endif
+
 int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, int prot) {
   uint64_t len = round_up(size);
   if (!len) return 4;  // KERN_INVALID_ARGUMENT
@@ -396,11 +479,32 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     // needs more than the 12 GiB below kDefaultRangeEnd. So an allocation that finds no
     // place in its range takes one in the rest of the low range.
     uint64_t lo = kGuestLo, hi = kGuestHi;
+    // The low allocator aligns page indices relative to kGuestLo. An
+    // alignment larger than that base requires absolute-address alignment.
+    // A sparse reservation may also be larger than the entire low range.
+    const uint64_t effective_mask = mask | (kPage - 1);
+    if (effective_mask == UINT64_MAX || (effective_mask & (effective_mask + 1))) return 4;
+    align = effective_mask + 1;
+    const bool need_large = align > kGuestLo || len > hi - lo || in_big(addr, len);
 #else
     uint64_t lo = heap ? kHeapRangeLo : kGuestLo, hi = heap ? kHeapRangeHi : kDefaultRangeEnd;
 #endif
     uint64_t hint = (addr >= lo && addr < hi) ? addr : (heap ? kHeapRangeLo : kAllocHint);
+#ifdef __x86_64__
+    addr = need_large ? 0 : allocate(len, hint, align);
+    if (!addr && (need_large || len >= (1ull << 30))) {
+      // Atomically claim an unused range with the requested protections.
+      // A failed hint must never replace an existing mapping.
+      addr = map_big(*addr_io, len, align, prot);
+      ILOG(kVm, "vm_map large %#llx+%#llx mask %#llx flags %#x prot %d",
+           (unsigned long long)addr, (unsigned long long)len, (unsigned long long)mask, flags, prot);
+      if (!addr) return 3;  // KERN_NO_SPACE
+      *addr_io = addr;
+      return 0;
+    }
+#else
     addr = allocate(len, hint, align);
+#endif
     if (addr && (addr < lo || addr + len > hi)) {  // spilled out of its range
       mark(addr, len, false);
       addr = 0;
@@ -415,10 +519,16 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     // kernel refuses a place that is taken, unless the caller asks to overwrite.
     const int fixed = (flags & 0x4000) ? MAP_FIXED : MAP_FIXED_NOREPLACE;
     void* at = reinterpret_cast<void*>(addr);
-    if (mmap(at, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | fixed, -1, 0) != at) return 3;
+    // Apfelkern: use the actual host flags and advise only after exact placement.
+    const int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | fixed;
+    if (mmap(at, len, prot, map_flags, -1, 0) != at) return 3;
+#ifdef __linux__
+    nano_hint::mapped(at, len, prot, map_flags);
+#endif
     // Apfelkern: retire any snapshot hint covered by a successful
     // overwrite. A rejected fixed-address request must keep the old hint.
     if (flags & 0x4000) memobj::on_unmap(addr, len);
+    sparse_changed();  // Apfelkern: fixed sparse mapping or replacement
     *addr_io = addr;
     ILOG(kVm, "vm_map nano %#llx+%#llx flags %#x prot %d", (unsigned long long)addr, (unsigned long long)len,
          flags, prot);
@@ -446,12 +556,17 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 // Apfelkern: see vm.h. The host kernel is the allocator of this range: a mapping with
 // MAP_FIXED_NOREPLACE succeeds only at a free place.
 uint64_t reserve_big(uint64_t hint, uint64_t len, uint64_t align) {
+  return map_big(hint, len, align, PROT_NONE);
+}
+
+static uint64_t map_big(uint64_t hint, uint64_t len, uint64_t align, int prot) {
   len = round_up(len);
-  if (!len || len > kBigHi - kBigLo || align < kPage || (align & (align - 1))) return 0;
-  auto claim = [len](uint64_t at) {
+  if (!len || len > kBigHi - kBigLo || align < kPage || align >= kBigHi ||
+      (align & (align - 1))) return 0;
+  auto claim = [len, prot](uint64_t at) {
     void* want = reinterpret_cast<void*>(at);
-    void* got = mmap(want, len, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (got == want) return true;
+    void* got = mmap(want, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+    if (got == want) { sparse_changed(); return true; }  // Apfelkern
     if (got != MAP_FAILED) munmap(got, len);
     return false;
   };

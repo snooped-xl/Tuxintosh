@@ -27,8 +27,9 @@ add_executable(apfelkern
   shell/PanelLink.cpp
   shell/PanelView.cpp
   shell/HostCapture.cpp
+  shell/RelativeInput.cpp
   shell/GpuPanel.cpp
   shell/SetupAssistant.cpp
 )
 target_include_directories(apfelkern PRIVATE link)
-target_link_libraries(apfelkern PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGLWidgets Qt6::OpenGL xcb)
+target_link_libraries(apfelkern PRIVATE Qt6::Widgets Qt6::Network Qt6::OpenGLWidgets Qt6::OpenGL xcb xcb-xinput)

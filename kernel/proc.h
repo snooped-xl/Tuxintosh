@@ -14,6 +14,8 @@ namespace idroid::proc {
 
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
+void app_exit_fence();
+void app_exit_phase(int phase);  // Apfelkern: diagnostic lab marker only
 int32_t self_pid();
 void finish_reboot();  // Apfelkern: accepted launchd reboot only
 
@@ -42,9 +44,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
 trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
-trap::Sys kill(trap::Ctx& c, const uint64_t* a);
+trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route = 1);
 // Apfelkern: record service activity and select the signal for a termination request.
-trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate);
+trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate, int route = 7);
 trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
 bool path_of(int32_t pid, char* out, size_t cap);
@@ -70,6 +72,8 @@ bool take_child_exited();          // lock-free check-and-clear of child-exited 
 int32_t memorystatus_level();
 // Apfelkern: host warning or recovery for EVFILT_MEMORYSTATUS. No process shedding.
 uint32_t pressure_notice(uint64_t now_ns);
+// Apfelkern: kern.memorystatus_vm_pressure_level uses the dispatch note ABI.
+int32_t dispatch_pressure_level();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
 bool is_protected_daemon(const char* path);

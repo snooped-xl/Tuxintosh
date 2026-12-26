@@ -406,6 +406,10 @@ int main(int argc, char** argv) {
   // that to the launchd domain of the caller's user ID. So from here on the real and the
   // effective user ID are the user's, as loginwindow's are after a login. The saved one
   // stays 0.
+  // The session and the helpers it starts need the login user's primary group.
+  // The privileged shutdown and network monitors were already forked above.
+  extern int setgid(u32);
+  if (setgid(gid) != 0) return fail("setgid");
   if (setreuid(uid, 0) != 0 || seteuid(uid) != 0) return fail("setreuid");
   SLSPersistenceWillLaunchASNsWithCompletionHandler(SLSMainConnectionID(), 0, ^{}, 10.0);
   login_keychain(user);

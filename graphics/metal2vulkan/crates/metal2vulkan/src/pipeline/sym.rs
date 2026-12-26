@@ -590,6 +590,9 @@ pub enum PushField {
     TessellationFactorOffset,
     /// The tessellation factor buffer's `instanceStride` (`u32`), a control-stage field.
     TessellationFactorInstanceStride,
+    /// Logical buffer bytes remaining at `TessellationFactorAddress` (a `u32`), for an
+    /// unscaled per-instance or scaled constant step. An incomplete record culls its patch.
+    TessellationFactorBytes,
     /// The encoder's tessellation factor scale rounded to `half` (`float`), a control-stage field.
     TessellationFactorScale,
     /// The mipmap level count (`u32`) of the storage texture bound to the slot, 0 where the slot's

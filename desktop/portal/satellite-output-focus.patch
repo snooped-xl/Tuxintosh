@@ -1,0 +1,238 @@
+--- a/src/server/event.rs
++++ b/src/server/event.rs
+@@ -1003,7 +1003,12 @@
+ pub(super) struct OnOutput(pub Entity);
+ struct OutputName(String);
+ fn get_output_name(output: Option<&OnOutput>, world: &World) -> Option<String> {
+-    output.map(|o| world.get::<&OutputName>(o.0).unwrap().0.clone())
++    // wl_output.name was added in v4. An output can be usable without a
++    // name, or disappear while a focus event is queued. The window still
++    // needs X keyboard focus even when no RandR output can be identified.
++    let entity = output?.0;
++    let name = world.get::<&OutputName>(entity).ok()?;
++    Some(name.0.clone())
+ }
+
+ #[derive(Copy, Clone, PartialEq, Debug)]
+@@ -1209,7 +1214,9 @@
+         }
+     }
+
+-    server.done();
++    if server.version() >= client::wl_output::EVT_DONE_SINCE {
++        server.done();
++    }
+     drop(query);
+
+     update_window_output_offsets(output, global_output_offset, world, connection);
+@@ -1401,11 +1408,20 @@
+                     xdg.logical_size(dimensions.width, dimensions.height);
+                 }
+             }
++            Event::Name { name } => {
++                if let Ok(xdg) = state.world.get::<&XdgOutputServer>(target) {
++                    xdg.name(name.clone());
++                }
++                // Older wl_output versions may get a name via xdg-output.
++                // A core name, when present, remains authoritative.
++                if state.world.get::<&OutputName>(target).is_err() {
++                    let _ = state.world.insert_one(target, OutputName(name));
++                }
++            }
+             _ => simple_event_shunt! {
+                 state.world.get::<&XdgOutputServer>(target).unwrap(),
+                 event: zxdg_output_v1::Event => [
+                     Done,
+-                    Name { name },
+                     Description { description }
+                 ]
+             },
+--- a/src/server/tests.rs
++++ b/src/server/tests.rs
+@@ -160,6 +160,7 @@
+ #[derive(Default)]
+ struct FakeXConnection {
+     focused_window: Option<Window>,
++    focused_output: Option<String>,
+     windows: HashMap<Window, WindowData>,
+     set_window_dims_counter: usize,
+ }
+@@ -226,12 +227,13 @@
+     }
+
+     #[track_caller]
+-    fn focus_window(&mut self, window: Window, _output_name: Option<String>) {
++    fn focus_window(&mut self, window: Window, output_name: Option<String>) {
+         assert!(
+             self.windows.contains_key(&window),
+             "Unknown window: {window:?}"
+         );
+         self.focused_window = window.into();
++        self.focused_output = output_name;
+     }
+
+     fn raise_to_top(&mut self, window: Window) {
+@@ -505,7 +507,19 @@
+         TestObject<WlOutput>,
+         wayland_server::protocol::wl_output::WlOutput,
+     ) {
+-        self.testwl.new_output();
++        self.new_output_version(x, y, 4)
++    }
++
++    fn new_output_version(
++        &mut self,
++        x: i32,
++        y: i32,
++        output_version: u32,
++    ) -> (
++        TestObject<WlOutput>,
++        wayland_server::protocol::wl_output::WlOutput,
++    ) {
++        self.testwl.new_output_version(output_version);
+         self.run();
+         self.run();
+         let mut events = std::mem::take(&mut *self.registry.data.events.lock().unwrap());
+@@ -521,6 +535,7 @@
+         };
+
+         assert_eq!(interface, WlOutput::interface().name);
++        assert_eq!(version, output_version);
+         let output = TestObject::<WlOutput>::from_request(
+             &self.registry.obj,
+             Req::<WlRegistry>::Bind {
+@@ -1798,6 +1813,73 @@
+ }
+
+ #[test]
++fn output_focus_on_unnamed_v2_after_enter() {
++    let (mut f, comp) = TestFixture::new_with_compositor();
++    let (_client, output) = f.new_output_version(0, 0, 2);
++    let first = Window::new(1);
++    let (_one, id) = f.create_toplevel(&comp, first);
++    let (_two, _) = f.create_toplevel(&comp, Window::new(2));
++    f.testwl.move_surface_to_output(id, &output);
++    f.run();
++    f.testwl.focus_toplevel(id);
++    f.run();
++    assert_eq!(f.connection().focused_window, Some(first));
++    assert_eq!(f.connection().focused_output, None);
++}
++
++#[test]
++fn output_focus_before_enter_by_version() {
++    for version in [2, 3, 4, 1] {
++        let (mut f, comp) = TestFixture::new_with_compositor();
++        let (client, output) = f.new_output_version(0, 0, version);
++        let first = Window::new(1);
++        let (_one, id) = f.create_toplevel(&comp, first);
++        f.testwl.move_surface_to_output(id, &output);
++        f.run();
++        assert_eq!(f.connection().focused_window, Some(first));
++        let name = (version >= wl_output::EVT_NAME_SINCE).then_some("WL-1");
++        assert_eq!(f.connection().focused_output.as_deref(), name);
++        if version < wl_output::EVT_DONE_SINCE {
++            assert!(
++                !client
++                    .data
++                    .events
++                    .lock()
++                    .unwrap()
++                    .iter()
++                    .any(|event| matches!(event, wl_output::Event::Done))
++            );
++        }
++    }
++}
++
++#[test]
++fn output_focus_uses_xdg_name_only_if_core_name_is_absent() {
++    for (version, expected) in [(2, "XDG-1"), (4, "WL-1")] {
++        let (mut f, comp) = TestFixture::new_with_compositor();
++        let manager = f.enable_xdg_output();
++        let (client, output) = f.new_output_version(0, 0, version);
++        let xdg = f.create_xdg_output(&manager, client.obj.clone());
++        f.testwl
++            .get_xdg_output(&output)
++            .unwrap()
++            .name("XDG-1".into());
++        f.testwl.dispatch();
++        f.run();
++        f.run();
++        let window = Window::new(1);
++        let (_one, id) = f.create_toplevel(&comp, window);
++        f.testwl.move_surface_to_output(id, &output);
++        f.run();
++        assert_eq!(f.connection().focused_window, Some(window));
++        assert_eq!(f.connection().focused_output.as_deref(), Some(expected));
++        assert!(xdg.data.events.lock().unwrap().iter().any(|event| {
++            matches!(event, zxdg_output_v1::Event::Name { name } if name == "XDG-1")
++        }));
++    }
++}
++
++#[test]
+ fn output_offset_one_output() {
+     // If there is only one output, that output is always positioned at 0x0
+     let (mut f, _) = TestFixture::new_with_compositor();
+--- a/testwl/src/lib.rs
++++ b/testwl/src/lib.rs
+@@ -596,7 +596,9 @@
+             wl_output::Transform::Normal,
+         );
+         output_s.mode(wl_output::Mode::Current, 1000, 1000, 0);
+-        output_s.done();
++        if output_s.version() >= wl_output::EVT_DONE_SINCE {
++            output_s.done();
++        }
+         self.dispatch();
+         output_s
+     }
+@@ -865,7 +867,12 @@
+     }
+
+     pub fn new_output(&mut self) {
+-        self.state.last_output_global = Some(self.dh.create_global::<State, WlOutput, _>(4, ()));
++        self.new_output_version(4);
++    }
++
++    pub fn new_output_version(&mut self, version: u32) {
++        self.state.last_output_global =
++            Some(self.dh.create_global::<State, WlOutput, _>(version, ()));
+         self.display.flush_clients().unwrap();
+     }
+
+@@ -1145,8 +1152,12 @@
+         let output = data_init.init(resource, ());
+         state.output_counter += 1;
+         let name = format!("WL-{}", state.output_counter);
+-        output.name(name.clone());
+-        output.done();
++        if output.version() >= wl_output::EVT_NAME_SINCE {
++            output.name(name.clone());
++        }
++        if output.version() >= wl_output::EVT_DONE_SINCE {
++            output.done();
++        }
+         state.outputs.insert(
+             output.clone(),
+             Output {
+--- a/src/server/mod.rs
++++ b/src/server/mod.rs
+@@ -502,14 +502,14 @@
+         let (global_list, queue) = registry_queue_init::<MyWorld>(&connection).unwrap();
+         let qh = queue.handle();
+
+         let xdg_wm_base = global_list
+-            .bind::<XdgWmBase, _, _>(&qh, 2..=6, ())
++            .bind::<XdgWmBase, _, _>(&qh, 1..=6, ())
+             .expect("Could not bind xdg_wm_base");
+
+         if xdg_wm_base.version() < 3 {
+             warn!(
+-                "xdg_wm_base version 2 detected. Popup repositioning will not work, and some popups may not work correctly."
++                "xdg_wm_base version below 3 detected. Popup repositioning will not work, and some popups may not work correctly."
+             );
+         }
+
+         let compositor = global_list

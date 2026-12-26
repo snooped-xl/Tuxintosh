@@ -2,6 +2,7 @@
 
 #include "identity.h"
 #include "iokit.h"
+#include "mac_context.h"
 #ifdef __x86_64__
 #include "pc_hardware.h"  // Apfelkern: validated physical monitor dimensions.
 #endif
@@ -688,6 +689,38 @@ void add_network_stack() {
 // index is out of range, so without the service it never stops. Nothing here models the SMC's
 // keys: the endpoint has none (its client's selector 2). It hangs below IOResources, in the
 // IOService plane: the device tree's "smc" node is in IODeviceTree's alone.
+// Apfelkern: registry entry from tiann/iDroid 0318f3a5ea84.
+void add_credential_manager() {
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (g_nodes[i].cls == "AppleCredentialManager") return;
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  Node n;
+  n.name = n.cls = "AppleCredentialManager";
+  n.chain = {"AppleCredentialManager", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {{"IOClass", str("AppleCredentialManager")},
+                  {"IOProviderClass", str("IOResources")},
+                  {"IOUserClientClass", str("AppleCredentialManagerUserClient")}};
+  n.parent = parent;
+  g_nodes[parent].children.push_back(static_cast<int>(g_nodes.size()));
+  g_nodes.push_back(std::move(n));
+}
+
+mac_context::Table* contexts;
+
 void add_smc() {
   int parent = -1;
   uint64_t top = 0;
@@ -880,6 +913,7 @@ void load() {
   add_network_stack();
   add_smc();
   add_haptics();
+  if (identity::mac()) add_credential_manager();
   intel_display::attach();  // Apfelkern: after all permanent registry IDs have been assigned.
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
@@ -2349,7 +2383,7 @@ struct Framebuffer {
   uint64_t vram = 0, vram_bytes = 0;
   uint64_t cursor = 0, cursor_bytes = 0;
   uint32_t width = 0, height = 0;
-  bool watched = false;
+  std::atomic<bool> watched{false};
 };
 Framebuffer g_fb;
 constexpr uint32_t kFbCursorMemory = 100, kFbVramMemory = 110;
@@ -2404,6 +2438,17 @@ bool fb_ready(const Node& n) {
     g_fb.vram = 0;
     return false;
   }
+  return true;
+}
+
+// Apfelkern: only the server (type 0) maps a display for scanout. A shared
+// client (type 1) can query modes or map memory first, even in this process.
+// A rejected map or a property query must not claim the panel or a VBL thread.
+int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
+  if (mtype != kFbCursorMemory && mtype != kFbVramMemory && mtype != 0) return kIOReturnUnsupported;
+  if ((mtype == kFbCursorMemory && !g_fb.cursor) || !fb_ready(n)) return kIOReturnNoMemory;
+  if (client_type != 0 || g_fb.watched.exchange(true)) return 0;
+
   // Apfelkern: a pipe may already have installed the first IOSurface. Keep the
   // same unlock callback across transitions so an outstanding read is released.
   if (intel_display::active()) {
@@ -2414,11 +2459,12 @@ bool fb_ready(const Node& n) {
   }
   hostlink::start();
   pthread_t watcher;
-  if (!g_fb.watched && create_host_thread(&watcher, nullptr, fb_watch, nullptr) == 0) {
+  if (create_host_thread(&watcher, nullptr, fb_watch, nullptr) == 0) {
     pthread_detach(watcher);
-    g_fb.watched = true;
+  } else {
+    g_fb.watched.store(false);  // retry on the next server mapping
   }
-  return true;
+  return 0;
 }
 
 // One call of the frame buffer's user client. `obytes` has the size the caller asked for.
@@ -2950,8 +2996,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       if (conforms(n, "IOFramebuffer")) {
         // Apfelkern: the cursor's shared memory, the card's memory, or an aperture of it.
-        if (!fb_ready(n) || (mtype == kFbCursorMemory && !g_fb.cursor)) { out.ret = kIOReturnNoMemory; return true; }
-        if (mtype != kFbCursorMemory && mtype != kFbVramMemory && mtype != 0) { out.ret = kIOReturnUnsupported; return true; }
+        if (int32_t r = fb_map(n, c.type, mtype)) { out.ret = r; return true; }
         ILOG(kMissing, "IOConnectMapMemory %s type %u", n.cls.c_str(), mtype);
         out.u64(mtype == kFbCursorMemory ? g_fb.cursor : g_fb.vram);
         out.u64(mtype == kFbCursorMemory ? g_fb.cursor_bytes : g_fb.vram_bytes);
@@ -3148,7 +3193,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       const bool frame_call = !log_on(Log::kTrap) &&
                               ((cls == "IOMobileFramebufferShim" && selector >= 4 && selector <= 6) ||
                                (cls == "IOSurfaceRoot" && selector == 58));
-      if (log_on(Log::kMissing) && !gpu_call && !frame_call) {
+      if (cls != "AppleCredentialManager" && log_on(Log::kMissing) && !gpu_call && !frame_call) {
         char hex[400] = {};
         uint32_t n = rq.size > 24 + 120 ? 120 : rq.size - 24;
         for (uint32_t k = 0; k < n; ++k) snprintf(hex + 3 * k, 4, "%02x ", rq.body[k]);
@@ -3160,7 +3205,41 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (scalar_out > 16) scalar_out = 16;
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
-      if (cls == "IOHIDResource") {
+      if (cls == "AppleCredentialManager") {
+#ifdef APFELKERN_CONTEXT_LAB
+        // Test guest only. Identify the length prefix, never log context data.
+        if (selector == 0 && inband.size() >= 33 && uint8_t(inband[4]) == 0x28) {
+          uint32_t n=0,count=0;
+          memcpy(&n,inband.data()+28,4);
+          if (n+36ull<=inband.size()) {
+            memcpy(&count,inband.data()+32+n,4);
+            logf("lab metadata count=%u size=%u",count,n);
+          }
+        }
+        logf("ctx-call pid=%d conn=%u sel=%u scalar=%zu in=%zu out=%u ool=%llu/%llu cmd=%x ver=%u", proc::self_pid(), cn.type, selector, scalars.size(), inband.size(), inband_out, (unsigned long long)ool_in_size, (unsigned long long)ool_out, inband.size()>=8?uint8_t(inband[4]):0, inband.size()>=8?uint8_t(inband[7]):0);
+        if (selector == 0 && inband.size() >= 24 && uint8_t(inband[4]) == 3) {
+          std::string p;
+          for (size_t k=24;k<inband.size();++k) {
+            unsigned char ch=uint8_t(inband[k]);
+            p += (ch >= 0x20 && ch < 0x7f) ? char(ch) : '.';
+          }
+          logf("ctx-policy %s", p.c_str());
+        }
+#endif
+        if (!contexts || async || cn.type || !scalars.empty() || ool_out || ool_in_size) {
+          out.ret = kIOReturnUnsupported;
+          return true;
+        }
+        out.ret = mac_context::method(*contexts, proc::cred().euid, proc::self_pid(), now_ns(),
+                                      selector, inband, obytes, oscal);
+#ifdef APFELKERN_CONTEXT_LAB
+        logf("ctx-lab pid=%d sel=%u cmd=%x ver=%d length=%zu room=%u sc=%u result=%x",
+             proc::self_pid(), selector, inband.size() >= 8 ? uint8_t(inband[4]) : 0,
+             inband.size() >= 8 ? uint8_t(inband[7]) : 0, inband.size(), inband_out, scalar_out, out.ret);
+#endif
+        if (out.ret) return true;
+        inband_out = static_cast<uint32_t>(obytes.size());
+      } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(*conn, selector, scalars, inband);
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
@@ -3525,6 +3604,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
+  contexts = new (shm::alloc(sizeof(mac_context::Table))) mac_context::Table{};
   // Apfelkern: allocate once before forking, before the optional GPU attaches.
   intel_display::shared = new (shm::alloc(sizeof(intel_display::Shared))) intel_display::Shared{};
 }

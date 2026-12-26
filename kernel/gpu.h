@@ -114,6 +114,8 @@ bool scanout_read(uint32_t id);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
+// Apfelkern: short, conservative check for an already quarantined range.
+bool surface_retired(uint32_t id);
 // The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
 // host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is
 // the device info's linear_row_alignment, read as reims-vgpu's guest kext reads it: a power of two

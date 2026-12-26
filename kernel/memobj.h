@@ -13,6 +13,11 @@
 
 namespace idroid::memobj {
 
+// Remote maps are published into this range before the target first touches
+// the mapping. Until that fault, its local allocation bitmap has no entry.
+inline constexpr uint64_t kRemoteLo = 0x410000000ull;
+inline constexpr uint64_t kRemoteHi = 0x4f0000000ull;
+
 // Creates the shared table (first process, before any fork).
 void init();
 

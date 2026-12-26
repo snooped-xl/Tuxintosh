@@ -5,6 +5,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <sys/sysmacros.h>
 #include <sys/syscall.h>
 #include <sys/uio.h>
 #include <time.h>
@@ -13,6 +14,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -53,8 +55,6 @@ struct Entry {
 
 constexpr int kEntries = 4096;
 constexpr int kRemoteMaps = 512;
-constexpr uint64_t kRemoteLo = 0x410000000ull;  // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
-constexpr uint64_t kRemoteHi = 0x4f0000000ull;
 constexpr uint64_t kCowMinSize = 64 * 1024;  // minimum size for zero-copy CoW snapshots
 constexpr uint64_t kHostPage = 4096;
 
@@ -75,6 +75,7 @@ struct RemoteMap {
 struct Table {
   shm::Lock lock;
   snapshot::Pressure snapshots;  // Apfelkern
+  snapshot::Pressure writable;  // Apfelkern: independent cursors and allocation budgets
   uint64_t next_generation;  // Apfelkern: assigned only while holding the table lock
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
@@ -341,6 +342,7 @@ int unused_snapshot_locked(int i) {
 // Frees the entries that no port names and no process maps. Lock held.
 void collect() {
   g->snapshots.bytes = 0;  // Apfelkern
+  g->writable.bytes = 0;  // Apfelkern: this pass already considers all classes
   // Apfelkern: release abandoned views before sampling root references.
   // Views dropped during the scan are deliberately left for the next pass.
   int freed = collect_views_locked();
@@ -562,28 +564,36 @@ bool resolve_range(uint64_t& index, uint64_t& offset, uint64_t size, uint64_t& l
   return true;
 }
 
-// Apfelkern: a few hundred successive large vm_copy snapshots can consume
-// several GiB before the count-based sweep. Reap only unlocked immutable
-// files without port references. Hold the exclusive lock through unlink.
-void collect_snapshots_locked(snapshot::Retired& retired) {
-  g->snapshots.bytes = 0;
+// Apfelkern: the VMA pin and final-right checks apply to both kinds of
+// backing. Never mix their allocation budgets. Leave unpinned roots for
+// the maps scan and keep the exclusive file description through unlink.
+void collect_pinned_locked(snapshot::Retired& retired, bool immutable) {
+  auto& pressure = immutable ? g->snapshots : g->writable;
+  pressure.bytes = 0;
   collect_views_locked();
-  int& cursor = g->snapshots.cursor;
-  for (int left = kEntries - 1; left && !retired.full(); --left) {
+  int& cursor = pressure.cursor;
+  // Only the additional writable sweep limits unsuccessful file probes.
+  // A live alias can keep many entries locked at once. Resume from the
+  // next slot on subsequent allocations without scanning them all again.
+  int probes = immutable ? kEntries : 64;
+  for (int left = kEntries - 1; left && !retired.full() && probes; --left) {
     if (++cursor >= kEntries) cursor = 1;
     const int i = cursor;
     const Entry& e = g->entries[i];
-    if (!e.used || !e.tracked || e.backing || !e.immutable ||
+    if (!e.used || !e.tracked || e.backing || e.immutable != immutable ||
         __atomic_load_n(&e.ports, __ATOMIC_ACQUIRE) != 0) continue;
+    --probes;
     const int fd = unused_snapshot_locked(i);
     if (fd < 0) continue;
     retired.append(fd, e.size);
     free_entry(i);
   }
-  // A full batch can contain many small snapshots. Charge only the bytes
-  // actually reclaimed against this budget so the next sweep catches up.
+  // Charge the bytes actually reclaimed on a full batch. Back off after
+  // a probe-limited pass to avoid repeated visits to a locked working set.
   if (retired.full() && retired.bytes < snapshot::kBudget)
-    g->snapshots.bytes = snapshot::kBudget - retired.bytes;
+    pressure.bytes = snapshot::kBudget - retired.bytes;
+  else if (!probes && !immutable)
+    pressure.bytes = snapshot::kBudget / 2;
 }
 
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
@@ -592,7 +602,8 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   snapshot::Retired retired;  // Apfelkern
   {
     shm::Hold h(g->lock);
-    if (g->snapshots.due()) collect_snapshots_locked(retired);  // Apfelkern
+    if (g->snapshots.due()) collect_pinned_locked(retired, true);  // Apfelkern
+    else if (g->writable.due()) collect_pinned_locked(retired, false);
     idx = allocate_entry_locked(len, immutable, ledger);
   }
   retired.finish();  // Apfelkern: outside the table lock
@@ -613,11 +624,14 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   }
   // Apfelkern: the initial port reference protects the entry while it
   // is being set up. Only publish the tracking flag once the pin exists.
-  if (immutable && len >= kCowMinSize) {
+  // Apfelkern: do not charge large sparse reservations or resources
+  // that carry a purgeable or tagged ledger. A remote map permanently
+  // demotes the root before the pending map becomes visible.
+  if (len >= kCowMinSize && (immutable || (ledger == Ledger::kNone && len <= 1024 * 1024))) {
     const bool pinned = snapshot::local(fd) && snapshot::pin(fd);
     shm::Hold h(g->lock);
     g->entries[idx].tracked = pinned;
-    if (pinned) g->snapshots.charge(len);
+    if (pinned) (immutable ? g->snapshots : g->writable).charge(len);
   }
   *index = idx;
   return fd;
@@ -659,6 +673,8 @@ struct MapInfo {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
+  uint32_t dev_major, dev_minor;  // Apfelkern: match the exact backing
+  uint64_t inode;
   char path[path::kMax];
 };
 
@@ -710,6 +726,13 @@ bool map_info(uint64_t addr, MapInfo* out) {
       out->shared = shared;
       while (*p == ' ') ++p;
       snprintf(out->path, sizeof out->path, "%s", p);
+      out->inode = 0;
+      // Apfelkern: parse the identity from this same VMA, only for memory-entry files.
+      if (strstr(out->path, "/.ikernel-shm/mem-")) {
+        unsigned long long ino;
+        if (sscanf(g_maps_line, "%*s %*s %*s %x:%x %llu", &out->dev_major, &out->dev_minor, &ino) == 3)
+          out->inode = ino;
+      }
       found = true;
     }
     return false;
@@ -1044,16 +1067,78 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
   }
 }
 
-// Fallback /proc/self/maps check for a shared mem-* mapping (only needed if LocalMap
-// missed, e.g. after eviction on an unusually huge process).
-// Apfelkern: only alias the requested bytes if the same shared VMA covers all of them.
-int entry_backing_maps(uint64_t addr, uint64_t len, uint64_t* file_off) {
-  MapInfo mi;
-  if (!map_info(addr, &mi) || !mi.shared || len > mi.hi - addr) return -1;
-  *file_off = mi.offset + (addr - mi.lo);
-  const char* m = strstr(mi.path, "/.ikernel-shm/mem-");
-  return m && !strstr(m, "(deleted)") ? atoi(m + strlen("/.ikernel-shm/mem-")) : -1;
+// Apfelkern: A numeric name in maps is a hint, not a reference. Use only a complete
+// root filename. The canonical open below also handles a shm parent with "..".
+int mapped_root(const MapInfo& mi) {
+  constexpr char prefix[] = "/.ikernel-shm/mem-";
+  const char* m = strstr(mi.path, prefix);
+  if (!m) return 0;
+  const char* digits = m + sizeof(prefix) - 1;
+  const char* end = digits + strlen(digits);
+  int id = 0;
+  auto r = std::from_chars(digits, end, id);
+  return *digits != '0' && r.ec == std::errc{} && r.ptr == end &&
+         id > 0 && id < kEntries ? id : -1;
 }
+
+// Hold the root across open, destination replacement and publication of
+// any alias. A recycled slot must never untrack or supply a different file.
+struct MappedRoot {
+  int id = 0, fd = -1;
+  uint64_t generation = 0, offset = 0;
+  bool clean = false;
+
+  MappedRoot() = default;
+  MappedRoot(const MappedRoot&) = delete;
+  MappedRoot& operator=(const MappedRoot&) = delete;
+  ~MappedRoot() {
+    if (fd >= 0) snapshot::close_backing(fd);
+    if (id) port_gone(id);
+  }
+  bool pin(int index, const MapInfo& mi, uint64_t addr, uint64_t len) {
+    if (!g || index <= 0 || index >= kEntries || !mi.inode ||
+        addr < mi.lo || addr >= mi.hi || len > UINT64_MAX - addr ||
+        mi.offset > INT64_MAX - (addr - mi.lo)) return false;
+    offset = mi.offset + (addr - mi.lo);
+    LocalMap lm{};
+    const bool cached = find_local_covering(addr, len, &lm);
+    if (cached && (lm.entry_id != index || !lm.generation || lm.shared != mi.shared ||
+                   lm.file_off + (addr - lm.lo) != offset)) return false;
+    bool tracked;
+    {
+      shm::Hold h(g->lock);
+      Entry& e = g->entries[index];
+      if (!e.used || e.backing || !e.generation || (mi.shared && e.immutable) ||
+          (cached && (lm.generation != e.generation || lm.immutable != e.immutable))) return false;
+      __atomic_add_fetch(&e.ports, 1, __ATOMIC_ACQ_REL);
+      id = index;
+      generation = e.generation;
+      tracked = e.tracked;
+      clean = cached && e.immutable && lm.cow_ro;
+    }
+    char name[path::kMax + 64];
+    file_of(id, name, sizeof name);
+    fd = snapshot::open_backing(name, O_RDONLY | O_NOFOLLOW);
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) || !S_ISREG(st.st_mode) || st.st_size < 0 ||
+        major(st.st_dev) != mi.dev_major || minor(st.st_dev) != mi.dev_minor ||
+        st.st_ino != mi.inode || offset > uint64_t(st.st_size) ||
+        len > uint64_t(st.st_size) - offset) return false;
+    // An interior mprotect can split a single exported buffer across
+    // several VMAs. Require a shared, uninterrupted run in this file.
+    for (uint64_t p = mi.hi; p < addr + len;) {
+      MapInfo next{};
+      if (!mi.shared || !map_info(p, &next) || next.lo != p || !next.shared ||
+          next.inode != mi.inode || next.dev_major != mi.dev_major || next.dev_minor != mi.dev_minor ||
+          next.offset != offset + (p - addr) || mapped_root(next) != id) return false;
+      p = next.hi;
+    }
+    // No untracked mapping is installed before this point. The port
+    // reference prevents the collector from recycling the verified root.
+    if (tracked && !snapshot::pin(fd)) untrack(id);
+    return true;
+  }
+};
 
 }  // namespace
 
@@ -1062,11 +1147,11 @@ void init() { ensure_table(); }
 namespace {
 
 // The first mapping of the guest's that ends above `at`, from the host's map (the PROT_NONE
-// reservation counts as unmapped).
+// reservation in the low range counts as unmapped).
 bool host_region(uint64_t at, Region* out) {
   const int fd = open("/proc/self/maps", O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
-  MapsReader reader(at, vm::kGuestLo, vm::kGuestHi);
+  auto reader = MapsReader::guest(at);
   bool found = false;
   for (ssize_t got; !found && (got = read(fd, g_maps_chunk, sizeof g_maps_chunk)) > 0;)
     found = reader.take(g_maps_chunk, static_cast<size_t>(got));
@@ -1510,18 +1595,16 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    // Fallback check only when creating a shared entry from an existing shared entry not in LocalMap.
-    if (!want_copy && g_local_count.load(std::memory_order_relaxed) >= kLocalMaps) {
-      uint64_t file_off = 0;
-      // Apfelkern: this rare fallback has no local generation. Prevent
-      // recycling between inspecting the host mapping and taking the view.
-      int shared_id, id = -1;
-      {
-        shm::Hold h(g->lock);
-        shared_id = entry_backing_maps(addr, len, &file_off);
-        if (shared_id > 0) id = shared_view_locked(shared_id, file_off, len, false, 0);
-      }
-      if (shared_id > 0) {
+    // Apfelkern: a remote alias, an evicted record or a protection change can leave
+    // a shared VMA uncached even when the local table is no longer full.
+    if (!want_copy && !covered) {
+      MapInfo mi;
+      const int shared_id = map_info(addr, &mi) && mi.shared ? mapped_root(mi) : 0;
+      if (shared_id) {
+        MappedRoot root;
+        if (!root.pin(shared_id, mi, addr, len)) return 6;
+        const uint64_t file_off = root.offset;
+        const int id = shared_view(root.id, file_off, len, false, root.generation);
         if (id < 0) return 6;
         *size = len;
         *name = port_for(id, no_write);
@@ -1667,6 +1750,62 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
 
 namespace {
 
+// Apfelkern: Install from a verified file description. Stage before reserving dst:
+// fixed replacement can overlap the source or remove its very last VMA.
+int remap_root(int id, const MapInfo& mi, uint64_t start, uint64_t len, uint64_t mask,
+               uint32_t flags, bool copy, uint64_t* addr) {
+  const bool alias = mi.shared && !copy;
+  MappedRoot root;
+  if (!root.pin(id, mi, start, len)) return 1;
+  // A private VMA can have changed even if it has since become read-only.
+  // Preserve those bytes before overwrite. A clean immutable CoW mapping
+  // can use the file pages directly.
+  // MAP_PRIVATE alone does not protect a clean page from future writes
+  // through a shared source. Freeze every readable mutable copy now.
+  const bool stage = !alias && !root.clean;
+  if (stage && !(mi.prot & PROT_READ)) return 2;  // preserve unreadable private contents
+  const int prot = stage ? PROT_READ | PROT_WRITE : mi.prot;
+  // Clone a shared VMA to preserve its maximum protections and its pin
+  // even if it happens to be read-only at the instant of the remap.
+  void* tmp;
+  if (alias)
+    tmp = mremap(reinterpret_cast<void*>(start), 0, len, MREMAP_MAYMOVE);
+  else if (stage)
+    tmp = mmap(nullptr, len, prot, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+  else
+    tmp = mmap(nullptr, len, prot, MAP_PRIVATE, root.fd, static_cast<off_t>(root.offset));
+  if (tmp == MAP_FAILED) return 3;
+  if (alias) {
+    const auto at = reinterpret_cast<uintptr_t>(tmp);
+    MapInfo clone{};
+    if (!map_info(at, &clone) || !clone.shared || clone.prot != mi.prot || len > clone.hi - at ||
+        clone.inode != mi.inode || clone.dev_major != mi.dev_major || clone.dev_minor != mi.dev_minor ||
+        clone.offset + (at - clone.lo) != root.offset) {
+      munmap(tmp, len);
+      return 1;
+    }
+  }
+  int kr = stage ? stage_source(tmp, start, len) : 0;
+  if (!kr && prot != mi.prot && mprotect(tmp, len, mi.prot)) kr = 2;
+  if (!kr) kr = vm::map_anon(addr, len, mask, flags, PROT_NONE);
+  if (!kr) {
+    vm::note_ro_cache_write(*addr, len);
+    if (mremap(tmp, len, len, MREMAP_MAYMOVE | MREMAP_FIXED,
+               reinterpret_cast<void*>(*addr)) == MAP_FAILED) {
+      vm::release(*addr, len);
+      kr = 3;
+    }
+  }
+  if (kr) munmap(tmp, len);
+  else if (alias) {
+    LocalGuard lg;
+    remove_overlap_locked(*addr, *addr + len);
+    insert_slot_locked({*addr, *addr + len, root.id, root.offset, mi.prot, false, true, false,
+                        root.generation});
+  }
+  return kr;
+}
+
 // mach_vm_remap without copy: the pages at [start, start + len) at dst too, so that a
 // write at either address is read at the other (AttributeGraph grows its table so and keeps
 // using pointers into the old one: with a copy, every SwiftUI program stopped at
@@ -1707,9 +1846,26 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
   uint64_t addr = *addr_io;
+  const bool whole = start + len <= mi.hi;  // Apfelkern: pin before replacement
+  // A fixed overwrite must not erase a later source segment. A split
+  // range cannot be moved with a single staged VMA. Decline before
+  // reserving a destination or changing any of the source bytes.
+  if (!whole && !(flags & 1) && (flags & 0x4000) &&
+      (addr < start ? start - addr : addr - start) < len) return 4;
+  if (whole) {
+    if (const int id = mapped_root(mi)) {
+      int kr = remap_root(id, mi, start, len, mask, flags, copy, &addr);
+      if (kr) return kr;
+      *addr_io = addr + off_in_page;
+      *cur = mi.prot;
+      *max = 7;
+      AUDIO_VM_LOG(false, "remap bytes=%llu copy=%d result=%s", (unsigned long long)len,
+                   copy, mi.shared && !copy ? "alias" : "file");
+      return 0;
+    }
+  }
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) return kr;
-  bool whole = start + len <= mi.hi;
   bool done = false;
   const bool shared = !copy && share_range(start, len, addr, &mi);
   if (shared) {
@@ -1717,9 +1873,6 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   } else if (whole && mi.path[0] == '/') {
     // File-backed (shared cache, a memory entry): map the same file pages, shared for a
     // memory entry without copy, private otherwise; code stays executable.
-    // Apfelkern: remap reopens a pathname outside the named-entry API.
-    if (const char* m = strstr(mi.path, "/.ikernel-shm/mem-"))
-      untrack(atoi(m + strlen("/.ikernel-shm/mem-")));
     int fd = open(mi.path, (mi.prot & PROT_WRITE) && mi.shared ? O_RDWR | O_CLOEXEC : O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
       int mf = (mi.shared && !copy ? MAP_SHARED : MAP_PRIVATE) | MAP_FIXED;

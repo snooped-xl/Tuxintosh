@@ -4,6 +4,7 @@
 // keyboard into the link's input messages.
 #pragma once
 #include "HostCapture.h"
+#include "RelativeInput.h"
 #include <QElapsedTimer>
 #include <QImage>
 #include <QSet>
@@ -37,7 +38,6 @@ class PanelView : public QWidget {
   // Files of the host that the user dropped on the picture.
   void rendererChanged(const QString& name);
   void filesDropped(const QStringList& paths);
-  void spotlightRequested();
 
  protected:
   bool event(QEvent*) override;
@@ -73,9 +73,18 @@ class PanelView : public QWidget {
   QTimer sampleTimer_;
   void captureNotice(const QString& text);
   HostCapture capture_;
+  RelativeInput relative_{[this]{return capture_.active() && on_ && isActiveWindow() && hasFocus();},[this]{releaseInput();}};
   QTimer noticeTimer_;
   QLabel* notice_ = nullptr;
-  quint32 spotlightCandidate_ = 0;
+  // An unchorded Super release completes the guest Command-Space shortcut.
+  // Keep the delayed key-up events cancellable on blur, disconnect and F6.
+  void advanceSpotlight();
+  void endSpotlight(bool finishTap);
+  QElapsedTimer spotlightHeld_;
+  QTimer spotlightTimer_;
+  enum class SpotlightStep { PressSpace, ReleaseSpace, ReleaseCommand };
+  SpotlightStep spotlightStep_ = SpotlightStep::PressSpace;
+  quint32 spotlightCandidate_ = 0, spotlightCommand_ = 0;
   float pointerX_ = 0, pointerY_ = 0;
   quint32 pointerButtons_ = 0;
   bool f6Down_ = false;

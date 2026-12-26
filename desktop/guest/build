@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Build guest-only components. Never compile inside an installed macOS root.
+set -euo pipefail
+umask 022
+if [[ $# != 1 || $1 != /* ]]; then
+    echo "Usage: desktop/guest/build /absolute/path/to/build/metal/driver" >&2
+    exit 2
+fi
+driver=$1
+cd "$(dirname "$0")"
+sdk=${MACSDK:-${SDKROOT:-}}
+if [[ $sdk != /* || ! -f $sdk/usr/lib/libSystem.tbd ]]; then
+    echo "Set MACSDK to the absolute path of a macOS SDK with x86_64 support" >&2
+    exit 2
+fi
+ld=${LD64:-ld64.lld}
+if [[ -z ${LD64:-} && -n ${ANDROID_NDK:-} ]]; then
+    ld=$ANDROID_NDK/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld
+fi
+version=$(python3 -IB - "$sdk/SDKSettings.json" <<'PY'
+import json, sys
+with open(sys.argv[1], encoding='utf-8') as f:
+    print(json.load(f)['Version'])
+PY
+)
+mkdir -p "$driver"
+stage=$(mktemp -d "$driver/.tux-guest.XXXXXX")
+trap 'rm -rf -- "$stage"' EXIT
+cc=("${CLANG:-clang}" -target x86_64-apple-macos13.0 -isysroot "$sdk" -fblocks -fobjc-arc
+    -fno-modules -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations)
+link=("$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk"
+      -adhoc_codesign -no_fixup_chains -lSystem -lobjc -framework Foundation)
+files="$stage/LinuxFiles.app/Contents"
+plugin="$files/PlugIns/LinuxFinder.appex/Contents"
+index="$stage/TuxIndex.app/Contents"
+mkdir -p "$files"/{MacOS,Resources} "$plugin/MacOS" "$index/MacOS"
+cp ../../logo.jpg "$files/Resources/Tuxintosh.jpg"
+cp files/Info.plist "$files/"
+cp finder-extension/Info.plist "$plugin/"
+cp spotlight/Info.plist "$index/"
+
+"${cc[@]}" -fapplication-extension -c finder-extension/LinuxFinder.m -o "$stage/LinuxFinder.o"
+"${link[@]}" -application_extension -e _NSExtensionMain -framework AppKit -framework FinderSync \
+    -sectcreate __TEXT __info_plist finder-extension/Info.plist \
+    -o "$plugin/MacOS/LinuxFinder" "$stage/LinuxFinder.o"
+"${cc[@]}" -c files/LinuxFiles.m -o "$stage/LinuxFiles.o"
+"${link[@]}" -framework AppKit -framework CoreGraphics -framework QuartzCore \
+    -sectcreate __TEXT __info_plist files/Info.plist \
+    -o "$files/MacOS/LinuxFiles" "$stage/LinuxFiles.o"
+
+objects=()
+for name in Index Spotlight Linux Matches CatalogMatches Provider PanelLifecycle Main; do
+    "${cc[@]}" -c "spotlight/$name.m" -o "$stage/$name.o"
+    objects+=("$stage/$name.o")
+done
+"${link[@]}" -framework AppKit -framework UniformTypeIdentifiers -framework CoreSpotlight \
+    -framework CoreGraphics -sectcreate __TEXT __info_plist spotlight/Info.plist \
+    -o "$index/MacOS/TuxIndex" "${objects[@]}"
+"${cc[@]}" -c metadata/Service.m -o "$stage/Service.o"
+"${link[@]}" -framework CoreServices -framework UniformTypeIdentifiers \
+    -o "$stage/TuxMetadata" "$stage/Service.o"
+cp metadata/org.tuxintosh.metadata.plist "$stage/"
+chmod 755 "$plugin/MacOS/LinuxFinder" "$files/MacOS/LinuxFiles" "$index/MacOS/TuxIndex" "$stage/TuxMetadata"
+chmod 444 "$stage/org.tuxintosh.metadata.plist"
+# Install complete build artifacts into the driver directory, leaving other drivers alone.
+for name in LinuxFiles.app TuxIndex.app TuxMetadata org.tuxintosh.metadata.plist; do
+    if [[ -e $driver/$name || -L $driver/$name ]]; then
+        mv -T -- "$driver/$name" "$stage/previous-$name"
+    fi
+    mv -T -- "$stage/$name" "$driver/$name"
+done

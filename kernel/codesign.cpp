@@ -13,6 +13,8 @@
 #include <mutex>
 
 #include "darwin.h"
+#include "loader.h"
+#include "macho.h"
 #include "log.h"
 #include "path.h"
 #include "proc.h"
@@ -109,39 +111,37 @@ uint32_t path_hash(const char* s) {
   return h;
 }
 
-// Reads the signature of a (thin or fat) arm64e Mach-O.
+// Process metadata must come from the same image that dyld actually runs.
+// Use the executable loader's native selection for both widths of fat header.
 bool load(const char* guest_path, Sig* s) {
   char hp[path::kMax];
   if (path::resolve(guest_path, true, hp)) return false;
   int fd = open(hp, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return false;
   uint8_t h[32];
-  uint64_t base = 0;
+  uint64_t base, length;
   bool ok = false;
-  if (pread(fd, h, 32, 0) == 32 && be32(h) == 0xCAFEBABE) {  // fat: pick arm64
-    uint32_t n = be32(h + 4);
-    for (uint32_t i = 0; i < n && i < 8; ++i) {
-      uint8_t a[20];
-      if (pread(fd, a, 20, 8 + i * 20) != 20) break;
-      if (be32(a) == 0x0100000C) { base = be32(a + 8); if ((be32(a + 4) & 0xff) == 2) break; }
-    }
-    pread(fd, h, 32, static_cast<off_t>(base));
-  }
-  if (le32(h) == 0xFEEDFACF) {
+  if (loader::executable_slice(fd, base, length) &&
+      pread(fd, h, sizeof h, static_cast<off_t>(base)) == sizeof h) {
     s->slice_offset = base;
     uint32_t ncmds = le32(h + 16), sz = le32(h + 20);
+    if (!macho::commands_in_file(sz, length) || sz > (16u << 20)) { close(fd); return false; }
     uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
-    if (pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
+    if (cmds && pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
       for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
-        uint32_t cmd = le32(cmds + off), csz = le32(cmds + off + 4);
-        if (cmd == 0x1d) {  // LC_CODE_SIGNATURE
+        uint32_t cmd, csz = macho::command_at(cmds, sz, off, &cmd);
+        if (!csz) break;
+        if (cmd == 0x1d && csz >= 16) {  // LC_CODE_SIGNATURE
           uint32_t dataoff = le32(cmds + off + 8), datasize = le32(cmds + off + 12);
+          if (dataoff > length || datasize > length - dataoff || datasize > (64u << 20)) break;
           uint8_t* blob = static_cast<uint8_t*>(malloc(datasize));
-          if (pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) == static_cast<ssize_t>(datasize) &&
+          if (blob && pread(fd, blob, datasize, static_cast<off_t>(base + dataoff)) == static_cast<ssize_t>(datasize) &&
               datasize >= 12 && be32(blob) == 0xfade0cc0) {
             uint32_t slen = be32(blob + 4);
-            if (slen >= 12 && slen <= datasize) {
+            if (slen < 12 || slen > datasize || be32(blob + 8) > (slen - 12) / 8) { free(blob); break; }
+            {
               s->superblob = static_cast<uint8_t*>(malloc(slen));
+              if (!s->superblob) { free(blob); break; }
               memcpy(s->superblob, blob, slen);
               s->superblob_len = slen;
             }
@@ -149,18 +149,18 @@ bool load(const char* guest_path, Sig* s) {
             bool best_sha256 = false;
             for (uint32_t k = 0; k < count; ++k) {
               uint32_t type = be32(blob + 12 + k * 8), boff = be32(blob + 16 + k * 8);
-              if (boff + 8 > datasize) continue;
+              if (boff > slen - 8) continue;
               const uint8_t* b = blob + boff;
               uint32_t magic = be32(b), blen = be32(b + 4);
-              if (boff + blen > datasize) continue;
+              if (blen < 8 || blen > slen - boff) continue;
               if (magic == 0xfade0c02 && (type == 0 || (type >= 0x1000 && type < 0x1005))) {
                 uint8_t htype = blen > 37 ? b[37] : 0;
-                if (type == 0) {
+                if (type == 0 && blen >= 24) {
                   uint32_t version = be32(b + 8), ioff = be32(b + 20);
-                  if (ioff < blen) snprintf(s->ident, sizeof s->ident, "%s", reinterpret_cast<const char*>(b + ioff));
-                  if (version >= 0x20200) {
+                  if (ioff < blen && memchr(b + ioff, 0, blen - ioff)) snprintf(s->ident, sizeof s->ident, "%s", reinterpret_cast<const char*>(b + ioff));
+                  if (version >= 0x20200 && blen >= 52) {
                     uint32_t toff = be32(b + 48);
-                    if (toff && toff < blen) snprintf(s->team, sizeof s->team, "%s", reinterpret_cast<const char*>(b + toff));
+                    if (toff && toff < blen && memchr(b + toff, 0, blen - toff)) snprintf(s->team, sizeof s->team, "%s", reinterpret_cast<const char*>(b + toff));
                   }
                   ok = true;
                 }
@@ -173,10 +173,12 @@ bool load(const char* guest_path, Sig* s) {
                 }
               } else if (magic == 0xfade7171) {
                 s->ents = static_cast<uint8_t*>(malloc(blen));
+                if (!s->ents) continue;
                 memcpy(s->ents, b, blen);
                 s->ents_len = blen;
               } else if (magic == 0xfade7172) {
                 s->der = static_cast<uint8_t*>(malloc(blen));
+                if (!s->der) continue;
                 memcpy(s->der, b, blen);
                 s->der_len = blen;
               }

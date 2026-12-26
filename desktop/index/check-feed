@@ -1,0 +1,153 @@
+#!/usr/bin/python3 -IB
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the host export API on an isolated projection without booting macOS."""
+from pathlib import Path
+import contextlib,json,os,runpy,sqlite3,struct,tempfile,time,uuid
+BASE=Path(__file__).resolve().parents[1]
+Desktop=runpy.run_path(str(BASE/'desktop.py'))['Desktop']
+VOLUME='/Volumes/Linux'
+HOME=VOLUME+'/home/demo'
+DOCS=HOME+'/Documents'
+def emit(name,data):
+    dst=ipc/name
+    tmp=ipc/('.'+name)
+    tmp.write_bytes(data)
+    os.setxattr(tmp,'user.idroid.owner',struct.pack('<II',501,20))
+    tmp.rename(dst)
+def fetch(epoch='',after=0,limit=128):
+    token=str(uuid.uuid4())
+    data={'v':1,'id':token,'epoch':epoch,'after':after,'limit':limit}
+    emit('sync-'+token+'.json',json.dumps(data).encode())
+    reply=ipc/('batch-'+token+'.json')
+    for _ in range(1400):
+        assert desktop.indexer.poll() is None
+        if reply.is_file():
+            raw=reply.read_bytes()
+            assert len(raw)<=192*1024 and reply.stat().st_mode&0o077==0
+            assert os.getxattr(reply,'user.idroid.owner')==struct.pack('<II',501,20)
+            reply.unlink()
+            response=json.loads(raw)
+            assert response['id']==token and response['v']==1
+            for k in ('reset','enabled','indexing','more'):assert type(response[k])==bool
+            assert type(response['after'])==int and 0<=response['after']<2**63
+            assert isinstance(response['epoch'],str) and response['epoch']
+            assert len(response['items'])<=limit
+            for item in response['items']:
+                assert item['path'].startswith(VOLUME+'/') and len(item['path'].encode())<1023
+                if item.get('deleted'):
+                    assert set(item)=={'path','deleted'}
+                    continue
+                assert type(item['size'])==int and type(item['mtime'])==int
+                assert type(item['dir'])==bool and len(item['text'].encode())<=4096
+                if not item['path'].startswith(HOME+'/') or item['dir']:assert item['text']==''
+            return response
+        time.sleep(.003)
+    raise AssertionError('missing reply')
+def drain(cursor=('',0),expected=None):
+    rows=[]
+    for i in range(180):
+        reply=fetch(*cursor)
+        if reply['reset']:rows.clear()
+        cursor=(reply['epoch'],reply['after'])
+        rows.extend(reply['items'])
+        if not reply['more'] and not reply['indexing']:
+            if expected is None or expected(rows):break
+            time.sleep(.020)
+    else:raise AssertionError('missing change')
+    return rows,cursor
+def apply(rows):
+    for row in rows:
+        if row.get('deleted'):donated.pop(row['path'],None)
+        else:donated[row['path']]=row
+@contextlib.contextmanager
+def service():
+    global desktop
+    with contextlib.closing(Desktop(bindir,root,state,fixture,'/home/demo')) as desktop:
+        mount=desktop.start()
+        assert os.path.ismount(mount)
+        yield
+    assert not desktop.run.exists()
+with tempfile.TemporaryDirectory() as temp:
+    d=Path(temp)
+    root=d/'blank';state=d/'private'
+    db=state/'linux-desktop/index/index.sqlite3'
+    ipc=root/'Users/darwin/Library/Caches/Apfelkern/LinuxSearch'
+    bindir=d/'bin';bindir.mkdir()
+    (root/'Volumes').mkdir(parents=True)
+    for key,src in (('linux-volume','build/metal/bin/linux-volume'),('linux-search.py','index/linux-search.py')):
+        (bindir/key).symlink_to((BASE.parent if key=='linux-volume' else BASE)/src)
+    fixture=d/'fixture'
+    docs=fixture/'home/demo/Documents'
+    docs.mkdir(parents=True)
+    (fixture/'usr/share').mkdir(parents=True)
+    (fixture/'usr/share/NameOnly.txt').write_text('excludedcontents')
+    for folder in ('.hidden','Games','Vodka','private','steamapps','node_modules'):
+        (docs/folder).mkdir()
+        (docs/folder/'excluded.txt').write_text('excludedcontents')
+    (docs/'link').symlink_to(d)
+    (docs/'excluded\u007f.txt').write_text('excludedcontents')
+    (docs/'excluded\u200e.txt').write_text('excludedcontents')
+    (docs/'nested').mkdir()
+    (docs/'nested/Child.md').write_text('snowline')
+    (docs/'filename With .txt').write_text('Café au lait')
+    for n in range(165):
+        (docs/f'chapter-{n:03}.md').write_text(f'chapter {n:03} '+'世界☀€'*500)
+    donated={}
+    with service():
+        emit('TuxIndex-v1.json',b'preserve this cursor')
+        rows,cursor=drain()
+        apply(rows)
+        assert len(donated)>=173 and cursor[1]>=len(donated)
+        assert donated[DOCS+'/filename With .txt']['text']=='Café au lait'
+        assert donated[VOLUME+'/usr/share/NameOnly.txt']['text']==''
+        assert 'excluded' not in str(donated) and DOCS+'/link' not in donated
+        assert len(donated[DOCS+'/chapter-034.md']['text'].encode())>4000
+        a=fetch(limit=16);b=fetch(limit=16)
+        assert a['items']==b['items'] and a['reset'] and a['more'] and a['after']==b['after']
+        assert fetch(*cursor)['items']==[]
+        assert fetch(cursor[0],2**62,limit=5)['reset']
+        assert fetch('unknown-epoch',cursor[1])['reset']
+        print('Replayed snapshot, metadata and bounded UTF-8 content:',len(donated),'records')
+        (docs/'nested').rename(docs/'moved')
+        (docs/'chapter-010.md').unlink()
+        (docs/'chapter-011.md').write_text('updated')
+        rows,cursor=drain(cursor,lambda r: any(i.get('text')=='updated' for i in r)
+            and any(i.get('text')=='snowline' and '/moved/' in i['path'] for i in r))
+        apply(rows)
+        assert DOCS+'/nested/Child.md' not in donated and DOCS+'/moved/Child.md' in donated
+        assert DOCS+'/chapter-010.md' not in donated
+        assert donated[DOCS+'/chapter-011.md']['text']=='updated'
+        print('Rename, remove and update:',len(rows),'changes')
+    with service():
+        r=fetch(*cursor)
+        assert not r['reset'] and r['epoch']==cursor[0]
+        rows,cursor=drain(cursor)
+        assert not any('chapter-' in row['path'] for row in rows),len(rows)
+        emit('enabled',b'0')
+        r=fetch(*cursor)
+        assert r['reset'] and not r['enabled'] and not r['items'] and not r['indexing']
+        assert not any(db.parent.glob('index.sqlite3*'))
+        assert not fetch('disabled',0)['reset']
+        assert (ipc/'TuxIndex-v1.json').read_bytes()==b'preserve this cursor'
+        (docs/'created-while-off.md').write_text('newly indexed')
+        assert not fetch(*cursor)['enabled']
+    with service():
+        assert not fetch('disabled',0)['enabled'] and not db.exists()
+        emit('enabled',b'1\n')
+        r=fetch('disabled',0)
+        assert r['reset'] and r['enabled'] and r['epoch']!=cursor[0]
+        rows,cursor=drain()
+        assert any(i.get('text')=='newly indexed' for i in rows)
+        print('Cursor survived service restart. Disable, wipe, paused restart and resume passed.')
+    with sqlite3.connect(db) as data:
+        assert data.execute('PRAGMA integrity_check').fetchone()==('ok',)
+        data.executemany('INSERT INTO apple_feed(path,gone) VALUES(?,1)',((f'/gone/file{i}',) for i in range(8192)))
+    with service():
+        for i in range(80):
+            r=fetch(*cursor)
+            if r['reset']:break
+            time.sleep(.025)
+        assert r['reset'] and r['epoch']!=cursor[0]
+        print('Tombstone limit rotated the epoch, forcing a clean snapshot.')
+    assert (ipc/'TuxIndex-v1.json').read_bytes()==b'preserve this cursor'
+    print('Feed fixture passed.')
