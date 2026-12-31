@@ -24,10 +24,11 @@ old=policy()
 for name in ('TUX_GPU_DEFAULT_PAGES','TUXINTOSH_DEFAULT_PAGES','APFELKERN_DEFAULT_PAGES'):
     os.environ.pop(name,None)
 with launcher['gpu_page_policy']():
-    assert policy()==(old or 1)
+    active=policy()
+    assert active&1 and active in (1,3), active
     child=subprocess.check_output(['/usr/bin/python3','-IB','-c',
         'import ctypes;print(ctypes.CDLL(None).prctl(42,0,0,0,0))'],text=True)
-    assert int(child)==policy()
+    assert int(child)==active
 assert policy()==old
 os.environ['TUX_GPU_DEFAULT_PAGES']='1'
 with launcher['gpu_page_policy']():assert policy()==old

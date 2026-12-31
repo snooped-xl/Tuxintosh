@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Stream Linux laptop battery telemetry to ikernel's --battery-socket."""
 import argparse
+import json
 import os
 from pathlib import Path
 import signal
@@ -50,6 +51,7 @@ def find_power_supplies(sysfs=DEFAULT_SYSFS):
             continue
         kind = _read_text(entry / "type")
         if kind == "Battery":
+            # Skip HID peripheral batteries (headsets, mice) — only system batteries.
             scope = _read_text(entry / "scope")
             if scope and scope.lower() == "device":
                 continue
@@ -177,43 +179,61 @@ def parent_alive(pid):
 def stream(sock_path, watch_pid=None, interval=5.0, sysfs=DEFAULT_SYSFS):
     stop = False
 
-    def handle(_sig, _frame):
+    def handle_stop(sig, frame):
         nonlocal stop
         stop = True
 
-    signal.signal(signal.SIGTERM, handle)
-    signal.signal(signal.SIGINT, handle)
+    signal.signal(signal.SIGTERM, handle_stop)
+    signal.signal(signal.SIGINT, handle_stop)
 
     while not stop and parent_alive(watch_pid):
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
-            sock.settimeout(2.0)
             sock.connect(str(sock_path))
-            sock.settimeout(None)
-            while not stop and parent_alive(watch_pid):
-                report = read_battery_report(sysfs)
-                if report is not None:
-                    sock.sendall(encode_report(report))
-                deadline = time.monotonic() + interval
-                while not stop and time.monotonic() < deadline:
-                    if not parent_alive(watch_pid):
-                        return 0
-                    time.sleep(min(0.5, max(0.05, deadline - time.monotonic())))
         except OSError:
-            time.sleep(0.25)
+            sock.close()
+            time.sleep(0.05)
+            continue
+        try:
+            last_sent = None
+            last_time = 0.0
+            while not stop and parent_alive(watch_pid):
+                rep = read_battery_report(sysfs)
+                if rep is not None:
+                    now = time.monotonic()
+                    if rep != last_sent or (now - last_time) >= interval:
+                        sock.sendall(encode_report(rep))
+                        last_sent = rep
+                        last_time = now
+                time.sleep(1.0)
+        except OSError:
+            pass
         finally:
             sock.close()
+            if not stop:
+                time.sleep(0.2)
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("socket", help="Unix socket path exposed by ikernel --battery-socket")
-    parser.add_argument("--watch-pid", type=int, default=0, help="exit when this parent PID disappears")
-    parser.add_argument("--interval", type=float, default=5.0, help="poll interval in seconds")
+    parser.add_argument("--socket", help="Unix socket path served by ikernel --battery-socket")
+    parser.add_argument("socket_pos", nargs="?", help=argparse.SUPPRESS)
+    parser.add_argument("--watch-pid", type=int, default=0, help="exit when this parent PID exits")
+    parser.add_argument("--interval", type=float, default=5.0, help="heartbeat interval in seconds")
+    parser.add_argument("--once", action="store_true", help="print one JSON reading and exit")
     args = parser.parse_args()
-    return stream(args.socket, watch_pid=args.watch_pid, interval=max(1.0, args.interval))
+    if args.once:
+        rep = read_battery_report()
+        if rep is None:
+            return 1
+        print(json.dumps(rep))
+        return 0
+    socket_path = args.socket or args.socket_pos
+    if not socket_path:
+        parser.error("--socket is required unless --once is given")
+    return stream(socket_path, watch_pid=args.watch_pid, interval=args.interval)
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    raise SystemExit(main())

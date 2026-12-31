@@ -6,7 +6,7 @@ Only descriptors beneath the filtered mount are used for file discovery and
 extraction. A headless guest agent reads changes for Apple's Core Spotlight.
 IPC never accepts unrestricted reads or instructions to execute a result.
 """
-import argparse, collections, contextlib, ctypes, datetime, errno, fcntl, io, json
+import argparse, collections, concurrent.futures, contextlib, ctypes, datetime, errno, fcntl, io, json
 import functools, os, queue, re, select, signal, socket, sqlite3, stat, struct, subprocess
 import sys, threading, time, unicodedata, uuid, zipfile, zlib, xml.parsers.expat
 from pathlib import Path
@@ -269,10 +269,10 @@ def database(path):
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA synchronous=NORMAL')
     db.execute('PRAGMA temp_store=MEMORY')
-    db.execute('PRAGMA cache_size=-16384')
-    db.execute('PRAGMA mmap_size=67108864')
-    db.execute('PRAGMA busy_timeout=3000')
-    db.execute('PRAGMA journal_size_limit=16777216')
+    db.execute('PRAGMA cache_size=-32768')
+    db.execute('PRAGMA mmap_size=268435456')
+    db.execute('PRAGMA wal_autocheckpoint=4000')
+    db.execute('PRAGMA journal_size_limit=33554432')
     limit_pages(db)
     db.executescript(SCHEMA)
     with db:
@@ -494,6 +494,8 @@ class Writer:
         self.text_empty=False
         self.idle=IdlePages()
         self.pressure=ScanPressure() if os.environ.get('TUX_INDEX_YIELD','1')=='1' else None
+        self.extract_pool=concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(4,max(2,(os.cpu_count() or 4)//2)),thread_name_prefix='search-extract')
     def enqueue(self,path,urgent=False):
         if path in self.pending:return
         self.pending.add(path)
@@ -581,13 +583,13 @@ class Writer:
                     pending=bool(below(child,self.tree.home) and stat.S_ISREG(s.st_mode) and s.st_size<=MAX_INPUT and
                         (kind in TEXT_EXT or kind in DOC_EXT or x.name.casefold() in ('makefile','readme','license','dockerfile')))
                     candidates.append((child,path,fold(x.name),kind,*sig,int(pending)))
-                    if len(candidates)==256:
+                    if len(candidates)==512:
                         self.flush()
                         self.insert(candidates)
                         candidates.clear()
             if fresh:
                 self.fresh.extend(candidates)
-                if len(self.fresh)>=256:self.flush()
+                if len(self.fresh)>=512:self.flush()
             else:self.insert(candidates)
             for deleted,old in known.items():
                 if old[0]=='folder':self.remove(deleted)
@@ -633,20 +635,36 @@ class Writer:
             self.text_empty=True
             return False
         until=time.monotonic()+.044
-        parents={};words=[];snippets=[];progress=[]
+        parents={};raw_jobs=[];words=[];snippets=[];progress=[]
         try:
             for rowid,path,*sig in rows:
                 if self.stop.is_set():break
-                try:text=extract(path,self.tree.data(path,tuple(sig),parents))
-                except (OSError,ValueError):text=''
-                if text:
-                    words.append((rowid,fold(text)))
-                    short=' '.join(text.replace(chr(0),' ').split()).encode()[:MAX_APPLE_TEXT]
-                    if short:snippets.append((path,zlib.compress(short,1)))
-                progress.append((2 if text else 0,rowid))
-                if time.monotonic()>=until: break
+                try:blob=self.tree.data(path,tuple(sig),parents)
+                except (OSError,ValueError):blob=None
+                if blob:raw_jobs.append((rowid,path,blob))
+                else:progress.append((0,rowid))
+                if time.monotonic()>=until:break
         finally:
             for fd in parents.values():os.close(fd)
+        def process_one(job):
+            rowid,path,blob=job
+            text=extract(path,blob)
+            if not text:return rowid,path,None,None
+            folded=fold(text)
+            short=' '.join(text.replace(chr(0),' ').split()).encode()[:MAX_APPLE_TEXT]
+            comp=zlib.compress(short,1) if short else None
+            return rowid,path,folded,comp
+        if len(raw_jobs)>=4 and not (self.pressure and self.pressure.slow):
+            results=list(self.extract_pool.map(process_one,raw_jobs))
+        else:
+            results=[process_one(j) for j in raw_jobs]
+        for rowid,path,folded,comp in results:
+            if folded:
+                words.append((rowid,folded))
+                if comp:snippets.append((path,comp))
+                progress.append((2,rowid))
+            else:
+                progress.append((0,rowid))
         # Avoid holding a SQLite write transaction across FUSE or PDF I/O.
         # Only this worker writes; a reader sees either a complete batch or
         # the earlier committed snapshot and rechecks live identity itself.
@@ -724,7 +742,9 @@ class Writer:
         self.db=sqlite3.connect(self.path,timeout=5)
         try:
             self.db.execute('PRAGMA synchronous=NORMAL')
-            self.db.execute('PRAGMA cache_size=-8192')
+            self.db.execute('PRAGMA cache_size=-32768')
+            self.db.execute('PRAGMA mmap_size=268435456')
+            self.db.execute('PRAGMA wal_autocheckpoint=4000')
             self.text_pages=limit_pages(self.db)
             self.db.execute('PRAGMA temp_store=MEMORY')
             cleanup=0
@@ -780,6 +800,7 @@ class Writer:
             print('search: indexing paused,',getattr(e,'sqlite_errorname',type(e).__name__),file=sys.stderr,flush=True)
         finally:
             self.active=False
+            self.extract_pool.shutdown(wait=False,cancel_futures=True)
             self.db.close()
 
 def criteria(query,scope):
@@ -829,6 +850,8 @@ class Reader:
     def __init__(self,tree,db):
         self.tree=tree
         self.db=db
+        self._cache=collections.OrderedDict()
+        self._cache_ver=None
     def feed(self,epoch,after,limit):
         # Freeze the cursor and its rows in the same WAL read transaction. The
         # host never advances a private consumer cursor. An interrupted donation
@@ -898,6 +921,31 @@ class Reader:
         term,where,args=(query,[],[]) if panel else criteria(query,scope)
         limit=MAX_PANEL_ITEMS if panel else MAX_ITEMS
         end=time.monotonic()+(.100 if panel else .35)
+        try:
+            ver=self.db.execute('PRAGMA data_version').fetchone()[0]
+        except sqlite3.Error:
+            ver=None
+        if ver is not None and ver!=self._cache_ver:
+            self._cache.clear()
+            self._cache_ver=ver
+        cache_key=(scope,query,panel)
+        cached=self._cache.get(cache_key) if ver is not None else None
+        if cached is not None:
+            self._cache.move_to_end(cache_key)
+            cand_rows,cached_more=cached
+            try:
+                for row,rank,is_text in cand_rows:
+                    if time.monotonic()>=end:
+                        more=True;break
+                    try:
+                        if not check_item(self.tree,parents,row,is_text):continue
+                    except (OSError,ValueError):continue
+                    if len(items)==limit:more=True;break
+                    items.append({'path':VOLUME+row[0],'dir':row[2]=='folder','match':rank})
+                return items,more or cached_more
+            finally:
+                for f in parents.values():os.close(f)
+        collected=[]
         def batch(match,extra=(),params=(),source='entry e',order=''):
             nonlocal more
             if more:return
@@ -909,12 +957,14 @@ class Reader:
                 if time.monotonic()>=end:
                     more=True;return
                 if row[0] in seen:continue
+                is_text=(match=='text')
                 try:
-                    if not check_item(self.tree,parents,row,match=='text'):continue
+                    if not check_item(self.tree,parents,row,is_text):continue
                 except (OSError,ValueError):continue
                 if len(items)==limit:more=True;return
                 seen.add(row[0])
                 rank='exact' if row[1]==term else match
+                collected.append((row,rank,is_text))
                 items.append({'path':VOLUME+row[0],'dir':row[2]=='folder','match':rank})
         self.db.set_progress_handler(lambda:time.monotonic()>=end,1500)
         try:
@@ -935,6 +985,9 @@ class Reader:
                 if tokens and len(term)>=2:
                     phrase=' AND '.join('"'+t+'"*' for t in tokens)
                     batch('text',('words MATCH ?',),(phrase,),'words CROSS JOIN entry e ON e.id=words.rowid')
+            if ver is not None and not more:
+                self._cache[cache_key]=(collected,more)
+                if len(self._cache)>128:self._cache.popitem(last=False)
         except sqlite3.OperationalError as e:
             if e.sqlite_errorcode!=sqlite3.SQLITE_INTERRUPT and not (
                 panel and (e.sqlite_errorcode&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):raise
@@ -1022,7 +1075,8 @@ class Feeds:
     def run(self):
         catalog=self.inbox.catalog
         with contextlib.closing(sqlite3.connect(catalog.path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
-            db.execute('PRAGMA cache_size=-2048')
+            db.execute('PRAGMA cache_size=-8192')
+            db.execute('PRAGMA mmap_size=268435456')
             reader=Reader(catalog.tree,db)
             idle=IdlePages()
             while not self.stop.is_set():
@@ -1117,7 +1171,8 @@ class Inbox:
             transition=self.catalog.transition(enabled)
             if enabled and not self.feeds:
                 self.catalog.reader.db.execute('PRAGMA busy_timeout=8')
-                self.catalog.reader.db.execute('PRAGMA cache_size=-4096')
+                self.catalog.reader.db.execute('PRAGMA cache_size=-16384')
+                self.catalog.reader.db.execute('PRAGMA mmap_size=268435456')
                 self.feeds=Feeds(self)
             if not enabled:self.catalog.watch.read(0)
             if transition or time.monotonic()>=sweep:

@@ -23,6 +23,7 @@ ACTIVATE=('DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_CURRENT_DESKTOP',
 XDPH='org.freedesktop.impl.portal.desktop.hyprland'
 GTK='org.freedesktop.impl.portal.desktop.gtk'
 FRONT='org.freedesktop.portal.Desktop'
+NOTIF='org.freedesktop.Notifications'
 PORTAL_DIRS=('/usr/libexec','/usr/lib','/usr/lib/xdg-desktop-portal',
              '/usr/local/libexec','/usr/local/lib')
 DBUS_SERVICES=Path('/usr/share/dbus-1/services')
@@ -250,6 +251,13 @@ class SessionPortals:
             if not self.host.get(key):self.host[key]='wayland'
 
     def _spawn(self,name):
+        if name==NOTIF:
+            helper=HERE/'session-notifications.py'
+            if not helper.is_file():return
+            proc=subprocess.Popen(['/usr/bin/python3','-I',str(helper)],env=self.ui,
+                                  stdout=subprocess.DEVNULL,start_new_session=True,**SILENT)
+            self.children[name]=proc
+            return
         args=[BINS[name]]
         if name!=XDPH and not self.shared_login:args.append('--replace')
         env={XDPH:self.capture, GTK:self.ui, FRONT:self.front}[name]
@@ -295,6 +303,7 @@ class SessionPortals:
             env[ADDRESS]=address or self.host[ADDRESS]
         if not self.shared_login:
             self._release_private_xdph()
+        self._spawn(NOTIF)
         self._spawn(GTK)
         pending=[GTK]
         try:

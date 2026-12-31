@@ -9,7 +9,6 @@ serve  run per-application Wayland/GPU portals for requests from SurfaceHost.
 import argparse
 import contextlib
 import ctypes
-import resource
 import runpy
 import copy
 import hashlib
@@ -18,6 +17,7 @@ import json
 import os
 import plistlib
 import re
+import resource
 import secrets
 import shlex
 import shutil
@@ -372,31 +372,42 @@ def app_memory_high():
         return 0
 
 
-def place_app(client, high):
-    """Send only a process ID and resource policy to the user manager."""
-    unit = f"tuxintosh-client-{client.pid}-{secrets.token_hex(5)}.scope"
-    fields = ["PIDs", "au", "1", str(client.pid), "MemoryHigh", "t", str(high),
-              "MemoryAccounting", "b", "true", "CollectMode", "s", "inactive-or-failed"]
+def _portal_nice():
+    """Run portal GPU broker and Wayland compositor at display tier (-9),
+    clamped safely to RLIMIT_NICE so heavy app launches cannot preempt frames."""
+    target = -9
     try:
-        manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
-                   "--timeout=750ms", "call", "org.freedesktop.systemd1",
-                   "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
-                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "4", *fields, "0"]
-        if subprocess.run(manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                          stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": "/usr/bin:/bin"},
-                          timeout=0.9).returncode:
-            return False
-        # StartTransientUnit returns once the job is queued.
-        until = time.monotonic() + 0.25
-        while time.monotonic() < until:
-            lines = Path(f"/proc/{client.pid}/cgroup").read_text().splitlines()
-            if any(x.startswith("0::") and x.endswith("/" + unit) for x in lines):
-                return True
-            time.sleep(0.005)
-    except (OSError, ValueError, subprocess.TimeoutExpired):
+        soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+        if soft != resource.RLIM_INFINITY:
+            min_nice = 20 - int(soft)
+            if target < min_nice:
+                target = min_nice
+    except (OSError, ValueError):
         pass
-    return False
+    try:
+        os.setpriority(os.PRIO_PROCESS, 0, target)
+    except OSError:
+        pass
 
+
+def _client_priority_preexec():
+    """Cap Linux client apps' RLIMIT_NICE to 20 (nice >= 0) so Chromium/Electron
+    cannot self-boost to nice -8 and preempt gpu-host, WindowServer, or audio."""
+    try:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NICE)
+        cap = 20
+        new_hard = cap if hard == resource.RLIM_INFINITY or hard > cap else hard
+        new_soft = cap if soft == resource.RLIM_INFINITY or soft > cap else soft
+        if new_soft > new_hard:
+            new_soft = new_hard
+        resource.setrlimit(resource.RLIMIT_NICE, (new_soft, new_hard))
+    except (OSError, ValueError):
+        pass
+    try:
+        if os.getpriority(os.PRIO_PROCESS, 0) < 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    except OSError:
+        pass
 
 def _apply_priority(nice_target, io_level):
     """Apply best-effort CPU nice (clamped to RLIMIT_NICE) and BE I/O priority."""
@@ -421,13 +432,50 @@ def _priority_preexec(nice_target, io_level, chained=None):
     return _setup
 
 
+def place_app(client, high):
+    """Send only a process ID and resource policy to the user manager."""
+    unit = f"tuxintosh-client-{client.pid}-{secrets.token_hex(5)}.scope"
+    props = [
+        ("PIDs", "au", "1", str(client.pid)),
+        ("MemoryHigh", "t", str(high)),
+        ("MemoryAccounting", "b", "true"),
+        ("CollectMode", "s", "inactive-or-failed"),
+    ]
+    try:
+        controllers = set(Path("/sys/fs/cgroup/cgroup.controllers").read_text().split())
+    except OSError:
+        controllers = set()
+    if "cpu" in controllers:
+        props.append(("CPUWeight", "t", "80"))
+    if "io" in controllers:
+        props.append(("IOWeight", "t", "80"))
+    fields = [item for prop in props for item in prop]
+    try:
+        manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
+                   "--timeout=750ms", "call", "org.freedesktop.systemd1",
+                   "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
+                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(props)), *fields, "0"]
+        if subprocess.run(manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": "/usr/bin:/bin"},
+                          timeout=0.9).returncode:
+            return False
+        # StartTransientUnit returns once the job is queued.
+        until = time.monotonic() + 0.25
+        while time.monotonic() < until:
+            lines = Path(f"/proc/{client.pid}/cgroup").read_text().splitlines()
+            if any(x.startswith("0::") and x.endswith("/" + unit) for x in lines):
+                return True
+            time.sleep(0.005)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return False
+
+
 def spawn_client(cmd, high, **options):
-    # Reset user apps to normal priority (nice 0, BE/4) so they neither
-    # starve latency-critical portal/GPU daemons nor inherit degraded DM nice.
-    options = dict(options)
-    options["preexec_fn"] = _priority_preexec(0, 4, options.get("preexec_fn"))
     # File-descriptor launches keep their original executable and descriptor
     # contract. Flatpak manages its own scopes. Never launch a client twice.
+    options = dict(options)
+    options["preexec_fn"] = _priority_preexec(0, 4, _client_priority_preexec)
     if not high or "pass_fds" in options or "executable" in options:
         return subprocess.Popen(cmd, **options), False
     try:
@@ -1015,7 +1063,140 @@ def looks_chromium(app, argv):
         return True
     if any(word in base for word in ("chrom", "brave", "electron", "vivaldi", "opera", "msedge")):
         return True
+    if argv:
+        resolved = shutil.which(argv[0]) or argv[0]
+        try:
+            exe = Path(resolved).resolve()
+            exe_dir = exe.parent
+            if (exe_dir / "resources" / "app.asar").is_file() or (exe_dir / "chrome-sandbox").is_file():
+                return True
+            # Detect shell-wrapped Chromium/Electron apps that invoke an
+            # engine by name, such as `exec electron42 /path/app.asar`.
+            if exe.is_file() and exe.stat().st_size <= 16384:
+                head = exe.read_bytes()
+                if head.startswith(b"#!"):
+                    script = head.decode("utf-8", errors="ignore").lower()
+                    if re.search(r"(?:\belectron\d*\b|\bchromium\b|\bchrome\b|\bnwjs\b|\.asar\b)", script):
+                        return True
+        except OSError:
+            pass
     return False
+
+
+def elf_needed(path):
+    """Return the DT_NEEDED library names of an ELF file without running it."""
+    try:
+        with open(path, "rb") as f:
+            ident = f.read(16)
+            if len(ident) < 16 or ident[:4] != b"\x7fELF":
+                return None
+            bits = ident[4]
+            if bits not in (1, 2):
+                return None
+            order = "<" if ident[5] == 1 else ">"
+            if bits == 2:
+                f.seek(0x28); shoff, = struct.unpack(order + "Q", f.read(8))
+                f.seek(0x3a); entsize, num, stridx = struct.unpack(order + "HHH", f.read(6))
+            else:
+                f.seek(0x20); shoff, = struct.unpack(order + "I", f.read(4))
+                f.seek(0x2e); entsize, num, stridx = struct.unpack(order + "HHH", f.read(6))
+            if not shoff or not entsize or num > 65535 or entsize < 32:
+                return None
+            f.seek(shoff)
+            raw = f.read(entsize * num)
+            if len(raw) < entsize * num:
+                return None
+            def section(index):
+                base = index * entsize
+                if bits == 2:
+                    name, _ = struct.unpack_from(order + "II", raw, base)
+                    _, off, size = struct.unpack_from(order + "QQQ", raw, base + 16)
+                    link = struct.unpack_from(order + "I", raw, base + 40)[0]
+                else:
+                    name, _ = struct.unpack_from(order + "II", raw, base)
+                    _, off, size = struct.unpack_from(order + "III", raw, base + 12)
+                    link = struct.unpack_from(order + "I", raw, base + 24)[0]
+                return name, off, size, link
+            if stridx >= num:
+                return None
+            _, str_off, str_size, _ = section(stridx)
+            f.seek(str_off)
+            names = f.read(str_size)
+            def cstring(data, offset):
+                end = data.find(b"\0", offset)
+                if end < 0: end = len(data)
+                return data[offset:end].decode("utf-8", "replace")
+            dynamic = strings = None
+            for index in range(num):
+                name, off, size, link = section(index)
+                if name >= len(names):
+                    continue
+                label = cstring(names, name)
+                if label == ".dynamic":
+                    dynamic = (off, size)
+                elif label == ".dynstr":
+                    strings = (off, size)
+            if not dynamic or not strings:
+                return None
+            f.seek(strings[0]); dynstr = f.read(strings[1])
+            f.seek(dynamic[0]); table = f.read(dynamic[1])
+            step = 16 if bits == 2 else 8
+            fmt = order + ("qQ" if bits == 2 else "iI")
+            needed = set()
+            for pos in range(0, len(table) - step + 1, step):
+                tag, value = struct.unpack_from(fmt, table, pos)
+                if tag == 0:
+                    break
+                if tag == 1 and value < len(dynstr):
+                    needed.add(cstring(dynstr, value))
+            return needed
+    except (OSError, struct.error, ValueError):
+        return None
+
+
+def supports_native_wayland(app, argv):
+    """Detect Wayland support from runtime capability, not an app name list."""
+    if looks_chromium(app, argv):
+        return True
+    pos = command_index(argv)
+    if pos >= len(argv):
+        return False
+    program = argv[pos]
+    try:
+        resolved = Path(shutil.which(program) or program).resolve()
+        needed = elf_needed(resolved) if resolved.is_file() else None
+    except OSError:
+        needed = None
+    if needed:
+        if any(lib.startswith(("libwayland-client", "libwayland-egl")) for lib in needed):
+            return True
+    categories = app.get("categories") or []
+    if isinstance(categories, str):
+        categories = categories.split(";")
+    terminals = {str(c).strip().casefold() for c in categories}
+    # A terminal emulator that does not link an X11 client library can run
+    # without an Xwayland satellite. This covers Wayland-native terminals
+    # without hard-coding their names.
+    if "terminalemulator" in terminals and needed is not None:
+        if not any(lib.startswith(("libX11", "libxcb", "libXaw", "libXt")) for lib in needed):
+            return True
+    return False
+
+
+def needs_xwayland(app, argv, is_flatpak=False):
+    """Start xwayland-satellite only when the app lacks native Wayland support.
+
+    Chromium/Electron probes DISPLAY on startup even under --ozone-platform=wayland,
+    waking xwayland-satellite + Xwayland and creating a spare GPU context mid-launch.
+    Set TUX_XWAYLAND_CHROMIUM=1 to force Xwayland for Chromium apps.
+    """
+    if os.getenv("TUX_XWAYLAND", "1") == "0":
+        return False
+    if app.get("_session") or is_flatpak:
+        return True
+    if os.getenv("TUX_XWAYLAND_CHROMIUM", "0") == "1" and looks_chromium(app, argv):
+        return True
+    return not supports_native_wayland(app, argv)
 
 
 def wayland_argv(app, argv):
@@ -1038,12 +1219,36 @@ def wayland_argv(app, argv):
         out.append(arg)
     if chromium and not seen:
         out.append("--ozone-platform=wayland")
-    if chromium and not any("WaylandWindowDecorations" in option for option in out):
-        for idx,option in enumerate(out):
-            if option.startswith("--enable-features="):
-                out[idx]=option+",WaylandWindowDecorations"
-                break
-        else:out.append("--enable-features=WaylandWindowDecorations")
+    if chromium:
+        if not any(a == "--disable-gpu" or a == "--disable-gpu-rasterization" or a == "--enable-gpu-rasterization" for a in out):
+            out.append("--enable-gpu-rasterization")
+        if not any(a == "--disable-gpu" or a == "--disable-zero-copy" or a == "--enable-zero-copy" for a in out):
+            out.append("--enable-zero-copy")
+        if not any(a == "--disable-gpu" or a == "--disable-accelerated-2d-canvas" or a == "--enable-accelerated-2d-canvas" for a in out):
+            out.append("--enable-accelerated-2d-canvas")
+        wanted_features = (
+            "WaylandWindowDecorations",
+            "CanvasOopRasterization",
+            "VaapiVideoDecodeLinuxGL",
+            "AcceleratedVideoDecodeLinuxGL",
+        )
+        feat_idx = next((i for i, a in enumerate(out) if a.startswith("--enable-features=")), None)
+        if feat_idx is not None:
+            existing = set(out[feat_idx].split("=", 1)[1].split(","))
+            add = [f for f in wanted_features if f not in existing]
+            if add:
+                out[feat_idx] = out[feat_idx] + "," + ",".join(add)
+        else:
+            out.append("--enable-features=" + ",".join(wanted_features))
+        # Chromium's ozone/wayland backend rejects Vulkan and logs probe errors
+        # before falling back to ANGLE OpenGL ES 3.2; skip the failing Vulkan probe.
+        dis_idx = next((i for i, a in enumerate(out) if a.startswith("--disable-features=")), None)
+        if dis_idx is not None:
+            existing_dis = set(out[dis_idx].split("=", 1)[1].split(","))
+            if "Vulkan" not in existing_dis:
+                out[dis_idx] = out[dis_idx] + ",Vulkan"
+        else:
+            out.append("--disable-features=Vulkan")
     return out
 
 
@@ -1337,7 +1542,7 @@ fi
 FILES='/Applications/LinuxFiles.app'
 if [ -d /Volumes/Linux/home ] && [ -x "$FILES/Contents/MacOS/LinuxFiles" ]; then
     (
-        sleep 3
+        sleep 1
         "$LSREG" -f "$FILES"
         /usr/bin/open -g "$FILES"
         /System/Library/CoreServices/pbs -update
@@ -1606,10 +1811,10 @@ def sync_root(root, package):
     changed = 0
     created = 0
     icon_rendered = 0
-    # Render missing icons in parallel across CPU cores to keep app sync snappy.
-    to_render = {}
-    prepared = []
-    for desktop_id in sorted(entries):
+    sorted_ids = sorted(entries)
+    plan = []
+    icon_jobs = []
+    for desktop_id in sorted_ids:
         item = entries[desktop_id]
         client_id = ids[desktop_id]
         bundle_name = assignments[desktop_id]
@@ -1618,28 +1823,31 @@ def sync_root(root, package):
         marker = snapshot[0].get(bundle_dir.name)
         current = bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker)
         saved = existing_icon(icon, item, bundle_dir, old_entry) if marker else None
-        prepared.append((desktop_id, item, client_id, bundle_dir, current, saved))
+        plan.append((desktop_id, item, client_id, bundle_dir, current, saved))
         if not saved:
-            to_render[desktop_id] = (item["icon"], item["name"])
+            icon_jobs.append((desktop_id, item))
     rendered_icons = {}
-    if len(to_render) > 1:
+    if icon_jobs:
         from concurrent.futures import ThreadPoolExecutor
-        workers = min(4, len(to_render), os.cpu_count() or 2)
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {did: pool.submit(render_icns, icon, ic, nm) for did, (ic, nm) in to_render.items()}
-            for did, fut in futs.items():
-                rendered_icons[did] = fut.result()
-    elif len(to_render) == 1:
-        did, (ic, nm) = next(iter(to_render.items()))
-        rendered_icons[did] = render_icns(icon, ic, nm)
-    for desktop_id, item, client_id, bundle_dir, current, saved in prepared:
+        def _render_one(job):
+            did, it = job
+            src = str(icon.find(it["icon"]) or "")
+            return did, src, icon_stamp(src), render_icns(icon, it["icon"], it["name"])
+        workers = min(8, len(icon_jobs), os.cpu_count() or 4)
+        if workers > 1:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="icon") as pool:
+                for did, src, stmp, ibytes in pool.map(_render_one, icon_jobs):
+                    rendered_icons[did] = (src, stmp, ibytes)
+        else:
+            for job in icon_jobs:
+                did, src, stmp, ibytes = _render_one(job)
+                rendered_icons[did] = (src, stmp, ibytes)
+    for desktop_id, item, client_id, bundle_dir, current, saved in plan:
         icon_bytes = None
         if saved:
             icon_source, stamp = saved
         else:
-            icon_source = str(icon.find(item["icon"]) or "")
-            stamp = icon_stamp(icon_source)
-            icon_bytes = rendered_icons[desktop_id]
+            icon_source, stamp, icon_bytes = rendered_icons[desktop_id]
             icon_rendered += 1
         if not current or not saved:
             existed = bundle_dir.exists()
@@ -2578,7 +2786,7 @@ class Manager:
                     break
             except OSError:
                 pass
-            time.sleep(0.04)
+            time.sleep(0.005)
         if not ready:
             display_log.close()
             tail = self._tail(inst.logs["broker"])
@@ -2620,7 +2828,7 @@ class Manager:
                     break
             except OSError:
                 pass
-            time.sleep(0.04)
+            time.sleep(0.005)
         if not display_ready:
             tail = self._tail(inst.logs["display"])
             self._fail(inst, f"The Wayland display did not start.\n{tail}".strip())
@@ -2650,12 +2858,12 @@ class Manager:
         configure_screen_share(app_env, key)
         if steam_openvr_environment(key, app_env):
             self._log("Steam portal: no OpenXR runtime selected, skipping xrizer for this launch")
-        if os.getenv("TUX_XWAYLAND","1")!="0":
-            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
-            if inst.satellite.listener:
-                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
-                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if meta.get("_session"):
+            if needs_xwayland(meta, [], is_flatpak=False):
+                inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+                if inst.satellite.listener:
+                    app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                        SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
             backend=runpy.run_path(str(HERE/"session-portals.py"))["SessionPortals"]
             run=self.runtime_root/"dialogs"
             run.mkdir(mode=0o700,exist_ok=True)
@@ -2684,6 +2892,11 @@ class Manager:
             self._fail(inst, f"The desktop entry cannot be launched: {exc}")
             return
         is_flatpak = flatpak_launcher(argv)
+        if needs_xwayland(meta, argv, is_flatpak=is_flatpak):
+            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+            if inst.satellite.listener:
+                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if is_flatpak:
             # Flatpak stores instance IDs, PIDs and the spawn environment in
             # $XDG_RUNTIME_DIR/.flatpak. Its D-Bus portal looks them up under

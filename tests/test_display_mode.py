@@ -102,7 +102,52 @@ XWAYLAND0 connected primary 1536x864+0+0
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
+        self.assertNotIn("Discord Helper (GPU)", launcher.GPU_EXCLUDE)
+        with patch.dict("os.environ", {"TUX_GPU_EXCLUDE": "Helper One, Helper Two"}):
+            exclusions = launcher.gpu_excludes()
+        self.assertIn("Helper One", exclusions)
+        self.assertIn("Helper Two", exclusions)
 
+    def test_vulkan_icd_selection(self):
+        self.assertEqual(launcher.select_vulkan_icd("amd")[0], launcher.AMD_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("igpu")[0], launcher.AMD_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("nvidia")[0], launcher.NVIDIA_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("dgpu")[0], launcher.NVIDIA_ICD)
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            # Hybrid AMD+NVIDIA laptop: AC power uses RTX dGPU, battery uses
+            # AMD iGPU so the dGPU stays suspended in D3cold.
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=True)[0], launcher.NVIDIA_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=False)[0], launcher.AMD_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="nvidia", ac_power=False)[0], launcher.NVIDIA_ICD)
+        self.assertEqual(launcher.preferred_gpu_vendor("amdgpu", {"amd", "nvidia"}, ac_power=True), "nvidia")
+        self.assertEqual(launcher.preferred_gpu_vendor("amdgpu", {"amd", "nvidia"}, ac_power=False), "amd")
+        self.assertEqual(launcher.preferred_gpu_vendor("nvidia", {"amd", "nvidia"}, ac_power=False), "nvidia")
+
+    def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
+        with patch.object(launcher.Path, "is_file", return_value=False):
+            self.assertFalse(launcher.set_nvidia_powermizer(1))
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            with patch.object(launcher.subprocess, "run", side_effect=OSError("no display")):
+                self.assertFalse(launcher.set_nvidia_powermizer(1))
+            ok = type("R", (), {"returncode": 0})()
+            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
+                self.assertTrue(launcher.set_nvidia_powermizer(1))
+                self.assertTrue(launcher.set_nvidia_powermizer(0))
+                self.assertEqual(run_mock.call_count, 2)
+
+    def test_nvidia_core_clocks_non_interactive(self):
+        with patch.object(launcher.Path, "is_file", return_value=False):
+            self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
+        with patch.object(launcher.Path, "is_file", return_value=True):
+            fail = type("R", (), {"returncode": 1})()
+            with patch.object(launcher.subprocess, "run", return_value=fail):
+                self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
+            ok = type("R", (), {"returncode": 0})()
+            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
+                self.assertTrue(launcher.set_nvidia_core_clocks("2200,3090"))
+                self.assertTrue(launcher.set_nvidia_core_clocks(None))
+                self.assertIn("-lgc", run_mock.call_args_list[0].args[0])
+                self.assertIn("-rgc", run_mock.call_args_list[1].args[0])
     def test_surface_ram_scales_with_vram(self):
         self.assertEqual(launcher.surface_ram_mb(None), 1024)
         self.assertEqual(launcher.surface_ram_mb(2048), 1024)
@@ -110,6 +155,14 @@ XWAYLAND0 connected primary 1536x864+0+0
         self.assertEqual(launcher.surface_ram_mb(16384), 4096)
         with patch.dict("os.environ", TUX_SURFACE_RAM_MB="3072"):
             self.assertEqual(launcher.surface_ram_mb(8151), 3072)
+
+    def test_priority_clamp_never_lowers_priority_without_permission(self):
+        with patch.object(launcher.resource, "getrlimit", return_value=(0, 0)):
+            self.assertEqual(launcher._clamp_nice(-9), 0)
+        with patch.object(launcher.resource, "getrlimit", return_value=(20, 20)):
+            self.assertEqual(launcher._clamp_nice(-9), 0)
+        with patch.object(launcher.resource, "getrlimit", return_value=(40, 40)):
+            self.assertEqual(launcher._clamp_nice(-9), -9)
 
 
 if __name__ == "__main__":

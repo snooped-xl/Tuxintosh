@@ -253,17 +253,26 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
     int32_t fd = -1;
     uint64_t size = 0, offset = 0, serial = 0;
   };
-  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout, PanelCopy* panel = nullptr) {""",
+  int32_t surface_lock(int fd, uint32_t surface, bool read_only, bool scanout, PanelCopy* panel = nullptr) {
+    const auto sl_t0 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    std::unique_lock<std::mutex> hold(surface_lock_);""",
     (3363, 3363): """    const uint64_t cpu_generation = b.cpu_gen;
     // Exporting to the display does not bring CPU pages up to date.
     // Keep the dirty bit for captures, CPU clients and panel fallback.
     if (!panel) b.written = false;""",
+    (3364, 3364): """    hold.unlock();
+    const auto sl_t1 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};""",
     (3378, 3381): """          // Tuxintosh: do not download or retire incomplete scanout writes.
           if (scanout) result = kIOReturnTimeout;
           else if (++surface_waits_out_ <= 8)
             say("surface %u: a CPU lock goes on with a command buffer that writes it not complete after 5 s",
                 surface);
           break;""",
+    (3383, 3383): """        auto wait_cap = std::min(deadline, next_qcheck);
+        if (scanout) wait_cap = std::min(wait_cap, now + std::chrono::milliseconds(1));
+        queue_waiters_.wait_until(queues, pending->first, pending->second, wait_cap);""",
+    (3392, 3392): """    }
+    const auto sl_t2 = scanout ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};""",
     (3393, 3393): """    if (panel && written && result == kIOReturnSuccess) {
       const auto status = rvg_graphics_device_copy_panel(device_, surface, offset, cpu_generation,
               panel->width, panel->height, panel->slot, &panel->fd, &panel->size,

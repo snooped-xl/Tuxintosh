@@ -2,6 +2,7 @@
 
 #if defined(__x86_64__) && defined(__linux__)
 #include "arch/x86_64/voice_cpu.h"
+#include "exec_alias.h"
 #endif
 
 #include "arch/x86_64/memory_pressure.h"  // Tuxintosh
@@ -33,6 +34,7 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -183,6 +185,12 @@ struct Table {
   shm::Lock pressure_lock;  // Tuxintosh: history and publication only
   pressure::SwapHistory pressure_history;
   std::atomic<int32_t> will_shutdown;  // Tuxintosh: the IOPM shutdown latch for this boot
+  // Tuxintosh: pre-exit focus handoff so abrupt GUI exits (e.g. System Settings)
+  // keep their menu bar alive while Finder or the next app takes ownership.
+  std::atomic<int32_t> front_watch_pid;
+  std::atomic<int32_t> front_exiting_pid;
+  std::atomic<uint32_t> front_exit_seq;
+  std::atomic<uint32_t> front_handoff_seq;
   bool subreaper;  // Tuxintosh: true only for a verified PID 1 host reaper.
   bool terminal_reboot;  // Tuxintosh: set only after an accepted reboot, under the table lock.
   // Tuxintosh: the reaper may beat another process's EVFILT_PROC
@@ -727,6 +735,30 @@ int task_of_pid(int32_t pid) {
   return p && !p->exited ? p->task : -1;
 }
 
+// Tuxintosh: resolve a host-managed executable alias for any compatibility app.
+static bool exec_alias(const char* path, char* out, size_t capacity) {
+  static constexpr char kAliases[] = "/Library/Application Support/Apfelkern/exec-aliases";
+  char host[path::kMax];
+  if (path::resolve(kAliases, true, host) || access(host, R_OK)) return false;
+  int fd = open(host, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+  if (fd < 0) return false;
+  char manifest[4096];
+  ssize_t n;
+  do {
+    n = read(fd, manifest, sizeof manifest);
+  } while (n < 0 && errno == EINTR);
+  close(fd);
+  if (n <= 0) return false;
+  return tuxintosh::exec_alias::match(
+      manifest, size_t(n), path, out, capacity,
+      [](const char* target, char* resolved_out, size_t size) {
+        char resolved[path::kMax];
+        if (path::resolve(target, true, resolved) || access(resolved, X_OK)) return false;
+        const int w = snprintf(resolved_out, size, "%s", target);
+        return w > 0 && size_t(w) < size;
+      });
+}
+
 // Spawn and execve already copied their input before replacing the image.
 // The caller transfers ownership, including any rewritten script arguments.
 [[noreturn]] static void enter_image(const char* path_in, ExecStrings args, ExecStrings env) {
@@ -746,6 +778,10 @@ int task_of_pid(int32_t pid) {
     char host[path::kMax];
     if (!path::resolve(tuxintosh::disk::helper, true, host) && !access(host, X_OK))
       snprintf(path_buf, sizeof path_buf, "%s", tuxintosh::disk::helper);
+  } else {
+    char alias[1024];
+    if (exec_alias(path_buf, alias, sizeof alias))
+      snprintf(path_buf, sizeof path_buf, "%s", alias);
   }
   snprintf(g_exe_path, 1024, "%s", path_buf);
 #ifdef __x86_64__
@@ -786,8 +822,39 @@ int task_of_pid(int32_t pid) {
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
-    log_program(base ? base + 1 : path_buf);
+    const char* name = base ? base + 1 : path_buf;
+    prctl(PR_SET_NAME, name, 0, 0, 0);
+    log_program(name);
+
+    // Tiered Linux nice scheduling inside the guest so heavy macOS app launches
+    // (e.g. Discord/Electron helpers) and background indexers never preempt
+    // WindowServer, HID input, CoreAudio, or Linux SurfaceHost presentation.
+    // Keep interactive ExtensionKit UI panes (e.g. System Settings .appex) at 0.
+    const std::string_view base_sv(name);
+    int target_nice = 0;
+    if (base_sv == "WindowServer" || base_sv == "hidd" || base_sv == "coreaudiod" ||
+        base_sv == "audiomxd" || base_sv == "SurfaceHost") {
+      target_nice = -9;
+    } else if (base_sv == "launchd" || base_sv == "Dock" || base_sv == "SystemUIServer" ||
+               base_sv == "ControlCenter" || base_sv == "NotificationCenter" ||
+               base_sv == "loginwindow" || base_sv == "pboard" || base_sv == "xpcproxy") {
+      target_nice = -5;
+    } else if (base_sv == "mds" || base_sv == "mds_stores" || base_sv == "mdworker" ||
+               base_sv == "mdworker_shared" || base_sv == "corespotlightd" ||
+               base_sv == "corespotlightservice" || base_sv == "iconservicesagent" ||
+               base_sv == "iconservicesd" || base_sv == "backupd" ||
+               base_sv == "photoanalysisd" || base_sv == "mediaanalysisd" ||
+               base_sv == "WallpaperAerialsExtension") {
+      target_nice = 8;
+    }
+    if (target_nice < 0) {
+      struct rlimit rl{};
+      if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
+        const int min_nice = 20 - static_cast<int>(rl.rlim_cur);
+        if (target_nice < min_nice) target_nice = min_nice;
+      }
+    }
+    (void)setpriority(PRIO_PROCESS, 0, target_nice);
   }
 
   // Tuxintosh: the load of a new program closes the descriptors that the guest marked
@@ -914,10 +981,40 @@ void stay_if_ending() {
   while (true) pause();  // (until the host ends the process)
 }
 
+int32_t front_exit_watch(int32_t watch_pid, int32_t timeout_ms) {
+  if (!g) return 0;
+  if (watch_pid < 0) {
+    g->front_watch_pid.store(0, std::memory_order_release);
+    g->front_exiting_pid.store(0, std::memory_order_release);
+    shm::wake_all(&g->front_handoff_seq);
+    return 0;
+  }
+  const uint32_t seq = g->front_exit_seq.load(std::memory_order_acquire);
+  g->front_watch_pid.store(watch_pid, std::memory_order_release);
+  if (watch_pid > 0 && g->front_exiting_pid.load(std::memory_order_acquire) == watch_pid) {
+    return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
+  }
+  if (timeout_ms > 0) {
+    shm::wait(&g->front_exit_seq, seq, static_cast<int64_t>(timeout_ms) * 1000000ll);
+  }
+  return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
+}
+
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
+  // Notify tuxintosh-session BEFORE mark_exited() and ipc::task_destroy() so
+  // WindowServer and LaunchServices keep the menu bar solid while the next
+  // foreground app (Finder or another open window) takes ownership cleanly.
+  if (g->will_shutdown.load(std::memory_order_relaxed) == 0 &&
+      self().pid > 1 &&
+      g->front_watch_pid.load(std::memory_order_acquire) == self().pid) {
+    const uint32_t hseq = g->front_handoff_seq.load(std::memory_order_acquire);
+    g->front_exiting_pid.store(self().pid, std::memory_order_release);
+    shm::wake_all(&g->front_exit_seq);
+    shm::wait(&g->front_handoff_seq, hseq, 140ll * 1000000ll);
+  }
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   AppEvent announced;

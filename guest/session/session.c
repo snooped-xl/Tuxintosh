@@ -96,10 +96,30 @@ extern int setaudit_addr(const struct audit_info*, int);
 extern int seteuid(u32);
 extern int setreuid(u32 real, u32 effective);
 extern u32 geteuid(void);
+extern int getpid(void);
+extern int kqueue(void);
+struct darwin_kevent {
+  unsigned long ident;
+  short filter;
+  unsigned short flags;
+  unsigned int fflags;
+  long data;
+  void* udata;
+};
+struct darwin_timespec {
+  long tv_sec;
+  long tv_nsec;
+};
+extern int kevent(int kq, const struct darwin_kevent* changelist, int nchanges,
+                  struct darwin_kevent* eventlist, int nevents,
+                  const struct darwin_timespec* timeout);
 extern int getppid(void);
 extern int usleep(u32);
 extern int sysctlbyname(const char*, void*, unsigned long*, const void*, unsigned long);
 extern int pause(void);
+extern u64 mach_absolute_time(void);
+extern int open(const char*, int, ...);
+extern int fchmod(int, unsigned short);
 extern int dprintf(int, const char*, ...);
 extern int* __error(void);
 extern char* strerror(int);
@@ -114,6 +134,21 @@ extern int SLSSetLoginwindowConnection(int connection);
 extern int SLSSetLoginName(int connection, const char* user);
 extern void* dlopen(const char* path, int mode);
 extern void* dlsym(void* image, const char* name);
+
+static int g_log_fd = 2;
+
+static void open_session_log(void) {
+  // O_WRONLY (1) | O_APPEND (0x8) | O_CREAT (0x200) | O_TRUNC (0x400) | O_CLOEXEC (0x1000000) on Darwin
+  int fd = open("/private/var/log/apfelkern-session.log", 1 | 0x8 | 0x200 | 0x400 | 0x1000000, 0666);
+  if (fd >= 0) {
+    fchmod(fd, 0666);
+    g_log_fd = fd;
+  }
+}
+
+void session_set_log_fd(int fd) {
+  if (fd >= 0) g_log_fd = fd;
+}
 // The list is a CFArray of the applications (LaunchServices ASNs) that the login program
 // starts again, or null for none. The block runs when the applications are ready or the
 // time, in seconds, is over.
@@ -194,21 +229,77 @@ static void report(void) {
   }
 }
 
+static u32 g_cached_finder[2] = {0, 0};
+static int g_finder_pid = 0;
+
+void prewarm_finder_cache(void) {
+  enum { kDesktopIconLevel = -2147483603 };
+  if (g_cached_finder[0] || g_cached_finder[1]) return;
+  int cid = SLSMainConnectionID(), list[64], n = 0;
+  if (SLSGetWindowList(cid, 0, 64, list, &n)) return;
+  for (int i = 0; i < n && i < 64; ++i) {
+    int level = 0, owner = 0, pid = 0;
+    u32 serial[2] = {0, 0};
+    if (SLSGetWindowLevel(cid, list[i], &level) || level != kDesktopIconLevel) continue;
+    if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) ||
+        SLSGetConnectionPSN(owner, serial)) continue;
+    g_cached_finder[0] = serial[0];
+    g_cached_finder[1] = serial[1];
+    g_finder_pid = pid;
+    return;
+  }
+}
+
 // Puts the Finder in front. The window server has no front application at the login, so it
 // lets the first agent that asks take the place (TextInputMenuAgent), and the Finder then
 // has no menu bar and no active window. The Finder is the owner of the window with the
 // icons of the desktop, which has a level of its own.
 static int finder_to_front(void) {
   enum { kDesktopIconLevel = -2147483603 };
+  static int (*set_front_ls)(const u32 psn[2]) = 0;
+  static int (*set_front_opts)(const u32 psn[2], u32 wid, u32 mode) = 0;
+  static int (*space_set_front)(int cid, unsigned long long space, const u32 psn[2]) = 0;
+  static int ls_loaded = 0;
+  if (!ls_loaded) {
+    ls_loaded = 1;
+    void* hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/"
+                      "Versions/A/HIServices", 1);
+    void* sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", 1);
+    if (hi) set_front_ls = dlsym(hi, "SetFrontProcess");
+    if (sl) set_front_opts = dlsym(sl, "_SLPSSetFrontProcessWithOptions");
+    if (sl && !set_front_opts) set_front_opts = dlsym(sl, "SLPSSetFrontProcessWithOptions");
+    if (sl) space_set_front = dlsym(sl, "SLSSpaceSetFrontPSN");
+    if (sl && !space_set_front) space_set_front = dlsym(sl, "CGSSpaceSetFrontPSN");
+  }
+  // Fast path: reuse Finder's cached PSN and call SkyLight directly first (~0.1 ms).
+  if (g_cached_finder[0] || g_cached_finder[1]) {
+    int error = set_front_opts ? set_front_opts(g_cached_finder, 0, 0x200u) : SLPSSetFrontProcess(g_cached_finder);
+    if (!error) {
+      int ls_err = set_front_ls ? set_front_ls(g_cached_finder) : -1;
+      dprintf(g_log_fd, "tuxintosh-session [%llu ms]: the Finder (%#x-%#x) goes to the front (fast, sls %d, ls %d)\n",
+              (unsigned long long)(mach_absolute_time() / 1000000ull), g_cached_finder[0], g_cached_finder[1], error, ls_err);
+      return 1;
+    }
+    g_cached_finder[0] = g_cached_finder[1] = 0;
+  }
   int cid = SLSMainConnectionID(), list[64], n = 0;
   if (SLSGetWindowList(cid, 0, 64, list, &n)) return 0;
   for (int i = 0; i < n && i < 64; ++i) {
-    int level = 0, owner = 0;
+    int level = 0, owner = 0, pid = 0;
     u32 serial[2] = {0, 0};
     if (SLSGetWindowLevel(cid, list[i], &level) || level != kDesktopIconLevel) continue;
     if (SLSGetWindowOwner(cid, list[i], &owner) || SLSGetConnectionPSN(owner, serial)) continue;
-    int error = SLPSSetFrontProcess(serial);
-    dprintf(2, "tuxintosh-session: the Finder (%#x-%#x) goes to the front (error %d)\n", serial[0], serial[1], error);
+    if (!SLSConnectionGetPID(owner, &pid) && pid > 0) g_finder_pid = pid;
+    g_cached_finder[0] = serial[0];
+    g_cached_finder[1] = serial[1];
+    if (space_set_front) {
+      unsigned long long sp = SLSGetActiveSpace(cid);
+      if (sp) space_set_front(cid, sp, serial);
+    }
+    int error = set_front_opts ? set_front_opts(serial, 0, 0x200u) : SLPSSetFrontProcess(serial);
+    int ls_err = set_front_ls ? set_front_ls(serial) : -1;
+    dprintf(g_log_fd, "tuxintosh-session [%llu ms]: the Finder (%#x-%#x) goes to the front (sls %d, ls %d)\n",
+            (unsigned long long)(mach_absolute_time() / 1000000ull), serial[0], serial[1], error, ls_err);
     return 1;
   }
   return 0;
@@ -230,6 +321,7 @@ struct psn_info_api {
   unsigned char (*str_cstr)(const void* str, char* buf, long max_len, u32 encoding);
   void* key_ui_element;
   void* key_background;
+  void* key_pid;
 };
 
 static struct psn_info_api g_psn_api;
@@ -255,6 +347,7 @@ static void init_psn_api(void) {
     // kCFStringEncodingUTF8 = 0x08000100
     g_psn_api.key_ui_element = g_psn_api.str_new(0, "LSUIElement", 0x08000100u);
     g_psn_api.key_background = g_psn_api.str_new(0, "LSBackgroundOnly", 0x08000100u);
+    g_psn_api.key_pid = g_psn_api.str_new(0, "pid", 0x08000100u);
   }
 }
 
@@ -276,29 +369,44 @@ static int cf_truthy(const void* val) {
   return 0;
 }
 
-static int psn_is_agent(const u32 psn[2]) {
+enum { kPsnDead = 0, kPsnAgent = 1, kPsnRegular = 2 };
+
+static int psn_inspect(const u32 psn[2], int* out_pid) {
+  if (out_pid) *out_pid = 0;
   init_psn_api();
-  if (!g_psn_api.copy_dict || !g_psn_api.dict_get) return 0;
+  if (!g_psn_api.copy_dict || !g_psn_api.dict_get) return kPsnRegular;
   // kProcessDictionaryIncludeAllInformationMask = 0xffffffff
   void* info = g_psn_api.copy_dict(psn, 0xffffffffu);
-  if (!info) return 0;
+  if (!info) return kPsnDead;
+  if (out_pid && g_psn_api.key_pid && g_psn_api.num_type && g_psn_api.num_val && g_psn_api.type_id) {
+    const void* pval = g_psn_api.dict_get(info, g_psn_api.key_pid);
+    if (pval && g_psn_api.type_id(pval) == g_psn_api.num_type()) {
+      int pid = 0;
+      if (g_psn_api.num_val(pval, 9, &pid) && pid > 0) *out_pid = pid;
+    }
+  }
   int agent = (g_psn_api.key_ui_element && cf_truthy(g_psn_api.dict_get(info, g_psn_api.key_ui_element))) ||
               (g_psn_api.key_background && cf_truthy(g_psn_api.dict_get(info, g_psn_api.key_background)));
   CFRelease(info);
-  return agent;
+  return agent ? kPsnAgent : kPsnRegular;
 }
 
-static int pid_has_visible_normal_window(int cid, int target_pid) {
-  int list[64], n = 0;
-  if (SLSGetWindowList(cid, 0, 64, list, &n)) return 0;
-  for (int i = 0; i < n && i < 64; ++i) {
+// Check whether a frontmost UI-element / agent process owns ANY visible
+// ordered-in window at normal or elevated level (e.g. SecurityAgent password
+// dialogs, CoreServicesUIAgent alerts, Spotlight, screencaptureui, or
+// Tuxintosh Screenshot). Only negative (desktop/wallpaper) levels are ignored
+// so focus recovery never steals clicks away from password prompts or overlays.
+static int pid_has_visible_agent_window(int cid, int target_pid) {
+  int list[128], n = 0;
+  if (SLSGetWindowList(cid, 0, 128, list, &n)) return 0;
+  for (int i = 0; i < n && i < 128; ++i) {
     unsigned char on = 0;
     int level = 0, owner = 0, pid = 0;
     float alpha = 0;
     double r[4] = {0, 0, 0, 0};
     if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
     if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) || pid != target_pid) continue;
-    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0) continue;
     if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
     if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
     return 1;
@@ -308,32 +416,71 @@ static int pid_has_visible_normal_window(int cid, int target_pid) {
 
 // When the last foreground application exits (for example System Settings),
 // WindowServer in this guest can be left with no valid front app or hand the
-// front slot to a menu-less agent, causing the top menu bar to disappear until
-// Finder's desktop window is clicked. Restore Finder to the front without
-// disturbing regular apps or agents showing an interactive window.
-static void ensure_front_application(const u32 self_psn[2]) {
+// front slot to loginwindow / a menu-less agent, causing the top menu bar to
+// disappear until Finder's desktop window is clicked. Never disturb regular
+// apps — including apps that are still starting up and have not opened a
+// SkyLight connection yet — so launching an app never flashes the menu bar.
+void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
   static u32 last_front[2] = {0, 0};
-  static int last_is_agent = 0;
+  static int last_state = kPsnRegular;
+  static int last_pid = 0;
+  static u64 last_recover_ms = 0;
   int cid = SLSMainConnectionID();
   u32 front[2] = {0, 0};
-  int front_owner = 0, front_pid = 0;
-  if (SLPSGetFrontProcess(front) || (!front[0] && !front[1]) ||
-      (front[0] == self_psn[0] && front[1] == self_psn[1]) ||
-      SLSGetConnectionIDForPSN(cid, front, &front_owner) ||
-      SLSConnectionGetPID(front_owner, &front_pid) || front_pid <= 0) {
+  int err = SLPSGetFrontProcess(front);
+  if (err || (!front[0] && !front[1]) ||
+      (self_psn && front[0] == self_psn[0] && front[1] == self_psn[1])) {
+    u64 now_ms = mach_absolute_time() / 1000000ull;
+    if (now_ms - last_recover_ms < 15ull) return;
+    last_recover_ms = now_ms;
+    dprintf(g_log_fd, "tuxintosh-session [%llu ms]: focus recovery (err=%d front=%#x-%#x)\n",
+            (unsigned long long)now_ms, err, front[0], front[1]);
     last_front[0] = last_front[1] = 0;
-    last_is_agent = 0;
+    last_state = kPsnRegular;
+    last_pid = 0;
     finder_to_front();
     return;
   }
   if (front[0] != last_front[0] || front[1] != last_front[1]) {
     last_front[0] = front[0];
     last_front[1] = front[1];
-    last_is_agent = psn_is_agent(front);
+    last_state = psn_inspect(front, &last_pid);
   }
-  if (last_is_agent && !pid_has_visible_normal_window(cid, front_pid)) {
+  if (ignore_pid > 0 && last_pid == ignore_pid) {
+    dprintf(g_log_fd, "tuxintosh-session: focus recovery (ignore_pid=%d front=%#x-%#x)\n", last_pid, front[0], front[1]);
     last_front[0] = last_front[1] = 0;
-    last_is_agent = 0;
+    last_state = kPsnRegular;
+    last_pid = 0;
+    finder_to_front();
+    return;
+  }
+  if (last_state == kPsnRegular) return;
+  int front_owner = 0, front_pid = last_pid;
+  int has_conn = !SLSGetConnectionIDForPSN(cid, front, &front_owner) &&
+                 !SLSConnectionGetPID(front_owner, &front_pid) && front_pid > 0;
+  if (ignore_pid > 0 && front_pid == ignore_pid) {
+    dprintf(g_log_fd, "tuxintosh-session: focus recovery (conn ignore_pid=%d front=%#x-%#x)\n", front_pid, front[0], front[1]);
+    last_front[0] = last_front[1] = 0;
+    last_state = kPsnRegular;
+    last_pid = 0;
+    finder_to_front();
+    return;
+  }
+  if (last_state == kPsnDead) {
+    if (!has_conn) {
+      dprintf(g_log_fd, "tuxintosh-session: focus recovery (dead front=%#x-%#x)\n", front[0], front[1]);
+      last_front[0] = last_front[1] = 0;
+      last_state = kPsnRegular;
+      last_pid = 0;
+      finder_to_front();
+    }
+    return;
+  }
+  if (last_state == kPsnAgent && (!has_conn || !pid_has_visible_agent_window(cid, front_pid))) {
+    dprintf(g_log_fd, "tuxintosh-session: focus recovery (agent pid=%d front=%#x-%#x)\n", front_pid, front[0], front[1]);
+    last_front[0] = last_front[1] = 0;
+    last_state = kPsnRegular;
+    last_pid = 0;
     finder_to_front();
   }
 }
@@ -421,11 +568,11 @@ static void start_linux_apps(void) {
 }
 
 // Tuxintosh: register Tuxintosh Disk Image Opener as the default .dmg viewer
-// when installed so double-clicking any .dmg in Finder works immediately
-// instead of failing with macOS DiskImageMounter error 153.
+// when installed so double-clicking any .dmg in Finder works immediately.
 // Only retries if LaunchServices itself has not initialized yet (exit 3 or 4,
-// before LSSetDefaultRoleHandlerForContentType is called); once requested
-// (exit 0 or 7), stop immediately so macOS never opens duplicate prompts.
+// before LSSetDefaultRoleHandlerForContentType is ever called); once the
+// handler change is requested (exit 0 or 7), stop immediately so macOS never
+// opens duplicate confirmation prompts.
 static void register_disk_opener(void) {
   static const char opener[] =
       "/Applications/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener";
@@ -501,6 +648,235 @@ static void publish_console_user(const char* user, u32 uid, u32 gid) {
     dprintf(2, "tuxintosh-session: could not publish the console user to configd\n");
 }
 
+static int activate_psn(const u32 psn[2]) {
+  static int (*set_front_ls)(const u32 psn[2]) = 0;
+  static int (*set_front_opts)(const u32 psn[2], u32 wid, u32 mode) = 0;
+  static int ls_loaded = 0;
+  if (!ls_loaded) {
+    ls_loaded = 1;
+    void* hi = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/"
+                      "Versions/A/HIServices", 1);
+    void* sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", 1);
+    if (hi) set_front_ls = dlsym(hi, "SetFrontProcess");
+    if (sl) set_front_opts = dlsym(sl, "_SLPSSetFrontProcessWithOptions");
+    if (sl && !set_front_opts) set_front_opts = dlsym(sl, "SLPSSetFrontProcessWithOptions");
+  }
+  int error = set_front_opts ? set_front_opts(psn, 0, 0x200u) : SLPSSetFrontProcess(psn);
+  if (!error && set_front_ls) set_front_ls(psn);
+  return error == 0;
+}
+
+struct mru_entry {
+  u32 psn[2];
+  int pid;
+};
+enum { kMruMax = 16 };
+static struct mru_entry g_mru[kMruMax];
+static int g_mru_count = 0;
+
+static void mru_record(const u32 psn[2], int pid) {
+  if ((!psn[0] && !psn[1]) || pid <= 0) return;
+  if (g_mru_count > 0 && g_mru[0].pid == pid &&
+      g_mru[0].psn[0] == psn[0] && g_mru[0].psn[1] == psn[1]) return;
+  int idx = -1;
+  for (int i = 0; i < g_mru_count; ++i) {
+    if (g_mru[i].pid == pid || (g_mru[i].psn[0] == psn[0] && g_mru[i].psn[1] == psn[1])) {
+      idx = i;
+      break;
+    }
+  }
+  int end = idx >= 0 ? idx : (g_mru_count < kMruMax ? g_mru_count++ : kMruMax - 1);
+  for (int i = end; i > 0; --i) g_mru[i] = g_mru[i - 1];
+  g_mru[0].psn[0] = psn[0];
+  g_mru[0].psn[1] = psn[1];
+  g_mru[0].pid = pid;
+}
+
+static int get_zorder_windows(int cid, int* list, int cap, int* count) {
+  static int (*onscreen_list)(int cid, int owner, int cap, int* list, int* count) = 0;
+  static int loaded = 0;
+  if (!loaded) {
+    loaded = 1;
+    void* sl = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", 1);
+    if (sl) onscreen_list = dlsym(sl, "SLSGetOnScreenWindowList");
+    if (sl && !onscreen_list) onscreen_list = dlsym(sl, "CGSGetOnScreenWindowList");
+  }
+  if (onscreen_list && !onscreen_list(cid, 0, cap, list, count)) return 0;
+  return SLSGetWindowList(cid, 0, cap, list, count);
+}
+
+static int pid_has_visible_normal_window(int cid, int target_pid, const int* list, int n) {
+  for (int i = 0; i < n; ++i) {
+    unsigned char on = 0;
+    int level = 0, owner = 0, pid = 0;
+    float alpha = 0;
+    double r[4] = {0, 0, 0, 0};
+    if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
+    if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid) || pid != target_pid) continue;
+    if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+    if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
+    if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
+    return 1;
+  }
+  return 0;
+}
+
+static void activate_next_or_finder(int cid, int exiting_pid, int self_pid) {
+  int list[128], n = 0;
+  int have_list = !get_zorder_windows(cid, list, 128, &n);
+  if (n > 128) n = 128;
+
+  // 1. Prefer the exact most-recently-focused app (MRU stack), matching macOS
+  // behavior instead of jumping to an older window in unsorted window-list order.
+  for (int i = 0; i < g_mru_count; ++i) {
+    int pid = g_mru[i].pid;
+    u32 serial[2] = {g_mru[i].psn[0], g_mru[i].psn[1]};
+    if (pid <= 0 || pid == exiting_pid || pid == self_pid) continue;
+    if (pid == g_finder_pid) {
+      if (finder_to_front()) {
+        dprintf(g_log_fd, "tuxintosh-session [%llu ms]: pre-exit handoff (MRU) -> Finder\n",
+                (unsigned long long)(mach_absolute_time() / 1000000ull));
+        return;
+      }
+      continue;
+    }
+    int owner = 0, live_pid = 0;
+    if (SLSGetConnectionIDForPSN(cid, serial, &owner) || SLSConnectionGetPID(owner, &live_pid) ||
+        live_pid != pid) continue;
+    if (psn_inspect(serial, 0) != kPsnRegular) continue;
+    if (have_list && !pid_has_visible_normal_window(cid, pid, list, n)) continue;
+    if (activate_psn(serial)) {
+      dprintf(g_log_fd, "tuxintosh-session [%llu ms]: pre-exit handoff (MRU) -> pid=%d (%#x-%#x)\n",
+              (unsigned long long)(mach_absolute_time() / 1000000ull), pid, serial[0], serial[1]);
+      return;
+    }
+  }
+
+  // 2. Fallback: walk true front-to-back on-screen Z-order.
+  if (have_list) {
+    for (int i = 0; i < n; ++i) {
+      unsigned char on = 0;
+      int level = 0, owner = 0, pid = 0;
+      float alpha = 0;
+      double r[4] = {0, 0, 0, 0};
+      u32 serial[2] = {0, 0};
+      if (SLSWindowIsOrderedIn(cid, list[i], &on) || !on) continue;
+      if (SLSGetWindowLevel(cid, list[i], &level) || level < 0 || level >= 24) continue;
+      if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
+      if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
+      if (SLSGetWindowOwner(cid, list[i], &owner) || SLSConnectionGetPID(owner, &pid)) continue;
+      if (pid <= 0 || pid == exiting_pid || pid == self_pid || pid == g_finder_pid) continue;
+      if (SLSGetConnectionPSN(owner, serial) || psn_inspect(serial, 0) != kPsnRegular) continue;
+      if (activate_psn(serial)) {
+        dprintf(g_log_fd, "tuxintosh-session [%llu ms]: pre-exit handoff (zorder) -> pid=%d (%#x-%#x)\n",
+                (unsigned long long)(mach_absolute_time() / 1000000ull), pid, serial[0], serial[1]);
+        return;
+      }
+    }
+  }
+  finder_to_front();
+}
+
+static int front_watch_call(int watch_pid) {
+  int exiting = 0;
+  unsigned long out_len = sizeof exiting;
+  if (sysctlbyname("kern.apfelkern_front_watch", &exiting, &out_len, &watch_pid, sizeof watch_pid) != 0)
+    return -1;
+  return exiting;
+}
+
+// Watch the active foreground app's PID with ikernel's pre-exit handoff so
+// abrupt exits (like System Settings' sudden termination on red X) hand menu
+// bar ownership to Finder (or the next open app) BEFORE the exiting process
+// closes its WindowServer Mach connection — preventing any blank menu-bar flash.
+static void run_focus_loop(const u32 serial[2], int self_pid, int waited, int* layout_child) {
+  int kq = kqueue();
+  int watched_pid = 0;
+  u32 watched_psn[2] = {0, 0};
+  int elapsed_ms = waited * 1000;
+  int reported = 0;
+  for (;;) {
+    if (layout_child && *layout_child > 0) {
+      int status;
+      if (waitpid(*layout_child, &status, 1 /* WNOHANG */) == *layout_child) *layout_child = -1;
+    }
+    ensure_front_application(serial, self_pid);
+    int cid = SLSMainConnectionID();
+    u32 front[2] = {0, 0};
+    int owner = 0, fpid = 0;
+    int watch_target = 0;
+    if (!SLPSGetFrontProcess(front) && (front[0] || front[1]) &&
+        !SLSGetConnectionIDForPSN(cid, front, &owner) &&
+        !SLSConnectionGetPID(owner, &fpid) && fpid > 0 &&
+        fpid != self_pid) {
+      if (fpid == g_finder_pid || psn_inspect(front, 0) == kPsnRegular) {
+        mru_record(front, fpid);
+      }
+      if (fpid != g_finder_pid) {
+        watch_target = fpid;
+      }
+    }
+    int pre_exit = front_watch_call(watch_target);
+    if (pre_exit > 0) {
+      dprintf(g_log_fd, "tuxintosh-session [%llu ms]: pre-exit handoff triggered (pid=%d)\n",
+              (unsigned long long)(mach_absolute_time() / 1000000ull), pre_exit);
+      activate_next_or_finder(cid, pre_exit, self_pid);
+      // Let Finder/next app finish ordering in its menu bar while the exiting
+      // app's WindowServer connection is still alive, then release exit().
+      usleep(80000);
+      front_watch_call(-1);
+      watched_pid = 0;
+      watched_psn[0] = watched_psn[1] = 0;
+    } else if (pre_exit < 0) {
+      // Fallback for older kernels without kern.apfelkern_front_watch: kqueue NOTE_EXIT.
+      if (kq >= 0 && watch_target > 0 && watch_target != watched_pid) {
+        if (watched_pid > 0) {
+          struct darwin_kevent del = {(unsigned long)watched_pid, -5, 0x2, 0, 0, 0};
+          kevent(kq, &del, 1, 0, 0, 0);
+        }
+        struct darwin_kevent add = {(unsigned long)watch_target, -5, 0x1 | 0x4 | 0x10, 0x80000000u, 0, 0};
+        if (kevent(kq, &add, 1, 0, 0, 0) == 0) {
+          watched_pid = watch_target;
+          watched_psn[0] = front[0];
+          watched_psn[1] = front[1];
+        }
+      }
+      if (kq >= 0) {
+        struct darwin_kevent ev = {0};
+        struct darwin_timespec ts = {0, 10000000};
+        int nev = kevent(kq, 0, 0, &ev, 1, &ts);
+        if (nev > 0 && ev.filter == -5) {
+          int dead_pid = (int)ev.ident;
+          u32 dead_psn[2] = {watched_psn[0], watched_psn[1]};
+          watched_pid = 0;
+          watched_psn[0] = watched_psn[1] = 0;
+          u32 now_front[2] = {0, 0};
+          int ferr = SLPSGetFrontProcess(now_front);
+          int still_dead = (!ferr && now_front[0] == dead_psn[0] && now_front[1] == dead_psn[1]);
+          if (ferr || (!now_front[0] && !now_front[1]) || still_dead ||
+              (now_front[0] == serial[0] && now_front[1] == serial[1])) {
+            dprintf(g_log_fd, "tuxintosh-session [%llu ms]: instant NOTE_EXIT (pid=%d ferr=%d still_dead=%d)\n",
+                    (unsigned long long)(mach_absolute_time() / 1000000ull), dead_pid, ferr, still_dead);
+            finder_to_front();
+          }
+        }
+      } else {
+        usleep(10000);
+      }
+    }
+    if (reported < 2) {
+      elapsed_ms += 10;
+      if (reported == 0 && elapsed_ms >= 30000) {
+        report();
+        reported = 1;
+      } else if (reported == 1 && elapsed_ms >= 60000) {
+        report();
+        reported = 2;
+      }
+    }
+  }
+}
+
 int main(int argc, char** argv) {
 #ifdef TUX_DUAL_LOGIN
   if (argc == 2 && same(argv[1], "--arrange-displays")) return arrange_displays();
@@ -566,14 +942,54 @@ int main(int argc, char** argv) {
   // of the normal level.
   // SkyLight finds the function of HIServices in the same way, by its name. The function
   // takes a dictionary (none here) and gives the serial number of the process.
+  open_session_log();
   error = -1;
   void* services = dlopen("/System/Library/Frameworks/ApplicationServices.framework/Frameworks/HIServices.framework/"
                           "Versions/A/HIServices", 1);
+  void* cf = dlopen("/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation", 1);
   int (*check_in)(const void* info, u32 serial[2]) = services ? dlsym(services, "_RegisterApplication") : 0;
   u32 serial[2] = {0, 0};
-  if (check_in) error = check_in(0, serial);
-  if (error) dprintf(2, "tuxintosh-session: the application check-in failed (error %d)\n", error);
-  else dprintf(2, "tuxintosh-session: checked in as application %#x-%#x\n", serial[0], serial[1]);
+  void* info_dict = 0;
+  if (cf) {
+    void* (*str_new)(const void*, const char*, u32) = dlsym(cf, "CFStringCreateWithCString");
+    void* (*dict_new)(const void*, const void**, const void**, long, const void*, const void*) =
+        dlsym(cf, "CFDictionaryCreate");
+    const void** cf_true = dlsym(cf, "kCFBooleanTrue");
+    const void* key_cbs = dlsym(cf, "kCFTypeDictionaryKeyCallBacks");
+    const void* val_cbs = dlsym(cf, "kCFTypeDictionaryValueCallBacks");
+    if (str_new && dict_new && cf_true && key_cbs && val_cbs) {
+      const void* keys[4] = {
+          str_new(0, "LSBackgroundOnly", 0x08000100u),
+          str_new(0, "LSUIElement", 0x08000100u),
+          str_new(0, "ApplicationType", 0x08000100u),
+          str_new(0, "CFBundleIdentifier", 0x08000100u),
+      };
+      const void* vals[4] = {
+          *cf_true,
+          *cf_true,
+          str_new(0, "BackgroundOnly", 0x08000100u),
+          str_new(0, "com.apple.loginwindow", 0x08000100u),
+      };
+      info_dict = dict_new(0, keys, vals, 4, key_cbs, val_cbs);
+      for (int i = 0; i < 4; ++i)
+        if (keys[i]) CFRelease(keys[i]);
+      if (vals[2]) CFRelease(vals[2]);
+      if (vals[3]) CFRelease(vals[3]);
+    }
+  }
+  if (check_in && info_dict) {
+    error = check_in(info_dict, serial);
+    dprintf(g_log_fd, "tuxintosh-session: _RegisterApplication(BackgroundOnly) -> %d (%#x-%#x)\n",
+            error, serial[0], serial[1]);
+  }
+  if (info_dict) CFRelease(info_dict);
+  if (error && check_in) {
+    error = check_in(0, serial);
+    dprintf(g_log_fd, "tuxintosh-session: _RegisterApplication(0) -> %d (%#x-%#x)\n",
+            error, serial[0], serial[1]);
+  }
+  if (error) dprintf(g_log_fd, "tuxintosh-session: the application check-in failed (error %d)\n", error);
+  else dprintf(g_log_fd, "tuxintosh-session: checked in as application %#x-%#x\n", serial[0], serial[1]);
   publish_console_user(user, uid, gid);
   // Tuxintosh: the shutdown monitor needs the guest's root credentials and
   // must work even when there is no host network or no menu bar yet.
@@ -599,9 +1015,11 @@ int main(int argc, char** argv) {
   static const char* const kDesktop[] = {"com.apple.Dock.agent", "com.apple.Finder", "com.apple.wallpaper.agent"};
   for (unsigned i = 0; i < sizeof kDesktop / sizeof kDesktop[0]; ++i) kickstart(uid, kDesktop[i]);
   start_clipboard(argv[0], pw->pw_dir);
-  if (live_network == kLiveHost) start_session_child(argv[0], "--network-menu");
   int waited = 0;
   for (; waited < 30 && !finder_to_front(); ++waited) sleep(1);
+  // Start the AppKit status/focus helper AFTER Finder is running so
+  // NSRunningApplication can immediately activate Finder in LaunchServices.
+  if (live_network == kLiveHost) start_session_child(argv[0], "--network-menu");
   // Tuxintosh: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
@@ -621,28 +1039,12 @@ int main(int argc, char** argv) {
   // has a live XPC endpoint. No sign-in or Store transaction is performed.
   if (live_network == kLiveHost) store_services(uid);
   // The desktop needs some time to draw. Two reports go to the log, while
-  // keeping Finder in front if the last foreground app exits and leaves no
-  // menu-bar owner.
-  int elapsed_ms = waited * 1000;
-  int reported = 0;
-  for (;;) {
-    usleep(500000);
+  // handing menu-bar ownership cleanly before an exiting foreground app closes
+  // its WindowServer connection.
 #ifdef TUX_DUAL_LOGIN
-    if (layout_child > 0) {
-      int status;
-      if (waitpid(layout_child, &status, 1 /* WNOHANG */) == layout_child) layout_child = -1;
-    }
+  run_focus_loop(serial, getpid(), waited, &layout_child);
+#else
+  run_focus_loop(serial, getpid(), waited, 0);
 #endif
-    if (reported < 2) {
-      elapsed_ms += 500;
-      if (reported == 0 && elapsed_ms >= 30000) {
-        report();
-        reported = 1;
-      } else if (reported == 1 && elapsed_ms >= 60000) {
-        report();
-        reported = 2;
-      }
-    }
-    ensure_front_application(serial);
-  }
+  return 0;
 }

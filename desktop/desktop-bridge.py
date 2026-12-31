@@ -10,6 +10,38 @@ APP='Tuxintosh Screenshot.app'
 APP_FILES={'Contents/Info.plist':0o644,'Contents/MacOS/TuxintoshScreenshot':0o755}
 APP_OWNER=struct.pack('<II',0,0)
 APP_MARKER='user.tuxintosh.screenshot'
+SCREENSHOT_SOURCE='/System/Applications/Utilities/Screenshot.app/Contents/MacOS/Screenshot'
+SCREENSHOT_TARGET='/Applications/Tuxintosh Screenshot.app/Contents/MacOS/TuxintoshScreenshot'
+
+def install_exec_alias(root,source,target):
+    """Add one app executable alias, preserving other host-managed entries."""
+    parent=root/'Library/Application Support/Apfelkern'
+    parent.mkdir(mode=0o755,parents=True,exist_ok=True)
+    if not trusted(parent) or parent.stat().st_mode&0o022:
+        raise ValueError('untrusted alias location')
+    path=parent/'exec-aliases'
+    entries={}
+    if path.exists() or path.is_symlink():
+        st=path.lstat()
+        if (not stat.S_ISREG(st.st_mode) or st.st_nlink!=1 or st.st_uid!=os.getuid()
+                or st.st_size>65536):
+            raise ValueError('unexpected exec alias manifest')
+        for line in path.read_text(encoding='utf-8').splitlines():
+            if '\t' in line:
+                src,dst=line.split('\t',1)
+                entries[src]=dst
+    entries[source]=target
+    data=''.join(f'{src}\t{dst}\n' for src,dst in sorted(entries.items())).encode('utf-8')
+    if path.is_file() and not path.is_symlink() and path.read_bytes()==data:return
+    with tempfile.NamedTemporaryFile(dir=parent,prefix='.aliases-',delete=False) as f:
+        tmp=Path(f.name)
+        try:
+            f.write(data);f.flush()
+            os.fchmod(f.fileno(),0o644)
+            os.setxattr(f.fileno(),'user.idroid.owner',APP_OWNER)
+            os.fsync(f.fileno())
+            os.replace(tmp,path)
+        finally:tmp.unlink(missing_ok=True)
 
 def app_data(app):
     for directory in (app,app/'Contents',app/'Contents/MacOS'):
@@ -39,6 +71,7 @@ def install_screenshot(root,source):
     if not trusted(apps):raise ValueError('unexpected Applications location')
     app=apps/APP
     existing=app.exists() or app.is_symlink()
+    install_exec_alias(root,SCREENSHOT_SOURCE,SCREENSHOT_TARGET)
     if existing:
         previous=app_data(app)
         for name,content in previous.items():

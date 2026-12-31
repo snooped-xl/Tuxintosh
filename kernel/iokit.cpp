@@ -21,6 +21,7 @@
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -33,6 +34,7 @@
 #include "commpage.h"
 #include "gpu.h"
 #include "gl_drawable.h"
+#include "h264_caps.h"
 #include "h264_registry.h"
 #include "hostlink.h"
 #include "iosurface.h"

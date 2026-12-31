@@ -304,7 +304,7 @@ static void testMod(GPU &source, Broker &bridge, uint64_t mod, unsigned seq) {
                    DRM_FORMAT_ARGB8888,  0, mod};
         bridge.begin();
         bridge.imagebar(output->img, VK_IMAGE_LAYOUT_UNDEFINED, DST, 0, WR);
-        check(directCopy(bridge.dev, vkGetDeviceProcAddr, bridge.cmd, output->img, DST, bridge.family, r,
+        check(directCopy(bridge.dev, vkGetDeviceProcAddr, bridge.cmd, output->img, DST, bridge.family, 0, r,
                          directFd.fd, channel),
               "direct import failed");
         bridge.imagebar(output->img, DST, SRC, WR, RD);

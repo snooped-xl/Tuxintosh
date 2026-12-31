@@ -412,14 +412,21 @@ class ImageVolumes:
         else:raise Problem('Invalid image operation.')
         return 'OK\n'+plistlib.dumps(response,fmt=plistlib.FMT_XML).decode()
 
-def process(root,state,tool,box,name,volumes=None):
+def process(root,state,tool,box,name,volumes=None,usb=None):
     try:
         with regular(box,name) as f:
             data=f.read(4097)
         if len(data)>4096: raise Problem("The file name is too long.")
         text=data.decode('utf8').rstrip('\n')
         if text.startswith('APF-') and volumes is not None:
-            reply=volumes.request(text)
+            lines=text.split('\n')
+            if len(lines)==3 and lines[0]=='APF-DETACH' and lines[2] in ('0','1') and usb is not None and usb.owns_target(lines[1]):
+                res=usb.detach(lines[1],lines[2]=='1')
+                if res is False:
+                    raise Problem('The USB volume is in use. Close files on the disk and try again.')
+                reply='OK\n'+plistlib.dumps(res,fmt=plistlib.FMT_XML).decode()
+            else:
+                reply=volumes.request(text)
         elif text.startswith('VIEW\n'):
             image=text[5:]
             if volumes is None or not Path('/usr/bin/fusermount3').is_file() or not os.access('/dev/fuse',os.R_OK|os.W_OK):
@@ -468,14 +475,27 @@ def main():
     tool=Path(__file__).resolve().with_name('fwprep')
     signal.signal(signal.SIGTERM,lambda *_:sys.exit(0))
     volumes=ImageVolumes(a.root,tool) if a.volumes else None
+    usb=None
+    if a.volumes:
+        usb_mod=Path(__file__).resolve().with_name('usb_volumes.py')
+        vol_bin=Path(__file__).resolve().with_name('linux-volume')
+        if usb_mod.is_file() and vol_bin.is_file():
+            import importlib.util
+            spec=importlib.util.spec_from_file_location('usb_volumes',usb_mod)
+            mod=importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(mod)
+            usb=mod.UsbVolumes(a.root,vol_bin)
     with contextlib.ExitStack() as cleanup, folder(a.root,BOX,True) as box:
         if volumes:cleanup.callback(volumes.close)
+        if usb:cleanup.callback(usb.close)
         os.setxattr(box,'user.idroid.owner',GUEST_OWNER)
+        if usb:usb.sync(force=True)
         while os.getppid()==a.watch_pid:
             if volumes:volumes.reap()
+            if usb:usb.sync()
             for name in os.listdir(box):
                 if ID.fullmatch(name):
-                    try: process(a.root,a.state,tool,box,name,volumes)
+                    try: process(a.root,a.state,tool,box,name,volumes,usb)
                     except OSError as e:print('Tuxintosh disk reply failed',e.errno,file=sys.stderr)
             time.sleep(.12)
 

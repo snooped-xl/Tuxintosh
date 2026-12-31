@@ -135,6 +135,11 @@ struct Window {
     bool opaque=false;
     QByteArray prefix;
     ino_t shmInode=0;
+    QByteArray jsonPrefix, jsonSuffix;
+    QSize cachedSize, cachedDest;
+    QRectF cachedSource;
+    int cachedOwner=-1, cachedScale=0;
+    bool cachedOpaque=false, cachedDma=false, cachedPassThrough=false;
     bool metadata=true, published=false, dma=false, retry=false;
     bool redrawQueued=false, sentOnCommit=false, dismissed=false, popupGrab=false;
     qint64 seq=0,sent=0;
@@ -472,6 +477,8 @@ struct Portal : QObject {
     QTimer tick;
     int frameClock=-1;
     QSocketNotifier* frameNotifier=nullptr;
+    uint64_t pumpTick=0;
+    QElapsedTimer lastPointer;
     xkb_state* state=nullptr;
     Portal(int b,int in,QSize wh,QSize screen,int hz):bridge(b),input(in),target(wh) {
         comp.setSocketName("tuxintosh-0");
@@ -622,12 +629,21 @@ struct Portal : QObject {
         // The interval in milliseconds (e.g. 14 for 72 Hz) drifts from the
         // advertised output rate. A periodic monotonic timer keeps its phase
         // through ordinary scheduling jitter, without a polling loop.
-        const auto pump=[this,hz]{
+        const long period=(1000000000L+hz/2)/hz;
+        const uint64_t bgStride=std::max<uint64_t>(1,static_cast<uint64_t>((hz+15)/40));
+        const auto pump=[this,hz,period,bgStride]{
             if(stopping){QCoreApplication::exit(stopping==2?70:0);return;}
+            ++pumpTick;
             readEvents();
             // Periodic safety scan, or original per-tick scan if the watch fails.
             if(inputWatch<0 || inputTicks--<=0){readInput();inputTicks=hz-1;}
             pointer.tick();
+            const bool active=isActive();
+            presentation.setRefresh(static_cast<uint32_t>(active ? period : period*bgStride));
+            if(!active && (pumpTick%bgStride)!=0){
+                wl_display_flush_clients(comp.display());
+                return;
+            }
             if(auto* skip=deferredSurface(hz)){
                 // Mark callbacks eligible as in QWaylandOutput::frameStarted,
                 // except on this one surface. Commits and input are unaffected.
@@ -655,7 +671,6 @@ struct Portal : QObject {
             connect(&tick,&QTimer::timeout,this,pump);
             tick.start(std::max(1,(1000+hz/2)/hz));
         };
-        const long period=(1000000000L+hz/2)/hz;
         presentation.setup(comp.display(),output,static_cast<uint32_t>(period));
         const itimerspec when{{0,period},{0,period}};
         frameClock=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
@@ -710,8 +725,18 @@ struct Portal : QObject {
         }
         return 0;
     }
+    bool isActive()const{
+        if(keyboard!=0 || !buttons.empty() || dragOrigin!=nullptr || pointer.captured() || pumpTick<60)
+            return true;
+        if(mouse!=0 && lastPointer.isValid() && lastPointer.elapsed()<500)
+            return true;
+        for(const auto& [id,w]:windows){
+            if(!w.published)return true;
+        }
+        return false;
+    }
     bool early(const Window& w)const{
-        if(w.sentOnCommit || w.retry)return false;
+        if(w.sentOnCommit || w.retry || !isActive())return false;
         if(w.dma)return true;
         // Only a fully mapped, standalone SHM window may publish early.
         // Leave parent/child and popup transactions on the regular tick.
@@ -991,6 +1016,28 @@ struct Portal : QObject {
     void describe(Window& w){
         if(w.size.isEmpty() || (!w.top && !w.popup && !w.container))return;
         const int owner=parent(w);
+        const int scale=w.surface->bufferScale();
+        const bool passThrough=(w.container || w.popup)
+            ? QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty() : false;
+        // Zero-allocation JSON fast path: steady-state 160 Hz DMA frames only
+        // change "seq", so splice the new integer between cached prefix/suffix.
+        if(w.published && !w.metadata && !w.jsonPrefix.isEmpty() &&
+           w.top && !w.popup && !w.container &&
+           owner==w.cachedOwner && scale==w.cachedScale &&
+           w.size==w.cachedSize && w.destination==w.cachedDest &&
+           w.source==w.cachedSource && w.opaque==w.cachedOpaque &&
+           w.dma==w.cachedDma && passThrough==w.cachedPassThrough){
+            QByteArray num=QByteArray::number(w.seq);
+            QByteArray out;
+            out.reserve(w.jsonPrefix.size()+num.size()+w.jsonSuffix.size());
+            out.append(w.jsonPrefix);
+            out.append(num);
+            out.append(w.jsonSuffix);
+            if(!publish(bridge,w.prefix+".json",out)){
+                unlinkat(bridge,(w.prefix+".bgra").constData(),0);stopping=2;return;
+            }
+            return;
+        }
         const auto geom=w.xdg?w.xdg->windowGeometry():QRect();
         const bool custom=qgetenv("TUXINTOSH_DECORATIONS")=="client" ||
             (w.top && w.top->decorationMode()==Top::ClientSideDecoration &&
@@ -998,7 +1045,7 @@ struct Portal : QObject {
         QJsonObject obj{{"session",qint64(gpu.session)},{"id",w.id},{"parent",owner},
                         {"popup",!w.popup.isNull()},{"client_frame",custom},{"fullscreen",w.full},{"maximized",w.maximized},
                         {"mode_revision",w.modeRevision},{"raise",w.raised},{"minimize",w.minimize},{"move",w.drag},{"resize",w.adjust},{"edges",w.edges},
-                        {"scale",w.surface->bufferScale()},{"opaque",w.opaque},
+                        {"scale",scale},{"opaque",w.opaque},
                         {"logical_width",w.destination.width()},{"logical_height",w.destination.height()},
                         {"source_x",w.source.x()},{"source_y",w.source.y()},
                         {"source_width",w.source.width()},{"source_height",w.source.height()},
@@ -1011,7 +1058,7 @@ struct Portal : QObject {
             obj["sibling"]=w.sibling;obj["above"]=w.above;obj["stack_revision"]=w.stackRevision;
         }
         if(w.container || w.popup)
-            obj["pass_through"]=QWaylandSurfacePrivate::get(w.surface)->inputRegion.isEmpty();
+            obj["pass_through"]=passThrough;
         if(w.top){
             obj["min_width"]=w.top->minSize().width();obj["min_height"]=w.top->minSize().height();
             obj["max_width"]=w.top->maxSize().width();obj["max_height"]=w.top->maxSize().height();
@@ -1021,8 +1068,23 @@ struct Portal : QObject {
             if(owner && windows.at(owner).xdg)offset+=windows.at(owner).xdg->windowGeometry().topLeft();
             obj["x"]=offset.x();obj["y"]=offset.y();
         }
-        if(!publish(bridge,w.prefix+".json",QJsonDocument(obj).toJson(QJsonDocument::Compact))){
+        const QByteArray bytes=QJsonDocument(obj).toJson(QJsonDocument::Compact);
+        if(!publish(bridge,w.prefix+".json",bytes)){
             unlinkat(bridge,(w.prefix+".bgra").constData(),0);stopping=2;return;
+        }
+        if(w.top && !w.popup && !w.container){
+            const QByteArray tag="\"seq\":";
+            const qsizetype at=bytes.indexOf(tag);
+            if(at>=0){
+                qsizetype end=at+tag.size();
+                while(end<bytes.size() && bytes[end]>='0' && bytes[end]<='9')++end;
+                w.jsonPrefix=bytes.left(at+tag.size());
+                w.jsonSuffix=bytes.mid(end);
+                w.cachedOwner=owner;w.cachedScale=scale;
+                w.cachedSize=w.size;w.cachedDest=w.destination;
+                w.cachedSource=w.source;w.cachedOpaque=w.opaque;
+                w.cachedDma=w.dma;w.cachedPassThrough=passThrough;
+            }
         }
         if(!w.published)fprintf(stderr,"wayland toplevel %d mapped %dx%d\n",w.id,w.size.width(),w.size.height());
         w.published=true;w.metadata=false;
@@ -1101,6 +1163,9 @@ struct Portal : QObject {
         if(op=="copy" && args.size()==3 && keyboard==w.id && n[2]>0){
             selection.arm(w.surface,w.id,n[2]);return;
         }
+        if(op=="syncpaste" && args.size()==3 && keyboard==w.id && n[2]>0){
+            selection.paste(w.surface,w.id,n[2]);return;
+        }
         if(op=="paste" && args.size()==4 && keyboard==w.id && n[2]>0 && (n[3]==0 || n[3]==1)){
             if(!selection.paste(w.surface,w.id,n[2]))return;
             // Long transfers complete after AppKit restored physical Super.
@@ -1172,6 +1237,7 @@ struct Portal : QObject {
         const bool scroll=(op=="scroll" || op=="scroll120") && args.size()==6 &&
             n[2]>=-maxTurn && n[2]<=maxTurn && n[3]>=-maxTurn && n[3]<=maxTurn && (n[2] || n[3]);
         if((!move && !button && !scroll) || w.size.isEmpty())return;
+        lastPointer.start();
         const int x=n[move?2:4],y=n[move?3:5];
         if(pointer.captured() && mouse!=w.id &&
            (!windows.count(mouse) || root(mouse)!=root(w.id)))return;

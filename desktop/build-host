@@ -11,8 +11,8 @@ export GOWORK=off CGO_ENABLED=0
     go test -mod=readonly ./...
     go build -mod=readonly -buildvcs=false -trimpath -o "$out/linux-volume" .
 )
-install -m755 linux-apps session-picker index/linux-search.py "$out/"
-install -m644 desktop.py desktop-bridge.py cloud_start.py cloud_events.py session-portals.py satellite.py file_actions.py app-services.py tray.py volume.py playback.py "$out/"
+install -m755 linux-apps session-picker session-notifications.py index/linux-search.py "$out/"
+install -m644 desktop.py desktop-bridge.py cloud_start.py cloud_events.py session-portals.py satellite.py file_actions.py app-services.py tray.py system_controls.py volume.py playback.py "$out/"
 read -r -a pw_flags <<<"$(pkg-config --cflags --libs libpipewire-0.3)"
 cc -std=gnu11 -Wall -Wextra -Werror -Wno-unused-parameter -O2 -fstack-protector-strong -D_FORTIFY_SOURCE=3 \
    -fPIE -pie -Wl,-z,relro,-z,now -o "$out/volume-pw" volume-pw.c "${pw_flags[@]}"

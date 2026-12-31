@@ -382,6 +382,29 @@ constexpr int32_t kHaltOid = 0x1ffd;
 // interactive boots. Neither reserved name can fall through to dynamic keys.
 constexpr char kTransitionName[] = "kern.apfelkern_halt_transition";
 constexpr int32_t kTransitionOid = 0x1ffc;
+// Keep the original private sysctl name so the guest session can use it on either kernel.
+constexpr char kFrontWatchName[] = "kern.apfelkern_front_watch";
+constexpr int32_t kFrontWatchOid = 0x1ffb;
+
+Sys front_watch_request(const uint64_t* a, bool name_to_oid) {
+  if (!strstr(g_exe_path, "/loginwindow")) return Sys::fail(d::EPERM_);
+  int32_t value = kFrontWatchOid;
+  if (!name_to_oid) {
+    int32_t watch_pid = 0;
+    if (a[4]) {
+      if (a[5] != sizeof watch_pid) return Sys::fail(d::EINVAL_);
+      if (!copy_in(&watch_pid, a[4], sizeof watch_pid)) return Sys::fail(d::EFAULT_);
+    }
+    value = proc::front_exit_watch(watch_pid, watch_pid >= 0 ? 10 : 0);
+  }
+  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
+  uint64_t cap = 0, size = sizeof value;
+  if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
+  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
+  if (!a[2]) return Sys::ok();
+  if (cap < size) return Sys::fail(d::ENOMEM_);
+  return copy_out(a[2], &value, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
+}
 
 Sys halt_transition(const uint64_t* a, bool name_to_oid) {
   auto& protocol = tuxintosh::halt::protocol;
@@ -631,6 +654,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       return halt_transition(a, true);  // Tuxintosh
     if (nl == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, nl))
       return halt_request(a, true);  // Tuxintosh
+    if (nl == sizeof kFrontWatchName - 1 && !memcmp(nm, kFrontWatchName, nl))
+      return front_watch_request(a, true);  // Tuxintosh
 #endif
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
@@ -730,6 +755,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
 #ifdef __x86_64__
   if (n == 1 && name[0] == kTransitionOid) return halt_transition(a, false);  // Tuxintosh
   if (n == 1 && name[0] == kHaltOid) return halt_request(a, false);  // Tuxintosh
+  if (n == 1 && name[0] == kFrontWatchOid) return front_watch_request(a, false);  // Tuxintosh
 #endif
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
@@ -778,6 +804,8 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     return halt_transition(a, false);  // Tuxintosh
   if (a[1] == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, a[1]))
     return halt_request(a, false);  // Tuxintosh
+  if (a[1] == sizeof kFrontWatchName - 1 && !memcmp(nm, kFrontWatchName, a[1]))
+    return front_watch_request(a, false);  // Tuxintosh
 #endif
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);

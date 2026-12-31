@@ -191,10 +191,10 @@ pub(crate) const FUNC_UNOP: u32 = 56;
 pub(crate) const FUNC_FREEZE: u32 = 58;
 pub(crate) const FUNC_ATOMICRMW: u32 = 59;
 pub(crate) const FUNC_BLOCKADDR_USERS: u32 = 60;
-/// Instruction codes LLVM defines outside the closed instruction set: GEP_OLD, SELECT (the
-/// pre-`VSELECT` spelling), INVOKE, VAARG, STORE_OLD, INDIRECTBR, CMPXCHG_OLD, ATOMICRMW_OLD,
-/// RESUME, LANDINGPAD_OLD, STOREATOMIC_OLD, LANDINGPAD, CLEANUPRET, CATCHRET, CATCHPAD,
-/// CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE, CALLBR.
+/// Instruction codes LLVM defines outside the closed instruction set: SELECT (the pre-`VSELECT`
+/// spelling), INVOKE, VAARG, INDIRECTBR, CMPXCHG_OLD, ATOMICRMW_OLD, RESUME, LANDINGPAD_OLD,
+/// LANDINGPAD, CLEANUPRET, CATCHRET, CATCHPAD, CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE,
+/// CALLBR.
 pub(crate) const FUNC_UNSUPPORTED: &[u32] = &[
     4, 5, 13, 23, 24, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
 ];

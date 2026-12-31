@@ -109,6 +109,7 @@ class Cases(unittest.TestCase):
             lua = displays.render(selected)
             self.assertIn('output="HDMI-A-1", mode="preferred", position="0x0"', lua)
             self.assertIn('output="DP-2", mode="preferred", position="1920x0"', lua)
+            self.assertIn('direct_scanout=1', lua)
         for options in (dict(primary="DP-7"), dict(secondary="eDP-1"), dict(single=True)):
             self.assertEqual(len(displays.select_outputs(self.rows, **options)), 1)
 
@@ -213,6 +214,20 @@ class Cases(unittest.TestCase):
         self.assertEqual(layout.launch_args(False), displays.arguments(()))
         layout.ctl = Mock(side_effect=[one, one, None])
         self.assertEqual(layout.launch_args(False), displays.arguments(displays.select_outputs(self.rows[:1])))
+
+    @patch.object(displays.time, "sleep")
+    @patch.object(displays.subprocess, "check_output")
+    def test_single_output_waits_for_highrr_reload(self, ctl, sleep):
+        layout = displays.Layout(self.base, Mock(), {"single": True})
+        layout.env = dict(TUX_PRIVATE_BUS="1", XDG_SESSION_DESKTOP="Tuxintosh",
+                          WAYLAND_DISPLAY="wayland-test", HYPRLAND_INSTANCE_SIGNATURE="private_1234")
+        low = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=60.0,
+                                  availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
+        high = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=165.0,
+                                   availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
+        ctl.side_effect = [low, low, "ok", high, high]
+        self.assertEqual(layout.launch_args(False),
+                         ["--primary", "eDP-2", "--size", "1920x1200", "--rate", "158"])
 
     def test_user_install_recovery_update_and_remove(self):
         root, old, dest = self.build("Current build"), self.build("Older build"), self.base / "local"

@@ -33,14 +33,14 @@
 //! bit is malformed. A call's calling convention is checked (C or fast) and not stored: the
 //! callee's is.
 //!
-//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `load`, `call` and
-//! `getelementptr inbounds` (`INBOUNDS_GEP_OLD`) take the type from their pointer operand, as
-//! LLVM's reader does: every value carries LLVM's type id (`types::TypeIds`), its arguments'
-//! from the function type, a constant's from its `SETTYPE`, a global's or function's a pointer
-//! to the object it addresses, an instruction's as the reader's `ResTypeID` gives it
-//! (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp` at `llvmorg-23.1.2`), and the record's type is
-//! that id's contained type. The same spellings of `alloca` and `load atomic`, and the older
-//! `STORE_OLD` and `GEP_OLD` (a GEP that is not inbounds), stay refused.
+//! The typed-pointer spellings without an explicit type (pre-3.7 writers) of `alloca`, `load`,
+//! `call`, `getelementptr` (`GEP_OLD`/`INBOUNDS_GEP_OLD`) and the pre-3.8 `STORE_OLD`/
+//! `STOREATOMIC_OLD` take the type from their pointer operand, as LLVM's reader does: every value
+//! carries LLVM's type id (`types::TypeIds`), its arguments' from the function type, a constant's
+//! from its `SETTYPE`, a global's or function's a pointer to the object it addresses, an
+//! instruction's as the reader's `ResTypeID` gives it (`llvm/lib/Bitcode/Reader/BitcodeReader.cpp`
+//! at `llvmorg-23.1.2`), and the record's type is that id's contained type. The older spelling
+//! of `load atomic` stays refused.
 //!
 //! # Calls
 //!

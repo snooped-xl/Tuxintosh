@@ -15,8 +15,8 @@ use crate::error::{Error, Feature};
 use crate::intrinsics::{LlvmIntrinsic, Template};
 use crate::ir::print::print;
 use crate::ir::{
-    Align, BlockId, Callee, Const, FuncId, InstId, InstKind, IntFlags, IntPredicate, Md, MdId,
-    Type, Unroll, Value,
+    Align, Atomic, BlockId, Callee, Const, FuncId, InstId, InstKind, IntFlags, IntPredicate, Md,
+    MdId, Ordering, SyncScope, Type, Unroll, Value,
 };
 
 const STRTAB: &[u8] = b"kair.x";
@@ -1096,18 +1096,18 @@ const TYPED_STRTAB: &[u8] = b"kair.fast_fabs.f32";
 /// A typed-pointer module. Types: 0 `i32`, 1 `float`, 2 `void`, 3 `float addrspace(1)*`, 4 `%S =
 /// { i32, float addrspace(1)* }`, 5 `%S addrspace(1)*`, 6 `[4 x float]`, 7 `[4 x
 /// float] addrspace(1)*`, 8 `void (%S addrspace(1)*, [4 x float] addrspace(1)*, i32)`, 9 `float
-/// (float)`, 10 `float (float)*`, 11 `ptr addrspace(1)`, 12 `i32 addrspace(1)*`. Functions: `@k`
-/// (value 0, defined, its record naming type 8) and `@air.fast_fabs.f32` (value 1, declared, its
-/// record naming the pointer type 10, the oldest spelling). Module constants: value 2 `i32 0`,
-/// value 3 `i32 1`. The body of `@k(%s, %a, %i)` (values 4 to 6, then the local `i32 3`) is
-/// `records`.
+/// (float)`, 10 `float (float)*`, 11 `ptr addrspace(1)`, 12 `i32 addrspace(1)*`, 13 `i32*`.
+/// Functions: `@k` (value 0, defined, its record naming type 8) and `@air.fast_fabs.f32` (value 1,
+/// declared, its record naming the pointer type 10, the oldest spelling). Module constants: value 2
+/// `i32 0`, value 3 `i32 1`. The body of `@k(%s, %a, %i)` (values 4 to 6, then the local `i32 3`)
+/// is `records`.
 fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
     stream(2, 0, TYPED_STRTAB, |w| {
         block(
             w,
             codes::TYPE_BLOCK,
             &[
-                (1, vec![13]),
+                (1, vec![14]),
                 (7, vec![32]),
                 (3, vec![]),
                 (2, vec![]),
@@ -1121,6 +1121,7 @@ fn typed_module(records: &[(u64, Vec<u64>)]) -> Vec<u8> {
                 (8, vec![9, 0]),
                 (25, vec![1]),
                 (8, vec![0, 1]),
+                (8, vec![0, 0]),
             ],
         );
         w.unabbrev(8, &[0, 1, 8, 0, 0, 0, 0, 0, 0]);
@@ -1242,9 +1243,61 @@ fn typed_pointer_records_without_their_types_read_as_with_them() {
     malformed(legacy(1, (30, vec![rel(8, 6), rel(8, 2)])), 30);
     // An opaque pointer contains no type: the load has none (LLVM: "Missing load type").
     bad_type(legacy(7, (3, vec![rel(14, 9), 11, 11])));
-    // The same spellings of `load atomic` and of a GEP that is not inbounds stay refused.
+    // The same spelling of `load atomic`, and unsupported instructions, stay refused.
     unsupported(legacy(4, (41, vec![rel(11, 10), 3, 0, 4, 1])), 41);
-    unsupported(legacy(1, (4, vec![rel(8, 4), rel(8, 2), rel(8, 3)])), 4);
+    unsupported(legacy(1, (5, vec![rel(8, 4)])), 5);
+}
+
+/// Pre-3.8 typed-pointer opcodes read as their modern typed equivalents: `ALLOCA` without an
+/// explicit type, `GEP_OLD` (not inbounds), `STORE_OLD`, and `STOREATOMIC_OLD`.
+#[test]
+fn legacy_typed_pointer_opcodes_read_as_modern_equivalents() {
+    let records = |legacy: bool| {
+        // Types: 13 `i32*`, 0 `i32`, 4 `%S`; value 3 is `i32 1`.
+        let alloca = if legacy {
+            (19, vec![13, 0, 3, 3])
+        } else {
+            (19, vec![0, 0, 3, (1 << 6) | 3])
+        };
+        let gep = if legacy {
+            (4, vec![rel(9, 4), rel(9, 2), rel(9, 3)])
+        } else {
+            (43, vec![0, 4, rel(9, 4), rel(9, 2), rel(9, 3)])
+        };
+        let store = if legacy { 24 } else { 44 };
+        let store_atomic = if legacy { 42 } else { 45 };
+        vec![
+            (1, vec![1]),
+            alloca,
+            gep,
+            (store, vec![rel(10, 8), rel(10, 3), 3, 0]),
+            (store_atomic, vec![rel(10, 8), rel(10, 3), 3, 0, 2, 1]),
+            (10, vec![]),
+        ]
+    };
+    let legacy = decode(&typed_module(&records(true))).unwrap();
+    let modern = decode(&typed_module(&records(false))).unwrap();
+    verify_module_level(&legacy).unwrap();
+    assert_eq!(legacy, modern);
+
+    let body = body_of(&legacy);
+    let inst = |n: u32| &body.insts.get(InstId::new(n)).unwrap().kind;
+    assert!(matches!(inst(0), InstKind::Alloca { .. }));
+    let InstKind::Gep { inbounds, .. } = inst(1) else {
+        panic!("inst 1 is {:?}", inst(1));
+    };
+    assert!(!inbounds);
+    assert!(matches!(inst(2), InstKind::Store { atomic: None, .. }));
+    assert!(matches!(
+        inst(3),
+        InstKind::Store {
+            atomic: Some(Atomic {
+                ordering: Ordering::Monotonic,
+                scope: SyncScope::System,
+            }),
+            ..
+        }
+    ));
 }
 
 /// [`prefix`]'s module with its metadata spelled as writers before LLVM 4.0 spell it: type 6

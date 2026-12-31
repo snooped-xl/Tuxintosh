@@ -23,6 +23,7 @@ for part in session clipboard network network_menu dns_proxy; do
     -fno-stack-protector -c "guest/session/$part.c" -o "$OUT/$part.o"
 done
 "$LD" -arch x86_64 -platform_version macos 11.0 11.0 -adhoc_codesign \
+  -sectcreate __TEXT __info_plist guest/session/Info.plist \
   -o "$OUT/tuxintosh-session" "$OUT/session.o" "$OUT/clipboard.o" "$OUT/network.o" "$OUT/network_menu.o" "$OUT/dns_proxy.o" guest/session/libSystem.tbd guest/session/SkyLight.tbd \
   guest/session/CoreFoundation.tbd
 # The window server asks for an entitlement, which the linker cannot write.
