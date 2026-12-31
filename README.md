@@ -173,3 +173,14 @@ Sign out when ready and select **Tuxintosh** at the login screen. The controller
 | [scripts](scripts/) and [fwprep](tools/fwprep/) | Build, desktop entry, launcher and system preparation |
 
 The [upstream license](LICENSE) and component-specific licenses apply. The repository excludes macOS, SDKs, personal files, local development tools and generated builds.
+
+## Contributors
+
+This fork builds directly on upstream [snooped-xl/Tuxintosh](https://github.com/snooped-xl/Tuxintosh) and integrates community pull requests with full commit authorship preserved:
+
+- **[@snooped-xl](https://github.com/snooped-xl)** — Upstream Tuxintosh creator and maintainer
+- **[@Online5277](https://github.com/Online5277)** — IOSurface lifetime & GPU socket leak fixes (PR #17), high-refresh NVIDIA pointer latency reduction (PR #18), and merged upstream PRs #8–#12
+- **[@4rhzn](https://github.com/4rhzn)** — Intel ANV GPU support, discrete VRAM inventory, and portal GPU broker support (PR #19)
+- **[@Develiper722](https://github.com/Develiper722)** — AMD RADV support and Tahoe widget previews (merged upstream PRs #6–#7)
+- **[@zeropaulsy](https://github.com/zeropaulsy)** — `wayland-protocols` 1.47 portal build fix (merged upstream PR #13)
+- **[@SilverJagHQ](https://github.com/SilverJagHQ)** — Wayland v3 DND/clipboard/window-state fixes, generalized high-refresh GPU transport, global VRR pacing & hotkey persistence, DMG no-SDK opener, standalone DE installer & tutorial (PRs #1–#5, #20–#24)
