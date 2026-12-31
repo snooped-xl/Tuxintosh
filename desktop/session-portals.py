@@ -5,6 +5,7 @@ dbus-run-session child. No user service, global configuration or systemd import.
 import os
 import re
 import shutil
+import signal
 import socket
 import stat
 import struct
@@ -22,10 +23,31 @@ ACTIVATE=('DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_CURRENT_DESKTOP',
 XDPH='org.freedesktop.impl.portal.desktop.hyprland'
 GTK='org.freedesktop.impl.portal.desktop.gtk'
 FRONT='org.freedesktop.portal.Desktop'
-BINS={XDPH:'/usr/libexec/xdg-desktop-portal-hyprland',
-      GTK:'/usr/libexec/xdg-desktop-portal-gtk', FRONT:'/usr/libexec/xdg-desktop-portal'}
+PORTAL_DIRS=('/usr/libexec','/usr/lib','/usr/lib/xdg-desktop-portal',
+             '/usr/local/libexec','/usr/local/lib')
+DBUS_SERVICES=Path('/usr/share/dbus-1/services')
 SILENT=dict(stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
 PORTAL_FILES=Path('/usr/share/xdg-desktop-portal/portals')
+
+def find_portal_bin(service,binary,dirs=PORTAL_DIRS,services=DBUS_SERVICES):
+    for directory in dirs:
+        candidate=Path(directory)/binary
+        if candidate.is_file() and os.access(candidate,os.X_OK):
+            return str(candidate)
+    descriptor=Path(services)/(service+'.service')
+    try:
+        for line in descriptor.read_text(encoding='utf-8',errors='replace').splitlines():
+            if line.startswith('Exec='):
+                cmd=line.split('=',1)[1].strip().split()
+                if cmd and os.path.isabs(cmd[0]) and os.path.isfile(cmd[0]) and os.access(cmd[0],os.X_OK):
+                    return cmd[0]
+    except OSError:
+        pass
+    return str(Path('/usr/libexec')/binary)
+
+BINS={XDPH:find_portal_bin(XDPH,'xdg-desktop-portal-hyprland'),
+      GTK:find_portal_bin(GTK,'xdg-desktop-portal-gtk'),
+      FRONT:find_portal_bin(FRONT,'xdg-desktop-portal')}
 
 def private_dir(p):
     s=p.lstat()
@@ -235,17 +257,55 @@ class SessionPortals:
                               stdout=subprocess.DEVNULL,start_new_session=True,**SILENT)
         self.children[name]=proc
 
+    def _release_private_xdph(self):
+        # On Tuxintosh's own private dbus-run-session bus, the host Qt window
+        # can D-Bus-activate xdg-desktop-portal-hyprland before linux-apps boots.
+        # XDPH has no --replace flag, so stop that pre-boot instance on our own
+        # private bus before spawning the picker-configured one.
+        if (self.shared_login or not BUS.fullmatch(self.host.get(ADDRESS,''))
+                or not private_bus(self.host) or not os.access(BINS[XDPH],os.X_OK)):
+            return
+        try:
+            out=subprocess.check_output(['/usr/bin/dbus-send','--bus='+self.host[ADDRESS],
+                '--print-reply=literal','--reply-timeout=450','--dest=org.freedesktop.DBus',
+                '/org/freedesktop/DBus','org.freedesktop.DBus.GetConnectionUnixProcessID',
+                'string:'+XDPH],env=self.host,timeout=1,text=True,**SILENT).split()
+            if len(out)!=2 or out[0]!='uint32' or not out[1].isdecimal():
+                return
+            pid=int(out[1])
+            if pid<=1 or pid==os.getpid():
+                return
+            proc=Path('/proc',str(pid))
+            if proc.stat().st_uid!=os.getuid() or not (proc/'exe').samefile(BINS[XDPH]):
+                return
+            os.kill(pid,signal.SIGTERM)
+            deadline=time.monotonic()+.5
+            while time.monotonic()<deadline:
+                if not proc.exists():
+                    break
+                time.sleep(.03)
+        except (OSError,ValueError,subprocess.SubprocessError):
+            pass
+
     def _start_backends(self,address):
         # An explicit environment per child avoids importing a display into
         # the global user manager, including on a failed login-bus attempt.
         self.shared_login=bool(address)
         for env in (self.ui,self.capture,self.nested,self.front):
             env[ADDRESS]=address or self.host[ADDRESS]
-        self._spawn(XDPH)
+        if not self.shared_login:
+            self._release_private_xdph()
         self._spawn(GTK)
+        pending=[GTK]
+        try:
+            self._spawn(XDPH)
+            pending.append(XDPH)
+        except FileNotFoundError:
+            pass
+        pending.append(FRONT)
         self.active=True
         self.ready=False
-        self.pending=[GTK,XDPH,FRONT]
+        self.pending=pending
         self.reason='waiting for portal ownership'
         self.until=time.monotonic()+5.
         self.next_check=0.

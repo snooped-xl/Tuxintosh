@@ -7,10 +7,19 @@ hl.config({
     xwayland={enabled=true, force_zero_scaling=true},
     input={follow_mouse=0, accel_profile="flat"},
     misc={disable_autoreload=true, disable_hyprland_logo=true, disable_splash_rendering=true,
-          background_color="rgb(0e1219)", enable_anr_dialog=false},
+          background_color="rgb(0e1219)", enable_anr_dialog=false,
+          exit_window_retains_fullscreen=true},
     render={direct_scanout=1},
     ecosystem={no_update_news=true, no_donation_nag=true},
     cursor={sync_gsettings_theme=false}
+})
+-- Float and center any non-Tuxintosh outer-compositor window (emergency terminal,
+-- fallback dialogs, etc.) so it can never tile and split Tuxintosh in half.
+hl.window_rule({
+    name="tux-float-outer",
+    match={initial_title="negative:^(Tuxintosh|Apfelkern)( — Display [0-9]+)?$"},
+    float=true,
+    center=true,
 })
 local control = '/usr/bin/python3 -IB "$TUX_CONTROLLER" '
 local keys = {dont_inhibit=true, allow_input_capture=true, submap_universal=true}

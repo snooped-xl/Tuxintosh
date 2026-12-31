@@ -126,6 +126,65 @@ class Providers(unittest.TestCase):
         self.assertIn("XDG_DESKTOP_PORTAL_DIR", self.procs[front].env)
         self.assertEqual(self.procs[front].env[address], self.svc.host[address])
 
+    def test_find_portal_bin_cross_distro_and_dbus_service(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        usr_lib = root / "lib"
+        usr_lib.mkdir()
+        gtk_bin = usr_lib / "xdg-desktop-portal-gtk"
+        gtk_bin.write_text("#!/bin/sh\n")
+        gtk_bin.chmod(0o755)
+        self.assertEqual(
+            portal["find_portal_bin"](gtk, "xdg-desktop-portal-gtk",
+                                      dirs=(str(root / "libexec"), str(usr_lib)),
+                                      services=root / "services"),
+            str(gtk_bin),
+        )
+        custom_bin = root / "custom-portal"
+        custom_bin.write_text("#!/bin/sh\n")
+        custom_bin.chmod(0o755)
+        services = root / "services"
+        services.mkdir()
+        (services / f"{front}.service").write_text(
+            f"[D-BUS Service]\nName={front}\nExec={custom_bin} --verbose\n"
+        )
+        self.assertEqual(
+            portal["find_portal_bin"](front, "xdg-desktop-portal",
+                                      dirs=(str(root / "empty"),),
+                                      services=services),
+            str(custom_bin),
+        )
+
+    def test_missing_xdph_binary_still_starts_gtk_and_front(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        for name in ("outside", "nested"):
+            self.enterContext(socket.socket(socket.AF_UNIX)).bind(str(root / name))
+        private = "unix:path=" + str(root / "private")
+        host = dict(XDG_RUNTIME_DIR=str(root), DISPLAY=":1", WAYLAND_DISPLAY="outside",
+                    DBUS_SESSION_BUS_ADDRESS=private)
+        nested = dict(host, DISPLAY=":19000", WAYLAND_DISPLAY=str(root / "nested"))
+        svc = portal["SessionPortals"](host, nested, root)
+        procs = {}
+        def spawn_no_xdph(args, env, **kwargs):
+            if args[0] == portal["BINS"][capture]:
+                raise FileNotFoundError(args[0])
+            if args[0].endswith("/dbus-send"):
+                name = args[-1].split(":", 1)[1]
+                return Mock(stdout=io.BytesIO(f"uint32 {procs[name].pid}\n".encode()), poll=lambda: 0)
+            name = next(k for k, v in portal["BINS"].items() if v == args[0])
+            child = Mock(pid=200 + len(procs), env=env.copy(), poll=Mock(return_value=None))
+            procs[name] = child
+            return child
+        with patch.dict(portal, private_bus=lambda _: True, login_bus=lambda _: None,
+                        activation=Mock()), patch.object(subprocess, "Popen", side_effect=spawn_no_xdph):
+            self.addCleanup(svc.close)
+            self.assertTrue(svc.start())
+            for _ in range(4):
+                svc.tick()
+            self.assertTrue(svc.ready)
+            self.assertIn(gtk, procs)
+            self.assertIn(front, procs)
+            self.assertNotIn(capture, procs)
+
 
 class Clients(unittest.TestCase):
     def test_confined_clients_and_env_prefix(self):
