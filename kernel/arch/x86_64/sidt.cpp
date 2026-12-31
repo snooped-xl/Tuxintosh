@@ -51,11 +51,41 @@ bool read_follows(const uint8_t* op, size_t len, const uint8_t* end, const uint8
 // the instruction, Linux keeps the number in TSC_AUX (bits 0 to 11, the node above), and each
 // possible processor number is below the count that the guest sees (hw.ncpu, the commpage).
 // Some sites index an array of that size with the number and no range test.
+bool cpuinfo_has_flag(const char* flag) {
+  FILE* f = fopen("/proc/cpuinfo", "re");
+  if (!f) return false;
+  char line[2048];
+  const size_t flen = strlen(flag);
+  bool found = false;
+  while (fgets(line, sizeof line, f)) {
+    if (strncmp(line, "flags", 5) != 0) continue;
+    const char* colon = strchr(line, ':');
+    if (!colon) continue;
+    const char* p = colon + 1;
+    while (*p) {
+      while (*p == ' ' || *p == '\t' || *p == '\n') ++p;
+      const char* start = p;
+      while (*p && *p != ' ' && *p != '\t' && *p != '\n') ++p;
+      if (static_cast<size_t>(p - start) == flen && memcmp(start, flag, flen) == 0) {
+        found = true;
+        break;
+      }
+    }
+    break;
+  }
+  fclose(f);
+  return found;
+}
+
 bool rdpid_usable() {
   static const bool usable = [] {
     if (getenv("TUXINTOSH_NO_RDPID")) return false;
     unsigned a, b, c, d;
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & (1u << 22))) return false;
+    // Also require RDTSCP (TSC_AUX support) and confirm Linux enabled rdpid in /proc/cpuinfo
+    // so VMs/errata that mask TSC_AUX or trap rdpid never fault with SIGILL on first malloc.
+    if (!__get_cpuid(0x80000001, &a, &b, &c, &d) || !(d & (1u << 27))) return false;
+    if (!cpuinfo_has_flag("rdpid")) return false;
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
     if (ncpu > 255) ncpu = 255;  // the commpage holds one byte
     FILE* f = fopen("/sys/devices/system/cpu/possible", "re");

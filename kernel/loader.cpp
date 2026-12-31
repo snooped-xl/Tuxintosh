@@ -780,16 +780,44 @@ const char* known_path(uint64_t dev, uint64_t ino) {
 #ifdef __x86_64__
 namespace {
 // What Apple's x86_64h code is built for: the instructions that came with Haswell.
-bool host_is_haswell() {
+bool host_is_haswell(char* missing = nullptr, size_t missing_cap = 0) {
+  if (missing && missing_cap) missing[0] = '\0';
+  auto add = [&](const char* feat) {
+    if (!missing || !missing_cap) return;
+    const size_t cur = strlen(missing);
+    snprintf(missing + cur, missing_cap - cur, "%s%s", cur ? ", " : "", feat);
+  };
+  bool ok = true;
   uint32_t a = 0, b = 0, c = 0, d = 0;
-  if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
-  const uint32_t leaf1 = (1u << 12) /* FMA */ | (1u << 22) /* MOVBE */ | (1u << 27) /* OSXSAVE */ | (1u << 28) /* AVX */;
-  if ((c & leaf1) != leaf1) return false;
-  if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) return false;
-  const uint32_t leaf7 = (1u << 3) /* BMI1 */ | (1u << 5) /* AVX2 */ | (1u << 8) /* BMI2 */;
-  if ((b & leaf7) != leaf7) return false;
-  if (!__get_cpuid(0x80000001, &a, &b, &c, &d)) return false;
-  return (c & (1u << 5)) != 0;  // LZCNT
+  if (!__get_cpuid(1, &a, &b, &c, &d)) {
+    add("CPUID");
+    return false;
+  }
+  if (!(c & (1u << 20))) { add("SSE4.2"); ok = false; }
+  if (!(c & (1u << 23))) { add("POPCNT"); ok = false; }
+  if (!(c & (1u << 22))) { add("MOVBE"); ok = false; }
+  if (!(c & (1u << 27))) { add("OSXSAVE"); ok = false; }
+  if (!(c & (1u << 28))) { add("AVX"); ok = false; }
+  if (!(c & (1u << 29))) { add("F16C"); ok = false; }
+  if (!(c & (1u << 12))) { add("FMA"); ok = false; }
+  if (c & (1u << 27)) {
+    uint32_t xlo = 0, xhi = 0;
+    __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+    if ((xlo & 0x6u) != 0x6u) { add("XCR0-YMM"); ok = false; }
+  }
+  if (!__get_cpuid_count(7, 0, &a, &b, &c, &d)) {
+    add("BMI1, AVX2, BMI2");
+    ok = false;
+  } else {
+    if (!(b & (1u << 3))) { add("BMI1"); ok = false; }
+    if (!(b & (1u << 5))) { add("AVX2"); ok = false; }
+    if (!(b & (1u << 8))) { add("BMI2"); ok = false; }
+  }
+  if (!__get_cpuid(0x80000001, &a, &b, &c, &d) || !(c & (1u << 5))) {
+    add("LZCNT");
+    ok = false;
+  }
+  return ok;
 }
 }  // namespace
 #endif
@@ -839,16 +867,22 @@ void map_shared_cache(const char* guest_dir) {
   DIR* d = opendir(host);
   if (!d) fatal("cache dir %s: %s", host, strerror(errno));
   char main_path[path::kMax];
-#ifdef __x86_64__  // Tuxintosh: the name the directory has
-  for (const char* name : kCacheNames) {
+#ifdef __x86_64__  // Tuxintosh: prefer baseline x86_64 cache on non-Haswell hosts if present
+  char missing[128] = {};
+  const bool haswell = host_is_haswell(missing, sizeof missing);
+  const char* const order[2] = {
+      haswell ? kCacheNames[0] : kCacheNames[1],
+      haswell ? kCacheNames[1] : kCacheNames[0],
+  };
+  for (const char* name : order) {
     snprintf(main_path, sizeof main_path, "%s/%s", host, name);
     if (access(main_path, R_OK) == 0) {
       g_cache_name = name;
       break;
     }
   }
-  if (guest_cpu_subtype() == 8 && !host_is_haswell())
-    fatal("%s is code for Haswell and later processors (AVX2, BMI, FMA): this processor is older", main_path);
+  if (guest_cpu_subtype() == 8 && !haswell)
+    fatal("%s is code for Haswell and later processors (missing host CPU features: %s)", main_path, missing);
 #endif
   snprintf(main_path, sizeof main_path, "%s/%s", host, g_cache_name);
   map_cache_file(main_path, true);
