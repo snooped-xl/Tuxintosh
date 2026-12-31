@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #if defined(__x86_64__) && defined(__linux__)
+#include "arch/x86_64/isa_compat_x86.h"
 #include "arch/x86_64/voice_cpu.h"
 #endif
 
@@ -1524,6 +1525,18 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
   logf("  r8  %016llx r9  %016llx r10 %016llx r11 %016llx", r(REG_R8), r(REG_R9), r(REG_R10), r(REG_R11));
   logf("  r12 %016llx r13 %016llx r14 %016llx r15 %016llx", r(REG_R12), r(REG_R13), r(REG_R14), r(REG_R15));
   logf("  rflags %016llx gs base %016llx", r(REG_EFL), (unsigned long long)arch::thread_pointer());
+  if (sig == SIGILL) {
+    uint8_t bytes[16] = {};
+    size_t n = 16;
+    while (n > 0 && !read_for_log(r(REG_RIP), bytes, n)) --n;
+    if (n > 0) {
+      char hex[64] = {};
+      size_t pos = 0;
+      for (size_t i = 0; i < n && pos + 3 < sizeof hex; ++i)
+        pos += static_cast<size_t>(snprintf(hex + pos, sizeof hex - pos, "%s%02x", i ? " " : "", bytes[i]));
+      logf("  insn bytes (%zu): %s", n, hex);
+    }
+  }
   log_guest_frames(arch::fp(uc));
   log_crash_messages();
 #else
@@ -1827,12 +1840,25 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   // macOS sends SIGSEGV for an address with no mapping and SIGBUS for a mapping that
   // refuses the access. The low range is reserved with no access, so the page map tells
   // the two cases apart there.
-  if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE) {
+  if (sig == SIGILL) {
+    const int saved = errno;
+    auto write_guest = [](uint64_t addr, const void* src, size_t len) -> bool {
+      if (!vm::range_in_guest(addr, len)) return false;
+      memcpy(reinterpret_cast<void*>(addr), src, len);
+      return true;
+    };
+    const bool emulated = tuxintosh::isa_x86::emulate(uc, read_for_log, write_guest);
+    errno = saved;
+    if (emulated) return;
+  }
+  if (sig == SIGSEGV || sig == SIGBUS || sig == SIGFPE || sig == SIGILL) {
     const uint64_t addr = reinterpret_cast<uint64_t>(si->si_addr);
-    int dsig = sig == SIGFPE ? 8 : 11;
+    int dsig = sig == SIGFPE ? 8 : (sig == SIGILL ? 4 : 11);
     int code = si->si_code;
     if (sig == SIGBUS) {
       dsig = 10;
+    } else if (sig == SIGILL) {
+      code = 1;  // ILL_ILLOPC
     } else if (sig == SIGSEGV && si->si_code == SEGV_ACCERR) {
       const bool unmapped = addr >= vm::kGuestLo && addr < vm::kGuestHi && vm::is_free(vm::round_down(addr), vm::kPage);
       if (unmapped) code = 1;  // SEGV_MAPERR
