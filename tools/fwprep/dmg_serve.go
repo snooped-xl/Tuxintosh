@@ -296,6 +296,16 @@ func (n *imageNode) safeLink() bool {
 	}
 	return true
 }
+
+// Some images name the Applications shortcut with a space to hide its label.
+// Drop it under any name. readImageTree adds one that stays inside the guest.
+func (n *imageNode) dropApplicationsLinks() {
+	for name, c := range n.children {
+		if c.kind == syscall.S_IFLNK && strings.TrimSuffix(c.link, "/") == "/Applications" {
+			delete(n.children, name)
+		}
+	}
+}
 func (n *imageNode) validateLinks() error {
 	for _, c := range n.children {
 		if c.kind == syscall.S_IFLNK && !c.safeLink() {
@@ -490,6 +500,7 @@ func readImageTree(f *os.File, tag string) (*imageTree, error) {
 			return nil, err
 		}
 	}
+	root.dropApplicationsLinks()
 	if len(root.children) == 0 {
 		return nil, errors.New("no usable files in image")
 	}
