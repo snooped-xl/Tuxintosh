@@ -72,6 +72,17 @@ class Launcher(unittest.TestCase):
         self.assertEqual(result["monitor"], "HDMI-A-2")
         self.assertIsNone(result["dual"])
 
+    def test_settings_search_failure_allows_every_display_mode(self):
+        root = self.api["DEFAULT_ROOT"]
+        (root / "sbin").mkdir(parents=True)
+        (root / "sbin/launchd").touch()
+        self.api.update(launch_monitor=lambda: None, ensure_settings_search=Mock(return_value=False))
+        for flags in ([], ["--apps-only"], ["--display-only"], ["--software"]):
+            with self.subTest(flags=flags):
+                self.choose({}, [], flags)
+                self.api["ensure_settings_search"].assert_called_once_with(root)
+                self.api["ensure_settings_search"].reset_mock()
+
     def test_first_boot_reselects_drivers_only_after_publication(self):
         def setup(args, monitor, lock):
             with lock:
@@ -80,13 +91,15 @@ class Launcher(unittest.TestCase):
                 launchd.touch()
                 return 75
 
-        self.api.update(supervise=setup, launch_monitor=lambda: None)
+        self.api.update(supervise=setup, launch_monitor=lambda: None, ensure_settings_search=Mock())
         argv = ["launcher", "--size", "1920x1080", "--rate", "120"]
         with patch.object(sys, "argv", argv), patch.object(os, "execv") as restart:
             self.launch()
+            self.api["ensure_settings_search"].assert_not_called()
             restart.assert_called_once_with(sys.executable, [sys.executable, "-I", *argv])
             restart.reset_mock()
             self.assertEqual(self.launch(), 75)
+            self.api["ensure_settings_search"].assert_called_once_with(self.api["DEFAULT_ROOT"])
             restart.assert_not_called()
 
     def test_existing_dual_boot_blocks_reentry(self):

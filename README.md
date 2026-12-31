@@ -46,6 +46,7 @@ The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh 
 | [Linux windows](desktop/portal/) | Wayland and X11 apps appear in individual Mac windows. The bridge supports GPU buffer sharing, resizing, focus, relative mouse input and scrolling on both axes, even with the pointer still. |
 | [Spotlight](desktop/guest/) | Apple's search panel can launch Linux apps and find Mac and Linux files. A switch controls Linux file indexing. |
 | [Finder](desktop/volume/) | Browse your Linux home, copy and rename files, duplicate items and use Trash and Undo. Finder Services include opening a directory in Kitty. |
+| [System Settings search](guest/settings-donor/) | At login, a helper indexes search terms for Settings only. Finder search still needs `mds`. |
 | [Graphics](graphics/) | Metal-to-Vulkan translation and GPU compositing. The launcher prefers the fastest refresh rate at native resolution. Explicit display settings take priority. |
 | [Mac OpenGL windows](kernel/gl_drawable.h) | Apple’s OpenGL renderer uses the Metal device on supported Intel guests. Equilotl drew its interface and responded to clicks in an offline test. A separate app verified drawing and resizing. |
 | [Screen recording and sharing](desktop/guest/README.md#real-time-h264) | Apple’s screenshot toolbar saved a movie with moving video. Compatible apps share an H.264 startup fix. Remote playback depends on the app and network. |

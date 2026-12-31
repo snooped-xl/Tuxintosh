@@ -13,6 +13,7 @@ scripts/build.sh
 scripts/build-kernel.sh
 scripts/build-fwprep.sh
 scripts/build-session.sh
+guest/settings-donor/build-nosdk.sh
 scripts/build-audio.sh
 if [ -n "${SDKROOT:-}" ] && [ -r "$SDKROOT/usr/lib/libSystem.tbd" ]; then
   guest/disk-opener/build.sh
@@ -27,6 +28,7 @@ install -m755 build/kernel/ikernel build/runtime/kernel/ikernel
 install -m755 build/kernel/ikernel build/metal/kernel/ikernel
 install -m755 build/host/fwprep build/runtime/bin/fwprep
 install -m755 build/guest-session/tuxintosh-session build/runtime/bin/tuxintosh-session
+install -m755 guest/settings-donor/build/settings-donor build/runtime/bin/tuxintosh-settings-search
 install -m755 build/audio/tuxintosh-audio build/metal/bin/tuxintosh-audio
 install -m755 graphics/linux-host/bin/gpu-host build/metal/bin/gpu-host
 install -m755 graphics/bin/reims-vgpu-compile build/metal/bin/reims-vgpu-compile
