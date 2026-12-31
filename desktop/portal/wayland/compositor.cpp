@@ -750,6 +750,10 @@ struct Portal : QObject {
             auto& v=windows[sub];
             v.id=sub;v.container=id;v.surface=s;v.prefix="win-"+QByteArray::number(sub);
             v.view=new QWaylandView(nullptr,this);v.view->setOutput(output);v.view->setSurface(s);v.view->setPrimary();
+            if(auto* sp=QWaylandSurfacePrivate::get(s); sp && sp->subsurface){
+                v.position=sp->subsurface->position();
+                v.metadata=true;
+            }
             connect(s,&QWaylandSurface::subsurfacePositionChanged,this,[this,sub](QPoint pos){
                 auto i=windows.find(sub);if(i==windows.end())return;
                 i->second.position=pos;i->second.metadata=true;

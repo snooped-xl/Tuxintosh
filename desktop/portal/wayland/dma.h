@@ -33,7 +33,8 @@ struct Buffer final : QtWayland::ClientBuffer {
         return frame.flags&1 ? QWaylandSurface::OriginBottomLeft : QWaylandSurface::OriginTopLeft;
     }
     QWaylandBufferRef::BufferFormatEgl bufferFormatEgl()const override{
-        return frame.format==DRM_FORMAT_ARGB8888 ? QWaylandBufferRef::BufferFormatEgl_RGBA : QWaylandBufferRef::BufferFormatEgl_RGB;
+        return (frame.format==DRM_FORMAT_ARGB8888 || frame.format==DRM_FORMAT_ABGR8888)
+            ? QWaylandBufferRef::BufferFormatEgl_RGBA : QWaylandBufferRef::BufferFormatEgl_RGB;
     }
     QOpenGLTexture* toOpenGlTexture(int)override{return nullptr;}
 };
@@ -76,6 +77,11 @@ class Dma {
     }
     bool supported(uint32_t f,uint64_t m) const {
         for(const auto& item:formats)if(item.fourcc==f && item.modifier==m)return true;
+        // Accept implicit/invalid modifier (used by Gecko/EGL/Mesa) when linear
+        // is supported; broker.cpp translates DRM_FORMAT_MOD_INVALID to linear.
+        if(m==DRM_FORMAT_MOD_INVALID){
+            for(const auto& item:formats)if(item.fourcc==f && item.modifier==DRM_FORMAT_MOD_LINEAR)return true;
+        }
         return false;
     }
     static void create(wl_client* c,wl_resource* r,uint32_t id,int32_t w,int32_t h,uint32_t fmt,uint32_t flags){
@@ -145,9 +151,17 @@ class Dma {
         auto* r=wl_resource_create(c,&zwp_linux_dmabuf_v1_interface,version,id);
         if(!r){wl_client_post_no_memory(c);return;}
         wl_resource_set_implementation(r,&iface,d,nullptr);
-        if(version==3)for(const auto& f:d->formats)
-            zwp_linux_dmabuf_v1_send_modifier(r,f.fourcc,uint32_t(f.modifier>>32),uint32_t(f.modifier));
-        // Versions 1 and 2 have no explicit layout negotiation. Offer SHM instead.
+        if(version<=3){
+            std::vector<uint32_t> sentFormats;
+            for(const auto& f:d->formats){
+                if(std::find(sentFormats.begin(),sentFormats.end(),f.fourcc)==sentFormats.end()){
+                    sentFormats.push_back(f.fourcc);
+                    zwp_linux_dmabuf_v1_send_format(r,f.fourcc);
+                }
+                if(version==3)
+                    zwp_linux_dmabuf_v1_send_modifier(r,f.fourcc,uint32_t(f.modifier>>32),uint32_t(f.modifier));
+            }
+        }
     }
     void query() {
         VkApplicationInfo info{};info.sType=VK_STRUCTURE_TYPE_APPLICATION_INFO;info.apiVersion=VK_API_VERSION_1_1;
@@ -161,22 +175,33 @@ class Dma {
             auto gpu=portalDevice(dev);
             if(!gpu)continue;
             render=gpu->render;
-            VkDrmFormatModifierPropertiesListEXT mods{};mods.sType=VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
-            VkFormatProperties2 fmt{};fmt.sType=VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;fmt.pNext=&mods;
-            vkGetPhysicalDeviceFormatProperties2(dev,VK_FORMAT_B8G8R8A8_UNORM,&fmt);
-            if(!mods.drmFormatModifierCount || mods.drmFormatModifierCount>256)qFatal("dma: no modifiers");
-            std::vector<VkDrmFormatModifierPropertiesEXT> data(mods.drmFormatModifierCount);
-            mods.pDrmFormatModifierProperties=data.data();
-            vkGetPhysicalDeviceFormatProperties2(dev,VK_FORMAT_B8G8R8A8_UNORM,&fmt);
-            for(const auto& f:data) {
-                if(f.drmFormatModifierPlaneCount!=1 || f.drmFormatModifier==DRM_FORMAT_MOD_INVALID ||
-                    !(f.drmFormatModifierTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))continue;
-                for(const auto rgb:{DRM_FORMAT_ARGB8888,DRM_FORMAT_XRGB8888}){
-                    if(!supported(rgb,f.drmFormatModifier)){
-                        indices.push_back(formats.size()); formats.push_back({rgb,0,f.drmFormatModifier});
+            auto addFormatGroup=[&](VkFormat vkFmt,std::initializer_list<uint32_t> fourccs){
+                VkDrmFormatModifierPropertiesListEXT mods{};
+                mods.sType=VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+                VkFormatProperties2 fmt{};
+                fmt.sType=VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+                fmt.pNext=&mods;
+                vkGetPhysicalDeviceFormatProperties2(dev,vkFmt,&fmt);
+                if(!mods.drmFormatModifierCount || mods.drmFormatModifierCount>256)return;
+                std::vector<VkDrmFormatModifierPropertiesEXT> data(mods.drmFormatModifierCount);
+                mods.pDrmFormatModifierProperties=data.data();
+                vkGetPhysicalDeviceFormatProperties2(dev,vkFmt,&fmt);
+                for(const auto& f:data){
+                    if(f.drmFormatModifierPlaneCount!=1 || f.drmFormatModifier==DRM_FORMAT_MOD_INVALID ||
+                        !(f.drmFormatModifierTilingFeatures&VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT))continue;
+                    for(const auto rgb:fourccs){
+                        if(!supported(rgb,f.drmFormatModifier)){
+                            indices.push_back(formats.size());
+                            formats.push_back({rgb,0,f.drmFormatModifier});
+                        }
                     }
                 }
-            }
+            };
+            // Advertise both BGRA (Chromium/Qt) and RGBA (Gecko/Firefox/Zen WebRender)
+            // formats supported by broker.cpp.
+            addFormatGroup(VK_FORMAT_B8G8R8A8_UNORM,{DRM_FORMAT_ARGB8888,DRM_FORMAT_XRGB8888});
+            addFormatGroup(VK_FORMAT_R8G8B8A8_UNORM,{DRM_FORMAT_ABGR8888,DRM_FORMAT_XBGR8888});
+            if(formats.empty())qFatal("dma: no modifiers");
             fprintf(stderr,"dma: %s render=%u:%u tuples=%zu\n",gpu->properties.deviceName,major(render),minor(render),formats.size());
             break;
         }

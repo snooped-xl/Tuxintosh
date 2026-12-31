@@ -356,6 +356,7 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic) unsigned key, session;
 @property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
+@property(nonatomic) double pendingSince, drawableBackoff;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed;
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic) BOOL metadataPresented;
@@ -686,6 +687,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     extent=size;lastLogical=size;
     metal=[CAMetalLayer layer];metal.device=gpu;metal.pixelFormat=MTLPixelFormatBGRA8Unorm;
     metal.framebufferOnly=NO;metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
+    metal.displaySyncEnabled=NO;metal.maximumDrawableCount=3;
     self.layer=metal;self.wantsLayer=YES;
     if(_subsurface){self.autoresizingMask=NSViewMinYMargin;return;}
     NSRect f=NSMakeRect(0,0,size.width,size.height);
@@ -770,9 +772,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
         NSRect frame=NSMakeRect(NSMinX(parent)+[d[@"x"] doubleValue],
             NSMaxY(parent)-[d[@"y"] doubleValue]-size.height,size.width,size.height);
-        NSRect bounds=owner.shell.screen.visibleFrame;
-        frame.origin.x=MAX(NSMinX(bounds),MIN(frame.origin.x,NSMaxX(bounds)-size.width));
-        frame.origin.y=MAX(NSMinY(bounds),MIN(frame.origin.y,NSMaxY(bounds)-size.height));
+        NSScreen *scr=owner.shell.screen ?: NSScreen.mainScreen;
+        if(scr){
+            NSRect bounds=scr.visibleFrame;
+            frame.origin.x=MAX(NSMinX(bounds),MIN(frame.origin.x,NSMaxX(bounds)-size.width));
+            frame.origin.y=MAX(NSMinY(bounds),MIN(frame.origin.y,NSMaxY(bounds)-size.height));
+        }
         if(!NSEqualRects(frame,_shell.frame))[_shell setFrame:frame display:YES];
         if(!_shell.visible)[_shell orderFront:nil];
         return;
@@ -854,9 +859,17 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         if(row==4*w)memcpy(dst,src,row*h);
         else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
     }
+    if(_drawableBackoff>0 && CACurrentMediaTime()<_drawableBackoff)return nil;
     id<CAMetalDrawable> drawable=[metal nextDrawable];
     id<MTLTexture> target=drawable.texture;
-    if(!target||target.width!=w||target.height!=h){if(!frames)fprintf(stderr,"missing or mismatched drawable\n");return nil;}
+    if(!target||target.width!=w||target.height!=h){
+        // Back off briefly when WindowServer withholds drawables (background/occluded
+        // window) so nextDrawable cannot trap the AppKit main loop in 1-second stalls.
+        _drawableBackoff=CACurrentMediaTime()+0.05;
+        if(!frames)fprintf(stderr,"missing or mismatched drawable\n");
+        return nil;
+    }
+    _drawableBackoff=0;
     // An exact BGRA upload or uncropped GPU frame can land in the drawable
     // directly via blit when alpha does not need forcing. Cropped and
     // alpha-corrected surfaces still use the full texture render pass.
@@ -1165,7 +1178,16 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             // Process window state even under GPU pressure, but leave newer
             // pixels with the producer until our staging resources are free.
             view.newest=seq;
-            if(view.pending)continue;
+            if(view.pending){
+                // Watchdog: if a background/occluded Metal command buffer stalls >3s,
+                // release the wedge and ask the compositor for a fresh token.
+                if(view.pendingSince>0 && CACurrentMediaTime()-view.pendingSince>3.0){
+                    uint32_t stuck=(uint32_t)view.pending;
+                    view.pending=0;view.pendingSince=0;
+                    if([d[@"transport"] isEqual:@"dma"])
+                        input(view.key,"refresh %u %u",stuck>>16,stuck&65535);
+                }else continue;
+            }
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
@@ -1188,10 +1210,12 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             id<MTLCommandBuffer> cmd=[view submit:pixels size:size dmaSequence:token];
             if(!cmd){retry=YES;continue;}
             view.pending=view.newest=seq;
+            view.pendingSince=CACurrentMediaTime();
             waitForFrame(cmd,^{
                 // A relaunch can reuse an ID before an old command finishes.
                 if(self->windows[identifier]!=view || self->failed || self->linuxExited)return;
-                view.pending=0;
+                if(view.pending!=seq)return;
+                view.pending=0;view.pendingSince=0;
                 BOOL ok=[view finish:cmd token:token];
                 if(ok)view.sequence=seq;
                 view.metadataPresented=ok && view.newest==seq;
@@ -1394,6 +1418,12 @@ int main(void) {
             return 64;
         }
         signal(SIGPIPE,SIG_IGN);
+        // Prevent macOS App Nap from throttling or suspending backgrounded
+        // portal apps (which otherwise starves Wayland DMA-BUF buffer releases).
+        id activity=[NSProcessInfo.processInfo beginActivityWithOptions:
+            NSActivityUserInitiatedAllowingIdleSystemSleep|NSActivityLatencyCritical
+            reason:@"Linux Wayland application portal"];
+        (void)activity;
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:sessionWindows ? NSApplicationActivationPolicyAccessory : NSApplicationActivationPolicyRegular];
         Host *host=[Host new];NSApp.delegate=host;[NSApp run];NSApp.delegate=nil;
