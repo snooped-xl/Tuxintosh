@@ -74,6 +74,13 @@ void put(uint8_t* page, uint32_t off, T v) {
 
 uint64_t g_cpu_capabilities = 0;  // Tuxintosh: shared source for sysctl and commpage
 
+// Verify XCR0 enables XMM (bit 1) and YMM (bit 2) state before advertising AVX/AVX2/FMA/F16C.
+bool xcr0_avx_enabled() {
+  uint32_t xlo = 0, xhi = 0;
+  __asm__ volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+  return (xlo & 0x6u) == 0x6u;
+}
+
 // The kHas* bits, from CPUID.
 uint64_t capabilities(int ncpu) {
   uint32_t a = 0, b = 0, c = 0, d = 0;
@@ -87,7 +94,8 @@ uint64_t capabilities(int ncpu) {
   if (c & (1u << 19)) caps |= 0x400;        // SSE4.1
   if (c & (1u << 20)) caps |= 0x800;        // SSE4.2
   if (c & (1u << 25)) caps |= 0x1000;       // AES
-  const bool avx = (c & (1u << 28)) && (c & (1u << 27));  // AVX, and the system saves its state
+  const bool osxsave = (c & (1u << 27)) != 0;
+  const bool avx = osxsave && (c & (1u << 28)) && xcr0_avx_enabled();  // AVX + OS saves YMM state
   if (avx) caps |= 0x01000000;
   if (c & (1u << 30)) caps |= 0x02000000;   // RDRAND
   if (avx && (c & (1u << 29))) caps |= 0x04000000;  // F16C
