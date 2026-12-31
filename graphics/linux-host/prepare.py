@@ -247,7 +247,7 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         }""",
     (2300, 2300): "          uint64_t at = 0;",
     (3252, 3257): "    post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
-    (3332, 3332): """  struct PanelCopy {
+    (3332, 3333): """  struct PanelCopy {
     uint32_t slot;
     uint32_t width = 1920, height = 1080;
     int32_t fd = -1;

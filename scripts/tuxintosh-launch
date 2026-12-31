@@ -6,6 +6,7 @@ import ctypes as c
 import re
 import fcntl
 import os
+import plistlib
 from pathlib import Path
 import resource
 import secrets

@@ -726,7 +726,7 @@ struct Portal : QObject {
         return 0;
     }
     bool isActive()const{
-        if(keyboard!=0 || !buttons.empty() || dragOrigin!=nullptr || pointer.captured() || pumpTick<60)
+        if(keyboard!=0 || !buttons.empty() || dataDevice.active() || pointer.captured() || pumpTick<60)
             return true;
         if(mouse!=0 && lastPointer.isValid() && lastPointer.elapsed()<500)
             return true;
