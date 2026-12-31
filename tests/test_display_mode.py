@@ -103,6 +103,14 @@ XWAYLAND0 connected primary 1536x864+0+0
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
 
+    def test_surface_ram_scales_with_vram(self):
+        self.assertEqual(launcher.surface_ram_mb(None), 1024)
+        self.assertEqual(launcher.surface_ram_mb(2048), 1024)
+        self.assertEqual(launcher.surface_ram_mb(8151), 2816)
+        self.assertEqual(launcher.surface_ram_mb(16384), 4096)
+        with patch.dict("os.environ", TUX_SURFACE_RAM_MB="3072"):
+            self.assertEqual(launcher.surface_ram_mb(8151), 3072)
+
 
 if __name__ == "__main__":
     unittest.main()

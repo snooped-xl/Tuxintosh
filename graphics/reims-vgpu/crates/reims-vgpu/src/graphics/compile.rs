@@ -549,6 +549,7 @@ impl CompilePool {
                     reims_vgpu_vulkan::pacing::name_this_thread();
                     // Long work, off the guest's wake path, maybe started from a thread on it.
                     reims_vgpu_vulkan::os::keep_kernel_slice();
+                    reims_vgpu_vulkan::os::lower_this_thread();
                     while let Some(queued) = next_compile(&shared) {
                         #[cfg(test)]
                         gate.pass();
