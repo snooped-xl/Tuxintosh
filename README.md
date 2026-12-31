@@ -14,6 +14,7 @@
 <p align="center"><strong>macOS Tahoe on Linux</strong></p>
 <p align="center">
   <a href="#build-and-install">Build and install</a> ·
+  <a href="docs/standalone-de.md">Standalone DE setup</a> ·
   <a href="docs/session.md">Login session and monitors</a> ·
   <a href="docs/desktop-readiness.md">Desktop roadmap</a> ·
   <a href="desktop/README.md">Linux integration</a>
@@ -21,7 +22,7 @@
 
 Tuxintosh is an experimental project to run the full x86-64 macOS Tahoe desktop natively on Linux and turn it into a Linux desktop environment. It runs macOS userspace through a compatibility kernel and translates Metal graphics to Vulkan. It builds on iKernel, iDroid and [Apfelkern](https://github.com/m1ga/apfelkern).
 
-You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. The optional [login session](docs/session.md) adds monitor detection, two-display support and recovery if the Mac desktop exits.
+You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. Follow the [standalone DE guide](docs/standalone-de.md) (or technical [login session notes](docs/session.md)) for one-command greeter registration, monitor detection, two-display support and recovery if the Mac desktop exits.
 
 **Experimental · NVIDIA and AMD graphics.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. Mesa RADV support is experimental. Offscreen GPU and buffer-sharing tests passed on AMD integrated graphics. A full AMD desktop session still needs verification. Intel GPUs are unsupported.
 

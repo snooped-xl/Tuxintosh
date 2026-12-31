@@ -6,6 +6,10 @@ This is experimental. Tests cover simulated monitor reports, installation into t
 
 ## Install
 
+For a guided, one-command setup with prerequisite checks and display manager instructions (SDDM, GDM, LightDM, greetd), see [docs/standalone-de.md](standalone-de.md) or run `./scripts/setup-standalone-de.sh`.
+
+Manual steps:
+
 1. Follow [Build and install](../README.md#build-and-install). Finish setup and verify the Mac opens as an app, then close it. Keep the built checkout in place.
 2. Use a display manager that reads `/usr/share/wayland-sessions`. Install a Lua-capable Hyprland providing `/usr/bin/start-hyprland` and `/usr/bin/hyprctl`, XWayland, libX11, the Qt Wayland plugin, `dbus-run-session`, and Python 3 with PyGObject and GTK 3. Install GTK Layer Shell for the recovery overlay and startup status. The controller calls `/usr/bin/python3`.
 3. For two monitors, also run `./scripts/build-dual.sh` after the base build. A fresh build with `./scripts/build-tuxintosh.sh --dual` includes this step.
