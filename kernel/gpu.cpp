@@ -233,6 +233,9 @@ void reset_reads() {
 }
 int g_plain_pid = 0;
 
+// The display's connection to the host, used by the thread that shows swaps.
+int g_display_fd = -1;
+
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
@@ -352,9 +355,22 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   } while (n < 0 && (errno == EINTR || (ram && errno == EAGAIN)));
   if (n < 0) return false;  // No ancillary data was received.
   int got = -1;
-  for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
-    if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
   bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
+  // Alignment padding may fit a second fd. Even on truncation recvmsg
+  // installs every descriptor that fits, so account for all of them.
+  for (auto* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm)) {
+    if (cm->cmsg_level != SOL_SOCKET || cm->cmsg_type != SCM_RIGHTS) continue;
+    for (size_t off = 0; CMSG_LEN(off + sizeof(int)) <= cm->cmsg_len; off += sizeof(int)) {
+      int received;
+      memcpy(&received, CMSG_DATA(cm) + off, sizeof received);
+      if (got >= 0) {
+        ::close(received);
+        ok = false;
+      } else {
+        got = received;
+      }
+    }
+  }
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -476,17 +492,6 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (in.size() > gpulink::kScalars || out.size() > gpulink::kScalars ||
       struct_in.size() > gpulink::kStructMax)
     return kIOReturnBadArgument;
-  if (selector == kRgfxSelSurfaceBlock && in.size() == 6 && op == gpulink::kMethod) {
-    // A surface's block in place (base, length, size, 1, IOSurfaceID, cacheable): the host
-    // hears where the surface's pixels lie in the surface RAM. One that lies in none is copied.
-    uint64_t at = 0, length = 0;
-    if (!iosurface::pages_for_gpu(static_cast<uint32_t>(in[4]), in[0], in[1], &at, &length))
-      return kIOReturnUnsupported;
-    std::vector<uint64_t> more(in);
-    more.push_back(at);
-    more.push_back(length);
-    return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
-  }
   if (selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
@@ -498,9 +503,6 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       g_blocks.erase(it);
     }
   }
-  uint32_t generation = 0;
-  int fd = take_connection(&generation);
-  if (fd < 0) return kIOReturnNotReady;
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = op;
@@ -510,9 +512,23 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   rq.struct_in_size = static_cast<uint32_t>(struct_in.size());
   rq.struct_out_max = struct_out_max;
   for (size_t i = 0; i < in.size(); ++i) rq.in[i] = in[i];
+  uint32_t surface = 0;
+  if (selector == kRgfxSelSurfaceBlock && op == gpulink::kMethod) {
+    // Only the kernel adds the RAM offset and length to the bundle's six
+    // inputs. Keep those pages reserved until the host answers.
+    if (in.size() != 6 || !in[4] || in[4] > UINT32_MAX) return kIOReturnUnsupported;
+    surface = static_cast<uint32_t>(in[4]);
+    if (!iosurface::hold_for_gpu(surface, in[0], in[1], &rq.in[6], &rq.in[7]))
+      return kIOReturnUnsupported;
+    rq.scalars_in = 8;
+  }
+  uint32_t generation = 0;
+  int fd = take_connection(&generation);
   gpulink::Reply rp{};
-  const bool answered = exchange(fd, rq, struct_in.data(), rp, struct_out);
-  give_connection(fd, generation, answered);
+  const bool answered = fd >= 0 && exchange(fd, rq, struct_in.data(), rp, struct_out);
+  if (fd >= 0) give_connection(fd, generation, answered);
+  if (surface) iosurface::finish_gpu_request(surface);
+  if (fd < 0) return kIOReturnNotReady;
   if (!answered) {
     // The client ended under the call (its close here, or the host's end).
     struct_out.clear();
@@ -729,6 +745,8 @@ void reset_after_fork() {
   g_plain.clear();
   g_plain_pid = getpid();
   reset_reads();
+  if (g_display_fd >= 0) ::close(g_display_fd);
+  g_display_fd = -1;
   if (g_ram_fd < kPrivateFd) {
     if (same_ram(g_ram_fd)) ::close(g_ram_fd);
     g_ram_fd = -1;
@@ -915,17 +933,8 @@ void event_port_gone(uint64_t name) {
 }
 
 namespace {
-// The display's connection to the host: the thread that shows swaps is its only user.
-int g_display_fd = -1;
-int g_display_pid = 0;
-
 int32_t display_call(gpulink::Op op, std::initializer_list<uint64_t> in, uint64_t* out0 = nullptr) {
   if (g_host.empty()) return kIOReturnUnsupported;
-  if (g_display_pid != getpid()) {  // a fork's child: the parent's connection is not its own
-    if (g_display_fd >= 0) ::close(g_display_fd);
-    g_display_fd = -1;
-    g_display_pid = getpid();
-  }
   if (g_display_fd < 0) g_display_fd = dial();
   if (g_display_fd < 0) return kIOReturnNotReady;
   const int32_t r = plain_call(g_display_fd, op, in, out0);
@@ -982,7 +991,10 @@ ScanoutLease* scanout_slot(uint32_t surface, unsigned head) {
   ScanoutLease* free = nullptr;
   bool blocked = false;
   for (auto& r : g_reads[head]) {
-    if (r.busy) continue;
+    if (r.busy) {
+      blocked |= r.surface == surface;
+      continue;
+    }
     if (r.fd >= 0) {
       char ignored;
       if (recv(r.fd, &ignored, 1, MSG_DONTWAIT | MSG_TRUNC) < 0 &&
@@ -1102,7 +1114,9 @@ bool surface_ram(int* fd, uint64_t* size) {
   return false;
 }
 
-void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
+int32_t surface_lock(uint32_t id, bool read_only) {
+  return any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u});
+}
 
 #ifdef __x86_64__
 bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
