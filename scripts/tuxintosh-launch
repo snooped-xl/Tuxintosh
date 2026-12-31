@@ -1328,6 +1328,8 @@ def run_desktop(args, monitor, lock, previous):
             try:
                 bat_mod = runpy.run_path(str(bat_helper))
                 if bat_mod["has_system_battery"]():
+                    if "clear_stale_battery_warning" in bat_mod and DEFAULT_ROOT.is_dir():
+                        bat_mod["clear_stale_battery_warning"](DEFAULT_ROOT)
                     if speaker_dir is None:
                         base = os.environ.get("XDG_RUNTIME_DIR")
                         if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
