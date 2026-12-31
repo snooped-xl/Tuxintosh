@@ -16,6 +16,7 @@ import runpy
 import signal
 import select
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -408,6 +409,108 @@ def amd_gpu_performance_level(is_amd):
         for node, previous in saved:
             with contextlib.suppress(OSError):
                 node.write_text(previous + "\n", encoding="ascii")
+
+
+SEARCH_AGENTS = tuple(f"/System/Library/LaunchAgents/com.apple.{name}.plist"
+                      for name in ("corespotlightd", "corespotlightservice"))
+SETTINGS_PROGRAM = "/usr/libexec/tuxintosh-settings-search"
+SETTINGS_AGENT = "/System/Library/LaunchAgents/org.tuxintosh.settings-search.plist"
+
+
+def ensure_settings_search(root):
+    """Repair on-demand CoreSpotlight jobs and the one-shot Aqua donor before boot."""
+    try:
+        with contextlib.ExitStack() as stack:
+            return _install_settings_search(Path(root).absolute(), stack)
+    except Exception as exc:
+        note(f"Settings search unavailable ({exc}).")
+        return False
+
+
+def _install_settings_search(root, stack):
+    # Pin each directory without following guest links, including in ProgramArguments.
+    def directory(path, parent=None):
+        for part in path.parts:
+            if part == "..":
+                raise ValueError("invalid guest directory")
+            parent = os.open(part, os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        return parent
+
+    guest = directory(root)
+
+    def target(name):
+        path = Path(name.lstrip("/"))
+        if not path.name or path.name == "..":
+            raise ValueError("invalid guest filename")
+        fd = directory(path.parent, guest)
+        return Path(f"/proc/self/fd/{fd}") / path.name
+
+    def read(path):
+        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as f:
+            st = os.fstat(f.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > 16 << 20:
+                raise ValueError(f"invalid {path.name}")
+            return f.read()
+
+    def current(path, data, mode):
+        return os.path.lexists(path) and read(path) == data and stat.S_IMODE(path.lstat().st_mode) == mode
+
+    def replace(path, data, mode):
+        fd, tmp = tempfile.mkstemp(dir=path.parent)
+        try:
+            with os.fdopen(fd, "wb") as out:
+                out.write(data)
+                out.flush()
+                os.fchmod(fd, mode)
+                os.fsync(fd)
+            os.replace(tmp, path)
+        finally:
+            Path(tmp).unlink(missing_ok=True)
+
+    agents = []
+    for path in SEARCH_AGENTS:
+        dest = target(path)
+        if os.path.lexists(dest):
+            if not stat.S_ISREG(dest.lstat().st_mode):
+                raise ValueError(f"invalid {dest.name}")
+            continue
+        source = target("/System/Library/LaunchAgents.orig/" + dest.name)
+        job = plistlib.loads(read(source))
+        program = job.get("Program") or job["ProgramArguments"][0]
+        if job.get("Label") != source.stem or not stat.S_ISREG(target(program).lstat().st_mode):
+            raise ValueError(f"invalid firmware job {source.name}")
+        for key in ("RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"):
+            job.pop(key, None)
+        agents.append((dest, plistlib.dumps(job)))
+
+    donor = APP.with_name(Path(SETTINGS_PROGRAM).name)
+    if not os.path.lexists(donor):
+        donor = PROJECT / "guest/settings-donor/build/settings-donor"
+    if not os.path.lexists(donor):
+        note("Settings search helper missing. Skipping its installation.")
+    else:
+        binary = read(donor)
+        if len(binary) < 32 or struct.unpack_from("<II4xI", binary) != (0xFEEDFACF, 0x01000007, 2):
+            raise ValueError("expected an Intel macOS Settings search helper")
+        agent = target(SETTINGS_AGENT)
+        data = plistlib.dumps({"Label": agent.stem, "ProgramArguments": [SETTINGS_PROGRAM],
+                               "LimitLoadToSessionType": "Aqua", "RunAtLoad": True})
+        if not current(agent, data, 0o444):
+            agents.append((agent, data))
+
+        # Install the executable before publishing its RunAtLoad job.
+        helper = target(SETTINGS_PROGRAM)
+        if not current(helper, binary, 0o755):
+            perms = stat.S_IMODE(helper.parent.stat().st_mode)
+            if not perms & 0o200:
+                helper.parent.chmod(perms | 0o200)
+                stack.callback(helper.parent.chmod, perms)
+            replace(helper, binary, 0o755)
+
+    for path, data in agents:
+        replace(path, data, 0o444)
+    return True
 
 
 def ensure_applegva_video(root):
@@ -991,6 +1094,8 @@ def main():
         except (OSError, subprocess.SubprocessError):
             note("Computer name migration skipped. Existing preferences retained.")
     first_run = not (DEFAULT_ROOT / "sbin/launchd").is_file()
+    if not first_run:
+        ensure_settings_search(DEFAULT_ROOT)
     status = supervise(args, monitor, lock)
     # The assistant finished after GPU and bridge selection. Re-enter once
     # with the new root, after the worker has released the exclusive lock.
