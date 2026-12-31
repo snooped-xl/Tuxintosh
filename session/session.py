@@ -24,8 +24,176 @@ READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIG
 EVENTS = ('session', 'emergency', 'ready', 'outputs',
           'mic-mute', 'volume-mute', 'volume-up', 'volume-down',
           'brightness-up', 'brightness-down',
-          'touchpad-toggle', 'touchpad-off', 'touchpad-on')
+          'touchpad-toggle', 'touchpad-off', 'touchpad-on',
+          'kbd-up', 'kbd-down', 'asus-aura', 'asus-profile', 'asus-rog')
 STABLE = 120
+
+
+def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=False, note='', env=None):
+    target_env = dict(os.environ if env is None else env)
+    if not target_env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return
+    if not target_env.get('XDG_RUNTIME_DIR'):
+        target_env['XDG_RUNTIME_DIR'] = f'/run/user/{os.getuid()}'
+    payload = {'icon': icon, 'title': title, 'subtitle': subtitle, 'accent': accent, 'muted': muted}
+    if level is not None:
+        payload['level'] = max(0.0, min(1.0, float(level)))
+    if note:
+        payload['note'] = note
+    hud_script = HERE / 'hud.py'
+    if hud_script.is_file():
+        with contextlib.suppress(Exception):
+            mod = runpy.run_path(str(hud_script))
+            if mod['send_hud'](payload, env=target_env):
+                return
+    msg = f'{title}: {subtitle}' if subtitle else title
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(['/usr/bin/hyprctl', 'dismissnotify'], env=target_env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+        subprocess.run(['/usr/bin/hyprctl', 'notify', '-1', '1400', 'rgb(2a84ff)', msg],
+                       env=target_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+
+
+def _wpctl_read_volume(target, env=None):
+    try:
+        out = subprocess.check_output(['/usr/bin/wpctl', 'get-volume', target], env=env,
+                                      text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)', out)
+    pct = round(float(m.group(1)) * 100) if m else 0
+    return pct, ('MUTED' in out)
+
+
+def _hyprsunset_set_gamma(pct, env):
+    if not os.access('/usr/bin/hyprsunset', os.X_OK) or not env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return False
+    clamped = max(15, min(100, int(round(pct))))
+    r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=1.5)
+    if r.returncode == 0:
+        return True
+    with contextlib.suppress(OSError):
+        subprocess.Popen(['/usr/bin/hyprsunset'], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(15):
+        time.sleep(0.05)
+        r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=1.5)
+        if r.returncode == 0:
+            return True
+    return False
+
+
+def _step_brightness(delta, env):
+    bl_root = Path('/sys/class/backlight')
+    devs = []
+    with contextlib.suppress(OSError):
+        devs = sorted(p for p in bl_root.iterdir() if p.is_dir())
+    order = {'raw': 0, 'platform': 1, 'firmware': 2}
+    def dev_type(entry):
+        try:
+            return (entry / 'type').read_text().strip()
+        except OSError:
+            return ''
+    dev = min(devs, key=lambda e: (order.get(dev_type(e), 3), e.name)) if devs else None
+    kind = dev_type(dev) if dev else ''
+    use_gamma = (dev is None) or (kind != 'raw' and os.access('/usr/bin/hyprsunset', os.X_OK))
+    rt = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    state_file = Path(rt) / 'tuxintosh-brightness.state'
+    cur_pct, max_val = 100, 0
+    if dev is not None:
+        try:
+            max_val = int((dev / 'max_brightness').read_text().strip())
+            cur_val = int((dev / 'brightness').read_text().strip())
+            if max_val > 0:
+                cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
+        except (OSError, ValueError):
+            max_val = 0
+    elif state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            cur_pct = int(state_file.read_text().strip())
+    min_pct = 15 if use_gamma else 2
+    target_pct = max(min_pct, min(100, cur_pct + delta))
+    hw_ok = False
+    if dev is not None and max_val > 0:
+        raw = max(1 if max_val >= 20 else 0, min(max_val, round(target_pct * max_val / 100)))
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            res = subprocess.run(
+                ['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                 '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
+                 'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            if res.returncode == 0:
+                hw_ok = True
+                target_pct = round(raw * 100 / max_val)
+    gamma_ok = _hyprsunset_set_gamma(target_pct, env) if use_gamma else False
+    if not hw_ok and not gamma_ok:
+        return
+    with contextlib.suppress(OSError):
+        state_file.write_text(f'{target_pct}\n')
+    _hud('Brightness', f'{target_pct}%', icon='brightness', level=target_pct / 100.0,
+         accent='amber', note='GPU LUT' if gamma_ok else '', env=env)
+
+
+def _handle_extra_hardware(kind, env):
+    if kind in ('kbd-up', 'kbd-down'):
+        up = (kind == 'kbd-up')
+        if os.access('/usr/bin/asusctl', os.X_OK):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                r = subprocess.run(['/usr/bin/asusctl', 'leds', 'next' if up else 'prev'],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=2)
+                if r.returncode == 0:
+                    _hud('Keyboard Light', 'Brighter' if up else 'Dimmer', icon='kbd', accent='cyan', env=env)
+                    return
+        for led in sorted(Path('/sys/class/leds').glob('*kbd_backlight*')):
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                mx = int((led / 'max_brightness').read_text().strip())
+                cur = int((led / 'brightness').read_text().strip())
+                nxt = max(0, min(mx, cur + (1 if up else -1)))
+                r = subprocess.run(['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                                    '/org/freedesktop/login1/session/auto',
+                                    'org.freedesktop.login1.Session', 'SetBrightness', 'ssu',
+                                    'leds', led.name, str(nxt)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=2)
+                if r.returncode == 0:
+                    _hud('Keyboard Light', f'{nxt}/{mx}', icon='kbd',
+                         level=(nxt / mx) if mx > 0 else 0.0, accent='cyan', env=env)
+                    return
+    elif kind == 'asus-aura' and os.access('/usr/bin/asusctl', os.X_OK):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            r = subprocess.run(['/usr/bin/asusctl', 'aura', 'effect', '--next-mode'],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
+            if r.returncode == 0:
+                _hud('Keyboard Aura', 'Next Effect', icon='aura', accent='purple',
+                     note='RGB lighting updated', env=env)
+    elif kind == 'asus-profile' and os.access('/usr/bin/asusctl', os.X_OK):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(['/usr/bin/asusctl', 'profile', 'next'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+            out = subprocess.check_output(['/usr/bin/asusctl', 'profile', 'get'],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=2)
+            first = out.strip().splitlines()[0] if out.strip() else 'Switched'
+            prof = first.split(':')[-1].replace('Active profile is', '').strip() or 'Switched'
+            lvl = {'quiet': 0.22, 'balanced': 0.56, 'performance': 1.0}.get(prof.lower(), 0.56)
+            col = {'quiet': 'cyan', 'balanced': 'blue', 'performance': 'orange'}.get(prof.lower(), 'blue')
+            _hud('Performance', prof, icon='profile', level=lvl, accent=col, env=env)
+    elif kind == 'asus-rog':
+        if os.access('/usr/bin/rog-control-center', os.X_OK):
+            with contextlib.suppress(OSError):
+                subprocess.Popen(['/usr/bin/rog-control-center'], env=env,
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, start_new_session=True)
+                _hud('ROG Control', 'Opening…', icon='rog', accent='red', env=env)
 
 
 def normalize_priority():
@@ -573,7 +741,8 @@ def main():
                         layout.restore()
                     elif mgr and k in ('mic-mute', 'volume-mute', 'volume-up', 'volume-down',
                                        'brightness-up', 'brightness-down',
-                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
+                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on',
+                                       'kbd-up', 'kbd-down', 'asus-aura', 'asus-profile', 'asus-rog'):
                         dev_mod = HERE / 'device_state.py'
                         if dev_mod.is_file():
                             dev_api = runpy.run_path(str(dev_mod))
@@ -581,26 +750,53 @@ def main():
                             if k == 'mic-mute':
                                 muted = dev_api['toggle_mic_mute'](sp, mgr.env)
                                 record('Mic ' + ('muted' if muted else 'unmuted'))
+                                _hud('Microphone', 'Muted' if muted else 'Active', icon='mic',
+                                     accent='red' if muted else 'green', muted=muted,
+                                     note='Saved across reboots', env=mgr.env)
                             elif k == 'volume-mute':
                                 muted = dev_api['toggle_speaker_mute'](sp, mgr.env)
                                 record('Speaker ' + ('muted' if muted else 'unmuted'))
+                                pct, _ = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                _hud('Volume', 'Muted' if muted else f'{pct or 0}%', icon='volume',
+                                     level=(pct or 0) / 100.0, accent='red' if muted else 'blue',
+                                     muted=muted, env=mgr.env)
                             elif k == 'volume-up':
+                                dev_api['apply_speaker_muted'](False, mgr.env)
                                 dev_api['adjust_volume'](5, mgr.env)
+                                pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                if pct is not None:
+                                    _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                                         level=pct / 100.0, accent='red' if muted else 'blue',
+                                         muted=muted, env=mgr.env)
                             elif k == 'volume-down':
                                 dev_api['adjust_volume'](-5, mgr.env)
+                                pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                if pct is not None:
+                                    _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                                         level=pct / 100.0, accent='red' if muted else 'blue',
+                                         muted=muted, env=mgr.env)
                             elif k == 'brightness-up':
-                                dev_api['adjust_brightness'](5, mgr.env)
+                                _step_brightness(5, mgr.env)
                             elif k == 'brightness-down':
-                                dev_api['adjust_brightness'](-5, mgr.env)
+                                _step_brightness(-5, mgr.env)
                             elif k == 'touchpad-toggle':
                                 off = dev_api['toggle_touchpad'](sp, mgr.env)
                                 record('Touchpad ' + ('disabled' if off else 'enabled'))
+                                _hud('Touchpad', 'Disabled' if off else 'Enabled', icon='touchpad',
+                                     accent='orange' if off else 'green', muted=off,
+                                     note='Saved across reboots', env=mgr.env)
                             elif k == 'touchpad-off':
                                 dev_api['set_touchpad_disabled'](True, sp, mgr.env)
                                 record('Touchpad disabled')
+                                _hud('Touchpad', 'Disabled', icon='touchpad', accent='orange',
+                                     muted=True, note='Saved across reboots', env=mgr.env)
                             elif k == 'touchpad-on':
                                 dev_api['set_touchpad_disabled'](False, sp, mgr.env)
                                 record('Touchpad enabled')
+                                _hud('Touchpad', 'Enabled', icon='touchpad', accent='green',
+                                     muted=False, note='Saved across reboots', env=mgr.env)
+                            else:
+                                _handle_extra_hardware(k, mgr.env)
                     elif mgr and k:
                         mgr.on_command(k)
                     if mgr:
