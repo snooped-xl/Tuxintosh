@@ -98,7 +98,9 @@ class Providers(unittest.TestCase):
         self.assertEqual(self.procs[capture].env["DISPLAY"], ":1")
         self.assertEqual(self.procs[capture].env["TUX_PICKER_DISPLAY"], ":19000")
         registry = Path(self.procs[front].env["XDG_DESKTOP_PORTAL_DIR"])
-        self.assertIn("FileChooser=gtk", (registry/"hyprland-portals.conf").read_text())
+        config = (registry/"hyprland-portals.conf").read_text()
+        self.assertIn("FileChooser=gtk", config)
+        self.assertIn("OpenURI=gtk", config)
         self.assertFalse((registry/"other.portal").exists())
         # A failed chooser must not terminate a live screen share.
         backend = self.procs[capture]

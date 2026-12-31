@@ -133,6 +133,9 @@ REMOVE_ENV = (
     "TUXINTOSH_PORTAL_DIR", "TUXINTOSH_PORTAL_TRACE", "TUXINTOSH_SHM_ONLY",
     "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "TUXINTOSH_WIDTH", "TUXINTOSH_HEIGHT",
     "TUXINTOSH_SCREEN_WIDTH", "TUXINTOSH_SCREEN_HEIGHT", "TUXINTOSH_HZ", "TUXINTOSH_LAYOUT",
+    "HYPRLAND_INSTANCE_SIGNATURE", "HYPRLAND_CMD", "HYPRLAND_IPC_SOCKET", "HYPRLAND_CONFIG",
+    "HYPRLAND_DEBUG", "HYPRLAND_TRACE", "HYPRLAND_NO_SD_VARS", "HYPRLAND_NO_SD_TARGET",
+    "HYPRLAND_NO_SD_NOTIFY",
 )
 WAYLAND_ENV = {
     "WAYLAND_DISPLAY": "tuxintosh-0",
@@ -2493,6 +2496,17 @@ class Manager:
         self.dialog_due = 0.0
         self.runtime_root = Path(tempfile.mkdtemp(prefix=f"apf-{os.getuid()}-", dir="/tmp"))
         self.runtime_root.chmod(0o700)
+        self.open_bin = None
+        open_helper = HERE / "linux-open.py"
+        if open_helper.is_file():
+            bindir = self.runtime_root / "open-bin"
+            bindir.mkdir(mode=0o700)
+            for name in ("xdg-open", "gio"):
+                try:
+                    (bindir / name).symlink_to(open_helper)
+                except OSError:
+                    pass
+            self.open_bin = bindir
         self.stopping = False
         self.log_path = self.logs_dir / "manager.log"
         self._clear_stale()
@@ -2838,7 +2852,8 @@ class Manager:
             real_rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
             if real_rt.is_dir():
                 for entry in sorted(real_rt.iterdir(), key=lambda p: p.name):
-                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith(("tuxintosh-","apfelkern-")):
+                    if (entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland")
+                            or entry.name in ("hypr",) or entry.name.startswith(("tuxintosh-","apfelkern-"))):
                         continue
                     try:
                         link = entry
@@ -2854,6 +2869,12 @@ class Manager:
         app_env = client_graphics_env(base_env)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
+        # Linux apps live inside Tuxintosh. Do not expose the outer login
+        # desktop name or Hyprland control socket to their helpers.
+        app_env["XDG_CURRENT_DESKTOP"] = "Tuxintosh"
+        app_env["XDG_SESSION_DESKTOP"] = "Tuxintosh"
+        if self.open_bin is not None:
+            app_env["PATH"] = str(self.open_bin) + os.pathsep + app_env.get("PATH", "/usr/bin:/bin")
         configure_media_runtime(app_env, real_rt)
         configure_screen_share(app_env, key)
         if steam_openvr_environment(key, app_env):

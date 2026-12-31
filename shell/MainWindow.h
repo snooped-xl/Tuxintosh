@@ -3,6 +3,7 @@
 // The window: starts ikernel as a child process, shows its screen and its log.
 #pragma once
 #include <QFile>
+#include <QHash>
 #include <QMainWindow>
 #include <memory>
 
@@ -19,6 +20,7 @@ class QLabel;
 class QProgressBar;
 class QListWidget;
 class QPlainTextEdit;
+class QSocketNotifier;
 
 struct Options {
   QString kernel;                              // path of the ikernel binary
@@ -82,6 +84,8 @@ class MainWindow : public QMainWindow {
   void killGuests();
   void updateProcesses();
   void updateState();
+  void startHotkeys();
+  void hotkeyReady();
 
   Options options_;
   QProcess process_;
@@ -105,4 +109,8 @@ class MainWindow : public QMainWindow {
   quint32 frames_ = 0;
   quint32 panelHz_ = 0;  // Display timing reported by the connected kernel.
   int guestCount_ = 0;
+  int hotkeyFd_ = -1;
+  QString hotkeyPath_;
+  QSocketNotifier* hotkeyNotifier_ = nullptr;
+  QHash<quint32, QTimer*> hotkeyTimers_;
 };

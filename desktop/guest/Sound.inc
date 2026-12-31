@@ -6,6 +6,13 @@ static const AudioObjectPropertyAddress txOutputLevel={
     kAudioDevicePropertyVolumeScalar,kAudioObjectPropertyScopeOutput,kAudioObjectPropertyElementMain};
 static const AudioObjectPropertyAddress txOutputMute={
     kAudioDevicePropertyMute,kAudioObjectPropertyScopeOutput,kAudioObjectPropertyElementMain};
+// The Tuxintosh speaker plug-in exposes its master controls as AudioControl
+// objects 4 and 5. Newer macOS HAL builds synthesize device properties, older
+// ones do not. Read and write both so the HUD sync works on every build.
+static const AudioObjectPropertyAddress txVolScalarControl={
+    kAudioLevelControlPropertyScalarValue,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
+static const AudioObjectPropertyAddress txMuteControl={
+    kAudioBooleanControlPropertyValue,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
 static dispatch_source_t txSoundChanges;
 static dispatch_source_t txSoundFallback;
 static dispatch_source_t txHostSoundTimer;
@@ -27,10 +34,14 @@ static AudioDeviceID txSoundDevice(void) {
         if(current){
             AudioObjectRemovePropertyListener(current,&txOutputLevel,txAudioChanged,NULL);
             AudioObjectRemovePropertyListener(current,&txOutputMute,txAudioChanged,NULL);
+            AudioObjectRemovePropertyListener(4,&txVolScalarControl,txAudioChanged,NULL);
+            AudioObjectRemovePropertyListener(5,&txMuteControl,txAudioChanged,NULL);
         }
         current=device;
         AudioObjectAddPropertyListener(device,&txOutputLevel,txAudioChanged,NULL);
         AudioObjectAddPropertyListener(device,&txOutputMute,txAudioChanged,NULL);
+        AudioObjectAddPropertyListener(4,&txVolScalarControl,txAudioChanged,NULL);
+        AudioObjectAddPropertyListener(5,&txMuteControl,txAudioChanged,NULL);
         txLastLevel=-1;txLastMute=-1;
     }
     return device;
@@ -65,16 +76,26 @@ static void txApplyHostSound(int box) {
     // hotkey change into sound.json and trigger a feedback loop.
     txLastLevel=level;txLastMute=(int)mute;
     Float32 scalar=(Float32)level/1000000.f;
-    (void)AudioObjectSetPropertyData(device,&txOutputLevel,0,NULL,sizeof scalar,&scalar);
-    (void)AudioObjectSetPropertyData(device,&txOutputMute,0,NULL,sizeof mute,&mute);
+    if(AudioObjectSetPropertyData(device,&txOutputLevel,0,NULL,sizeof scalar,&scalar))
+        (void)AudioObjectSetPropertyData(4,&txVolScalarControl,0,NULL,sizeof scalar,&scalar);
+    if(AudioObjectSetPropertyData(device,&txOutputMute,0,NULL,sizeof mute,&mute))
+        (void)AudioObjectSetPropertyData(5,&txMuteControl,0,NULL,sizeof mute,&mute);
+}
+static BOOL txReadLevel(AudioDeviceID device,Float32 *scalar) {
+    if(txGetControl(device,&txOutputLevel,scalar,sizeof *scalar))return YES;
+    return txGetControl(4,&txVolScalarControl,scalar,sizeof *scalar);
+}
+static BOOL txReadMute(AudioDeviceID device,UInt32 *mute) {
+    if(txGetControl(device,&txOutputMute,mute,sizeof *mute))return YES;
+    return txGetControl(5,&txMuteControl,mute,sizeof *mute);
 }
 static void txSendControls(int box) {
     AudioDeviceID device=txSoundDevice();
     if(!device)return;
     Float32 scalar=0;
     UInt32 mute=0;
-    if(!txGetControl(device,&txOutputLevel,&scalar,sizeof scalar) || !isfinite(scalar) ||
-       !txGetControl(device,&txOutputMute,&mute,sizeof mute))return;
+    if(!txReadLevel(device,&scalar) || !isfinite(scalar) ||
+       !txReadMute(device,&mute))return;
     int level=(int)lroundf(fminf(1.f,fmaxf(0.f,scalar))*1000000.f);
     struct stat st;
     if(txLastLevel==level && txLastMute==!!mute && !fstatat(box,"sound.json",&st,AT_SYMLINK_NOFOLLOW)

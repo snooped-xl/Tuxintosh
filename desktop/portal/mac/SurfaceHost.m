@@ -6,6 +6,7 @@
 #import "../../guest/files/TuxBrand.h"
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#import <QuartzCore/CATransaction.h>
 #include <unistd.h>
 #include <signal.h>
 #include <fcntl.h>
@@ -21,6 +22,12 @@
 #include "../../guest/Speaker.h"
 #include "../../guest/Playback.inc"
 #include "AppPlayback.h"
+
+static double displayRefreshRate(void) {
+    NSInteger fps = NSScreen.mainScreen.maximumFramesPerSecond;
+    if (fps < 60 || fps > 240) return 165.0;
+    return (double)fps;
+}
 
 static int blur;
 static uint32_t portalID;
@@ -202,9 +209,13 @@ static void input(unsigned key, const char *fmt, ...) {
         else {if(fd>=0)close(fd);pipefd=-2;}
     }
     if(pipefd>=0){
-        ssize_t sent;
-        do{sent=write(pipefd,line,n);}while(sent<0 && errno==EINTR);
-        if(sent==n){++packet;return;}
+        ssize_t sent=-1;
+        for(int tries=0;tries<6;++tries){
+            do{sent=write(pipefd,line,n);}while(sent<0 && errno==EINTR);
+            if(sent==n){++packet;return;}
+            if(sent<0 && errno==EAGAIN){usleep(200);continue;}
+            break;
+        }
         close(pipefd);pipefd=-2;
     }
     snprintf(tmp,sizeof tmp,"%s/input/.event-%d",root.fileSystemRepresentation,getpid());
@@ -266,10 +277,10 @@ static NSData *loadFile(NSString *path, NSUInteger limit, id<MTLBuffer> storage,
     if(fstat(fd,&st)||!S_ISREG(st.st_mode)||st.st_size<=0||(NSUInteger)st.st_size>limit){close(fd);return nil;}
     if(width && ((NSUInteger)st.st_size!=limit || !matchesInode(inode,st.st_ino))){close(fd);return nil;}
     NSUInteger height=width ? limit/(4*width) : 0;
-    NSUInteger span=uploadPitch(width)*height;
+    NSUInteger span=storage ? uploadPitch(width)*height : 0;
     if(storage && (!width || storage.length<span)){close(fd);return nil;}
     void *dst=storage.contents;
-    BOOL padded=dst && span>limit;
+    BOOL padded=storage && dst && span>limit;
     NSMutableData *data=dst ? nil : [NSMutableData dataWithLength:st.st_size];
     if(!dst)dst=data.mutableBytes;
     if(!dst){close(fd);return nil;}
@@ -310,12 +321,22 @@ static NSSize logicalSize(NSDictionary *d){
 @end
 @interface Surface : NSView <NSWindowDelegate> {
     BOOL mods[128];
-    id<MTLBuffer> staging;
-    id<MTLTexture> source;
+    dispatch_queue_t renderQueue;
+    dispatch_semaphore_t inflight;
+    id<MTLBuffer> staging[3];
+    id<MTLTexture> source[3];
+    NSUInteger ringSlot;
+    BOOL renderScheduled,invalidated,hasPending;
+    NSData *pendingPixels;
+    NSSize pendingSize;
+    uint32_t pendingToken;
+    NSRect pendingCrop;
+    BOOL pendingForceOpaque;
     CAMetalLayer *metal;
     NSSize extent,lastLogical;
     NSRect crop;
-    BOOL forceOpaque,passThrough;
+    BOOL forceOpaque,passThrough,opaqueBundle,hasLastMove;
+    int lastMoveX,lastMoveY;
     NSInteger stackRevision;
     NSUInteger frames;
     uint32_t failedToken;
@@ -330,17 +351,18 @@ static NSSize logicalSize(NSDictionary *d){
     double scrollCarry[2];
 }
 - (void)raiseWindow;
+- (void)invalidate;
 @property(nonatomic) unsigned key, session;
 @property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed;
 @property(nonatomic,strong) NSData *lastMetadata;
+@property(nonatomic,strong) NSDictionary *lastApplied;
 @property(nonatomic) BOOL metadataPresented;
-- (void)apply:(NSDictionary *)d parent:(Surface *)owner;
-- (id<MTLBuffer>)packedStorage:(NSSize)size;
+-(void)apply:(NSDictionary *)d parent:(Surface *)owner;
 @property(nonatomic,strong) NSWindow *shell;
 - (void)open:(NSSize)size index:(int)index;
-- (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
+- (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
 @end
 // The pointer image of the Linux client under the mouse, nil for the arrow.
 
@@ -488,8 +510,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     [self addTrackingArea:tracking];
 }
 - (void)cursorUpdate:(NSEvent *)e {(void)e;[(self.pointerShape ?: NSCursor.arrowCursor) set];}
-- (void)mouseEntered:(NSEvent *)e {[self mouseMoved:e];}
-- (void)mouseExited:(NSEvent *)e {(void)e;input(_key,"leave");}
+- (void)mouseEntered:(NSEvent *)e {hasLastMove=NO;[self mouseMoved:e];}
+- (void)mouseExited:(NSEvent *)e {(void)e;hasLastMove=NO;input(_key,"leave");}
 - (void)rightMouseDown:(NSEvent *)e {
     if(!self.grabbed && !_popup && !_subsurface && NSApp.active && _shell.keyWindow)
         beginCopy(_key,YES);
@@ -498,8 +520,15 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)rightMouseUp:(NSEvent *)e {[self button:e down:0];}
 - (void)otherMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)otherMouseUp:(NSEvent *)e {[self button:e down:0];}
-- (void)mouseMoved:(NSEvent *)e {NSPoint p=[self point:e];input(_key,"move %d %d",(int)p.x,(int)p.y);}
+- (void)mouseMoved:(NSEvent *)e {
+    NSPoint p=[self point:e];
+    int mx=(int)p.x,my=(int)p.y;
+    if(hasLastMove && mx==lastMoveX && my==lastMoveY)return;
+    lastMoveX=mx;lastMoveY=my;hasLastMove=YES;
+    input(_key,"move %d %d",mx,my);
+}
 - (void)mouseDragged:(NSEvent *)e {
+    if(resizeEdges && !(NSEvent.pressedMouseButtons&1)){resizeEdges=0;downEvent=nil;}
     if(!resizeEdges){[self mouseMoved:e];return;}
     NSRect f=initialFrame;
     NSPoint p=NSEvent.mouseLocation;CGFloat dx=p.x-initialPointer.x,dy=p.y-initialPointer.y;
@@ -668,6 +697,11 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)open:(NSSize)size index:(int)index {
     extent=size;lastLogical=size;
+    opaqueBundle=[bridgeField(NSBundle.mainBundle, @"OpaqueSurface") boolValue];
+    dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
+    renderQueue=dispatch_queue_create("org.tuxintosh.surface.render",attr);
+    inflight=dispatch_semaphore_create(3);
+    ringSlot=0;
     metal=[CAMetalLayer layer];metal.device=gpu;metal.pixelFormat=MTLPixelFormatBGRA8Unorm;
     metal.framebufferOnly=NO;metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
     metal.displaySyncEnabled=NO;metal.maximumDrawableCount=3;
@@ -723,8 +757,9 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     fprintf(stderr,"mapped id=%u %.0fx%.0f\n",_key,size.width,size.height);
 }
 - (void)apply:(NSDictionary *)d parent:(Surface *)owner {
-    forceOpaque=[d[@"opaque"] boolValue] || (!_popup && !_subsurface &&
-        [bridgeField(NSBundle.mainBundle, @"OpaqueSurface") boolValue]);
+    forceOpaque=[d[@"opaque"] boolValue] || (!_popup && !_subsurface && opaqueBundle);
+    BOOL layerOpaque=forceOpaque && blur==0 && !_popup && !_clientFrame;
+    if(metal.opaque!=layerOpaque)metal.opaque=layerOpaque;
     CGFloat scale=MAX(1,[d[@"scale"] integerValue]);
     crop=NSMakeRect([d[@"source_x"] doubleValue]*scale,[d[@"source_y"] doubleValue]*scale,
                     [d[@"source_width"] doubleValue]*scale,[d[@"source_height"] doubleValue]*scale);
@@ -753,7 +788,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         if(!owner)return;
         // A Wayland tooltip with an empty input region is a separate
         // AppKit window. Returning nil from hitTest alone blocks the owner.
-        _shell.ignoresMouseEvents=[d[@"pass_through"] boolValue];
+        passThrough=[d[@"pass_through"] boolValue];
+        _shell.ignoresMouseEvents=passThrough;
         NSRect parent=[owner.shell contentRectForFrameRect:owner.shell.frame];
         NSRect frame=NSMakeRect(NSMinX(parent)+[d[@"x"] doubleValue],
             NSMaxY(parent)-[d[@"y"] doubleValue]-size.height,size.width,size.height);
@@ -803,37 +839,175 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         if(downEvent && (NSEvent.pressedMouseButtons&1))resizeEdges=[d[@"edges"] integerValue];
     }
 }
+- (void)invalidate {
+    @synchronized(self) {
+        invalidated=YES;
+        hasPending=NO;
+        pendingPixels=nil;
+    }
+    if(renderQueue && !_popup) {
+        // Wait for any in-flight Metal encode on renderQueue to finish before
+        // ordering out/closing a main toplevel NSWindow so a late presentDrawable:
+        // can never leave a ghost surface artifact on WindowServer/Dock. Transient
+        // hover tooltips (_popup) skip the main-thread sync so rapid hover churn
+        // never stalls AppKit event delivery.
+        dispatch_sync(renderQueue, ^{});
+    }
+}
 // Direct GPU frame tokens are single-use. On a failed command, ask the
 // compositor to publish a fresh token once. A later successful frame rearms
 // recovery. SHM uploads can safely use their existing bytes again.
-- (BOOL)finish:(id<MTLCommandBuffer>)cmd token:(uint32_t)token {
-    if(frames<3)fprintf(stderr,"frame id=%u status=%ld\n",_key,(long)cmd.status);
+- (void)finishOnRenderThread:(id<MTLCommandBuffer>)cmd token:(uint32_t)token {
     if(cmd.status==MTLCommandBufferStatusCompleted){
-        failedToken=0;refreshSent=NO;frames++;return YES;
+        @synchronized(self){failedToken=0;refreshSent=NO;}
+        frames++;
+        return;
     }
     if(token){
-        failedToken=token;
-        if(!refreshSent){
-            refreshSent=YES;
-            input(_key,"refresh %u %u",token>>16,token&65535);
+        BOOL sendRefresh=NO;
+        @synchronized(self){
+            failedToken=token;
+            if(!refreshSent){refreshSent=YES;sendRefresh=YES;}
+        }
+        if(sendRefresh){
+            unsigned key=_key;
+            dispatch_async(dispatch_get_main_queue(),^{
+                input(key,"refresh %u %u",token>>16,token&65535);
+            });
         }
     }
-    return NO;
 }
-// Only a completed, same-size SHM upload has reusable CPU storage. First
-// frames and resizes retain the ordinary packed-file path.
-- (id<MTLBuffer>)packedStorage:(NSSize)size {
-    if(_pending || !NSEqualSizes(size,extent))return nil;
-    // For short rows the extra vector work costs more than the saved copy.
-    if((NSUInteger)size.width%64 && size.width<384)return nil;
-    return staging.length>=uploadPitch(size.width)*(NSUInteger)size.height ? staging : nil;
+- (void)drainRenderQueue {
+    for(;;) {
+        NSData *pixels=nil;
+        NSSize size=NSZeroSize;
+        uint32_t token=0;
+        NSRect frameCrop=NSZeroRect;
+        BOOL frameOpaque=NO;
+        @synchronized(self) {
+            if(invalidated || !hasPending) {
+                renderScheduled=NO;
+                return;
+            }
+            pixels=pendingPixels;
+            pendingPixels=nil;
+            size=pendingSize;
+            token=pendingToken;
+            frameCrop=pendingCrop;
+            frameOpaque=pendingForceOpaque;
+            hasPending=NO;
+        }
+        @autoreleasepool {
+            NSUInteger w=(NSUInteger)size.width,h=(NSUInteger)size.height;
+            NSUInteger row=(4*w+255)&~(NSUInteger)255;
+            if(!CGSizeEqualToSize(metal.drawableSize,size)){
+                [CATransaction begin];
+                [CATransaction setDisableActions:YES];
+                metal.drawableSize=size;
+                [CATransaction commit];
+            }
+            // Acquire a drawable off the main thread without ever blocking AppKit.
+            // If all 3 drawables are briefly held by WindowServer, back off 1ms and
+            // yield immediately if a newer frame supersedes this one.
+            id<CAMetalDrawable> drawable=nil;
+            for(int attempt=0;attempt<12;++attempt){
+                drawable=[metal nextDrawable];
+                if(drawable)break;
+                BOOL superseded=NO;
+                @synchronized(self){superseded=invalidated || hasPending;}
+                if(superseded)break;
+                usleep(1000);
+            }
+            if(!drawable)continue;
+            id<MTLTexture> target=drawable.texture;
+            if(!target||target.width!=w||target.height!=h){
+                if(!frames)fprintf(stderr,"missing or mismatched drawable\n");
+                continue;
+            }
+            // Wait for one of the 3 async triple-buffered slots without ever
+            // stalling on [cmd waitUntilCompleted], aborting promptly on teardown.
+            BOOL slotAcquired=NO;
+            while(!slotAcquired){
+                if(dispatch_semaphore_wait(inflight,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_MSEC))==0){
+                    slotAcquired=YES;
+                    break;
+                }
+                BOOL stop=NO;
+                @synchronized(self){stop=invalidated;}
+                if(stop)break;
+            }
+            if(!slotAcquired)continue;
+            NSUInteger slot=(ringSlot++)%3;
+            if(!token) {
+                if(!staging[slot] || staging[slot].length<row*h)
+                    staging[slot]=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
+                if(!staging[slot].contents){dispatch_semaphore_signal(inflight);continue;}
+                void *dst=staging[slot].contents;
+                const void *src=pixels.bytes;
+                if(row==4*w)memcpy(dst,src,row*h);
+                else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
+            }
+            BOOL full=(frameCrop.size.width<=0 || frameCrop.size.height<=0 ||
+                      NSEqualRects(frameCrop,NSMakeRect(0,0,w,h)));
+            BOOL directBlit=(token!=0 && full && (!frameOpaque || metal.opaque) &&
+                             w==target.width && h==target.height);
+            BOOL sample=pipeline && !directBlit && (token || frameOpaque || !full);
+            // On unified-memory GPUs (e.g. AMD Radeon iGPUs), reims-vgpu lays a single-mip
+            // 2D Managed texture directly over its CPU buffer, so replaceRegion: never issues
+            // a Vulkan staging copy for the portal layer to intercept. Requesting 2 mip levels
+            // keeps source as a two-copy optimal VkImage so level-0 markers always reach the layer.
+            NSUInteger wantMips=(token && gpu.hasUnifiedMemory) ? 2 : 1;
+            if((sample||token) && (source[slot].width!=w || source[slot].height!=h || source[slot].mipmapLevelCount!=wantMips)) {
+                MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
+                desc.mipmapLevelCount=wantMips;
+                desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
+                source[slot]=[gpu newTextureWithDescriptor:desc];
+            }
+            if((sample || token) && !source[slot]){dispatch_semaphore_signal(inflight);continue;}
+            id<MTLCommandBuffer> cmd=[queue commandBuffer];
+            if(!cmd){dispatch_semaphore_signal(inflight);continue;}
+            if(token) {
+                uint32_t pid=portalID,x=(uint32_t)w,y=(uint32_t)h;
+                // The private GPU service replaces this control message with a copy
+                // from a shared GPU allocation. No Linux frame pixels pass through AppKit.
+                uint32_t msg[16]={0x50464b41,0x324c5452,0x524b524d,2,pid,token,x,y,~pid,~token,~x,~y,
+                           0xbfb32ca1,0x90d91277,_session,_key};
+                [source[slot] replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
+                if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
+                if(directBlit || !pipeline) {
+                    id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
+                    [blit copyFromTexture:source[slot] sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                    [blit endEncoding];
+                }
+            } else {
+                id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
+                [enc copyFromBuffer:staging[slot] sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(sample ? source[slot] : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
+                [enc endEncoding];
+            }
+            if(sample)drawSurface(cmd,source[slot],target,frameOpaque,frameCrop);
+            if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
+                fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
+            }];
+            BOOL cancelled=NO;
+            @synchronized(self){cancelled=invalidated;}
+            if(cancelled){dispatch_semaphore_signal(inflight);continue;}
+            dispatch_semaphore_t sem=inflight;
+            __weak Surface *weakSelf=self;
+            unsigned key=_key;
+            NSUInteger frameNum=frames;
+            [cmd addCompletedHandler:^(id<MTLCommandBuffer> completed) {
+                dispatch_semaphore_signal(sem);
+                if(frameNum<3)fprintf(stderr,"frame id=%u status=%ld\n",key,(long)completed.status);
+                [weakSelf finishOnRenderThread:completed token:token];
+            }];
+            [cmd presentDrawable:drawable];
+            [cmd commit];
+        }
+    }
 }
-- (id<MTLCommandBuffer>)submit:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
-    NSUInteger w=size.width,h=size.height,row=uploadPitch(w);
-    if(token && (!portalID || w<16 || token==failedToken))return nil;
-    BOOL staged=!token && staging && pixels.bytes==staging.contents;
-    if(!token && pixels.length!=(staged?row*h:4UL*w*h))return nil;
-    if(staged && staging.length<row*h)return nil;
+- (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token {
+    NSUInteger w=(NSUInteger)size.width,h=(NSUInteger)size.height;
+    if(!token && pixels.length!=4UL*w*h)return NO;
     extent=size;
     BOOL schedule=NO;
     @synchronized(self) {
@@ -849,26 +1023,61 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             renderScheduled=YES;
             schedule=YES;
         }
-    } else {
-    id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
-    [enc copyFromBuffer:staging sourceOffset:0 sourceBytesPerRow:row sourceBytesPerImage:row*h sourceSize:MTLSizeMake(w,h,1) toTexture:(sample ? source : target) destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-    [enc endEncoding];
     }
-    if(sample)drawSurface(cmd,source,target,forceOpaque,crop);
-    if(frames<2)[drawable addPresentedHandler:^(id<MTLDrawable> d) {
-        fprintf(stderr,"drawable presented=%.4f\n",d.presentedTime);
-    }];
-    [cmd presentDrawable:drawable];[cmd commit];
-    return cmd;
+    if(schedule && renderQueue) {
+        __weak Surface *weakSelf=self;
+        dispatch_async(renderQueue,^{
+            [weakSelf drainRenderQueue];
+        });
+    }
+    return YES;
 }
 @end
+static BOOL sameStructuralMeta(NSDictionary *a, NSDictionary *b) {
+    if(!a || !b || a.count!=b.count)return NO;
+    for(NSString *k in a){
+        if([k isEqualToString:@"seq"])continue;
+        id va=a[k],vb=b[k];
+        if(va!=vb && ![va isEqual:vb])return NO;
+    }
+    return YES;
+}
+// Zero-allocation steady-state DMA metadata check: if `curr` differs from `prev`
+// only in the integer digits of `"seq":NNNN`, extract the new sequence number in
+// pure C without invoking NSJSONSerialization or allocating NSDictionary/NSString.
+static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq) {
+    if(!prev || !curr)return NO;
+    const char *a=(const char *)prev.bytes,*b=(const char *)curr.bytes;
+    size_t la=prev.length,lb=curr.length;
+    static const char needle[]="\"seq\":";
+    const size_t nlen=sizeof(needle)-1;
+    if(la<nlen+1 || lb<nlen+1)return NO;
+    const char *pa=(const char *)memmem(a,la,needle,nlen);
+    if(!pa)return NO;
+    size_t prefix=(size_t)(pa-a)+nlen;
+    if(lb<prefix+1 || memcmp(a,b,prefix)!=0)return NO;
+    size_t ia=prefix,ib=prefix;
+    while(ia<la && a[ia]>='0' && a[ia]<='9')ia++;
+    long long seq=0;
+    while(ib<lb && b[ib]>='0' && b[ib]<='9'){
+        if(seq>UINT32_MAX)return NO;
+        seq=seq*10+(b[ib]-'0');
+        ib++;
+    }
+    if(ia==prefix || ib==prefix)return NO;
+    if(la-ia!=lb-ib)return NO;
+    if(memcmp(a+ia,b+ib,la-ia)!=0)return NO;
+    *outSeq=seq;
+    return YES;
+}
 @interface Host : NSObject <NSApplicationDelegate> {
     NSMutableDictionary<NSNumber *, Surface *> *windows;
     NSTimer *timer;
     dispatch_source_t changes;
     BOOL scanning, notified, retry;
     struct timespec lastChange;
-    double nextWatch, nextScan;
+    ino_t singleWinIno;
+    double nextWatch, nextScan, nextPasteboard, nextFullDir;
     NSWindow *splash;
     BOOL mapped, failed, linuxExited;
     NSData *lastRaise;
@@ -1050,21 +1259,81 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(notified && windows.count){
         struct stat st;
         if(!stat(root.fileSystemRepresentation,&st)){
-            double now=CACurrentMediaTime();
-            if(sender && !retry && now<nextScan &&
+            if(sender && !retry && monoNow<nextScan &&
                st.st_mtimespec.tv_sec==lastChange.tv_sec &&
-               st.st_mtimespec.tv_nsec==lastChange.tv_nsec)return;
+               st.st_mtimespec.tv_nsec==lastChange.tv_nsec){
+                if(timer)timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:0.05];
+                return;
+            }
+            // Fast path for the common case: a single mapped DMA toplevel
+            // updating win-N.json at 160 Hz with no popups added/removed.
+            if(windows.count==1 && !retry && monoNow<nextFullDir){
+                Surface *only=windows.allValues.firstObject;
+                if(only && !only.popup && !only.subsurface && !only.awaitingParent){
+                    NSString *file=[NSString stringWithFormat:@"win-%u.json",only.key];
+                    NSString *path=[root stringByAppendingPathComponent:file];
+                    struct stat wst;
+                    if(!stat(path.fileSystemRepresentation,&wst)){
+                        if(wst.st_ino==singleWinIno && only.metadataPresented){
+                            lastChange=st.st_mtimespec;
+                            return;
+                        }
+                        NSData *json=load(path,16384);
+                        if(json){
+                            long long fastSeq=0;
+                            if(only.lastApplied && [only.lastApplied[@"transport"] isEqual:@"dma"] &&
+                               fastSameMetaExtractSeq(only.lastMetadata,json,&fastSeq) &&
+                               fastSeq>only.sequence && fastSeq<=UINT32_MAX){
+                                int w=[only.lastApplied[@"width"] intValue];
+                                int h=[only.lastApplied[@"height"] intValue];
+                                only.lastMetadata=json;
+                                if(w>=1 && h>=1 && w<=4096 && h<=4096 &&
+                                   [only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)fastSeq]){
+                                    only.sequence=fastSeq;
+                                    only.metadataPresented=YES;
+                                    singleWinIno=wst.st_ino;
+                                    lastChange=st.st_mtimespec;
+                                    return;
+                                }
+                            }
+                            NSDictionary *d=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
+                            if([d isKindOfClass:NSDictionary.class] && [d[@"id"] unsignedIntValue]==only.key &&
+                               [d[@"transport"] isEqual:@"dma"] && [d[@"session"] unsignedIntValue]==only.session){
+                                int w=[d[@"width"] intValue],h=[d[@"height"] intValue];
+                                long long seq=[d[@"seq"] longLongValue];
+                                if(w>=1 && h>=1 && w<=4096 && h<=4096 && seq>only.sequence && seq<=UINT32_MAX){
+                                    if(!sameStructuralMeta(d,only.lastApplied)){
+                                        [only apply:d parent:nil];
+                                        only.lastApplied=d;
+                                    }
+                                    only.lastMetadata=json;
+                                    if([only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)seq]){
+                                        only.sequence=seq;
+                                        only.metadataPresented=YES;
+                                        singleWinIno=wst.st_ino;
+                                        lastChange=st.st_mtimespec;
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             lastChange=st.st_mtimespec;
-            nextScan=now+0.1;
+            nextScan=monoNow+0.25;
+            nextFullDir=monoNow+0.25;
         }
     }
     retry=NO;
-    NSData *error=load([root stringByAppendingPathComponent:@"error"],8192);
-    if(error && !windows.count && !sessionWindows) {
-        NSString *message=[[NSString alloc] initWithData:error encoding:NSUTF8StringEncoding];
-        if(!message)message=@"The Linux application could not start.";
-        [self fail:message];
-        return;
+    if(!windows.count && !sessionWindows){
+        NSData *error=load([root stringByAppendingPathComponent:@"error"],8192);
+        if(error){
+            NSString *message=[[NSString alloc] initWithData:error encoding:NSUTF8StringEncoding];
+            if(!message)message=@"The Linux application could not start.";
+            [self fail:message];
+            return;
+        }
     }
     NSArray *files=[[NSFileManager defaultManager] contentsOfDirectoryAtPath:root error:nil];
     if(!files){
@@ -1107,23 +1376,27 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             if(!session || w<1||h<1||w>4096||h>4096||seq<1||seq>UINT32_MAX)continue;
             if(view && view.session==session && seq<view.sequence)continue;
             if(view && view.session!=session){
+                [view invalidate];
                 if(view.subsurface)[view removeFromSuperview];
-                view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
+                view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];
+                [view.shell orderOut:nil];[view.shell close];view.shell=nil;
                 [windows removeObjectForKey:identifier];view=nil;
             }
             Surface *parent=windows[d[@"parent"]];
             if(parent.session!=session)parent=nil;
             if(([d[@"popup"] boolValue] || [d[@"subsurface"] boolValue]) && !parent){retry=YES;continue;}
-            if(view && (![json isEqualToData:view.lastMetadata] || (view.subsurface && view.superview!=parent)
+            if(view && (!sameStructuralMeta(d,view.lastApplied) || (view.subsurface && view.superview!=parent)
               || (!view.subsurface && view.shell.parentWindow!=parent.shell))){
-                [view apply:d parent:parent];view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
+                [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
+            }else if(view){
+                view.lastMetadata=json;
             }
             if(seq<=view.sequence)continue;
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
-                                                 4UL*w*h,[view packedStorage:size],w,d[@"shm_inode"]);
-            if((!dma && !pixels) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
+                                                 4UL*w*h,nil,w,d[@"shm_inode"]);
+            if((!dma && (!pixels || pixels.length!=4UL*w*h)) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;
                 if(splash){splash.delegate=nil;[splash close];splash=nil;}
@@ -1134,7 +1407,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 if(timer && windows.count==1)
                     timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./displayRefreshRate()];
                 [view open:logicalSize(d) index:(int)windows.count-1];
-                [view apply:d parent:parent];view.lastMetadata=json;
+                [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
             if([view present:pixels size:size dmaSequence:dma?(uint32_t)seq:0]){
@@ -1153,8 +1426,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 continue;
             }
             Surface *view=windows[k];
+            [view invalidate];
             if(view.subsurface)[view removeFromSuperview];
-            view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];[view.shell close];view.shell=nil;
+            view.shell.delegate=nil;[view.shell.parentWindow removeChildWindow:view.shell];
+            [view.shell orderOut:nil];[view.shell close];view.shell=nil;
             [windows removeObjectForKey:k];
         }
         [self readPointer:[files containsObject:@"cursor.json"]];

@@ -11,6 +11,7 @@ import re
 import runpy
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -29,6 +30,105 @@ EVENTS = ('session', 'emergency', 'ready', 'outputs',
           'touchpad-toggle', 'touchpad-off', 'touchpad-on',
           'kbd-up', 'kbd-down', 'asus-aura', 'asus-profile', 'asus-rog')
 STABLE = 120
+HOTKEY_SOCKET = STATE / 'hotkey.sock'
+CONSUMER_KEYS = {'volume-up': 0xe9, 'volume-down': 0xea, 'volume-mute': 0xe2}
+
+
+def _guest_bridge_box():
+    """Return the running TuxBridge directory, or None when macOS is inactive."""
+    box = mac_installation_root() / 'Users/darwin/Library/Caches/Apfelkern/TuxBridge'
+    try:
+        info = box.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    try:
+        active = (box / 'active').lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(active.st_mode):
+        return None
+    return box
+
+
+def _write_guest_control(box, name, payload):
+    """Write an atomic guest control file with the guest owner attribute."""
+    temp = f'.{name}-{os.getpid()}-{time.monotonic_ns()}'
+    fd = -1
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=box)
+        with contextlib.suppress(OSError):
+            os.setxattr(fd, 'user.idroid.owner', struct.pack('<II', 501, 20))
+        os.write(fd, payload)
+        os.close(fd)
+        fd = -1
+        os.replace(temp, name, src_dir_fd=box, dst_dir_fd=box)
+        return True
+    except OSError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=box)
+        return False
+
+
+def _guest_hud(payload):
+    """Display a native macOS HUD inside Tuxintosh when the guest is active."""
+    box_path = _guest_bridge_box()
+    if box_path is None:
+        return False
+    try:
+        box = os.open(str(box_path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        data = json.dumps(payload, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        if len(data) > 1024:
+            return False
+        return _write_guest_control(box, 'host-hud.json', data + b'\n')
+    finally:
+        os.close(box)
+
+
+def _hotkey_socket(env=None):
+    source = os.environ if env is None else env
+    override = source.get('TUX_HOTKEY_SOCKET')
+    if isinstance(override, str) and override.startswith('/'):
+        return Path(override)
+    return HOTKEY_SOCKET
+
+
+def _send_guest_consumer(usage, env=None):
+    """Inject one HID Consumer Control key into the running macOS guest."""
+    path = _hotkey_socket(env)
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.25)
+            sock.sendto(f'K {int(usage)}\n'.encode('ascii'), str(path))
+        return True
+    except OSError:
+        return False
+
+
+def _guest_audio_hotkey(event, env=None):
+    """Route a volume key to macOS so the native HUD and CoreAudio handle it."""
+    usage = CONSUMER_KEYS.get(event)
+    if usage is None:
+        return False
+    box = _guest_bridge_box()
+    if box is None or not (box / 'host-mixer').is_file():
+        return False
+    return _send_guest_consumer(usage, env)
 
 
 def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=False, note='', env=None):
@@ -42,6 +142,8 @@ def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=Fal
         payload['level'] = max(0.0, min(1.0, float(level)))
     if note:
         payload['note'] = note
+    if _guest_hud(payload):
+        return
     hud_script = HERE / 'hud.py'
     if hud_script.is_file():
         with contextlib.suppress(Exception):
@@ -143,6 +245,31 @@ def _step_brightness(delta, env):
          accent='amber', note='GPU LUT' if gamma_ok else '', env=env)
 
 
+def _resolve_control_center_app():
+    """Resolve the installed ROG Control Center bundle inside the Mac guest."""
+    root = mac_installation_root()
+    candidates = []
+    override = os.environ.get('TUX_CONTROL_CENTER_APP')
+    if override:
+        candidates.append(override)
+    candidates.append('/Applications/ROG Control Center.app')
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        manifest = json.loads((root / 'Library/Application Support/Apfelkern/LinuxApps/manifest.json').read_text())
+        rows = manifest.get('apps') if isinstance(manifest, dict) else None
+        if isinstance(rows, dict):
+            for row in rows.values():
+                if (isinstance(row, dict)
+                        and row.get('desktop_id') == 'org.opengamingcollective.rog-control-center'
+                        and isinstance(row.get('bundle'), str) and row['bundle'].endswith('.app')
+                        and '/' not in row['bundle'] and '..' not in row['bundle']):
+                    candidates.append('/Applications/' + row['bundle'])
+    for app in candidates:
+        if (isinstance(app, str) and app.startswith('/Applications/') and app.endswith('.app')
+                and '..' not in app and (root / app.lstrip('/')).is_dir()):
+            return app
+    return ''
+
+
 def _handle_extra_hardware(kind, env):
     if kind in ('kbd-up', 'kbd-down'):
         up = (kind == 'kbd-up')
@@ -190,16 +317,11 @@ def _handle_extra_hardware(kind, env):
             col = {'quiet': 'cyan', 'balanced': 'blue', 'performance': 'orange'}.get(prof.lower(), 'blue')
             _hud('Performance', prof, icon='profile', level=lvl, accent=col, env=env)
     elif kind == 'asus-rog':
-        app_path = os.environ.get('TUX_CONTROL_CENTER_APP', '/Applications/ROG Control Center.app')
-        if (mac_installation_root() / app_path.lstrip('/')).is_dir():
-            if toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red') == 0:
-                return
-        if os.access('/usr/bin/rog-control-center', os.X_OK):
-            with contextlib.suppress(OSError):
-                subprocess.Popen(['/usr/bin/rog-control-center'], env=env,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL, start_new_session=True)
-                _hud('ROG Control', 'Opening…', icon='rog', accent='red', env=env)
+        app_path = _resolve_control_center_app()
+        if app_path:
+            toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red')
+        # Never launch the host Linux window over Tuxintosh. The user asked for
+        # the guest ROG Control Center only.
 
 
 def normalize_priority():
@@ -815,6 +937,8 @@ def adjust_brightness(delta_text):
 
 def handle_volume(action):
     """Handle hardware Volume +/-/Mute and Mic Mute keys via PipeWire wpctl."""
+    if action in ('up', 'down', 'mute') and _guest_audio_hotkey('volume-' + action):
+        return 0
     wpctl = '/usr/bin/wpctl'
     if not os.access(wpctl, os.X_OK):
         return 1
@@ -1001,8 +1125,8 @@ def handle_asus(action):
             pass
         return 1
     if action == 'rog-center':
-        app_path = os.environ.get('TUX_CONTROL_CENTER_APP', '/Applications/ROG Control Center.app')
-        return toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red')
+        app_path = _resolve_control_center_app()
+        return toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red') if app_path else 1
     return 64
 
 
@@ -1073,6 +1197,7 @@ def main():
             chan.bind(control)
             chan.settimeout(.35)
             env = dict(os.environ, TUX_CONTROL=control, TUX_CONTROLLER=str(HERE / 'session.py'),
+                       TUX_HOTKEY_SOCKET=str(HOTKEY_SOCKET),
                        HYPRLAND_NO_SD_VARS='1', HYPRLAND_NO_SD_TARGET='1', HYPRLAND_NO_SD_NOTIFY='1',
                        XDG_SESSION_TYPE='wayland', XDG_SESSION_DESKTOP='Tuxintosh',
                        XDG_CURRENT_DESKTOP='Hyprland', XDG_CONFIG_HOME=run + '/config',
@@ -1114,6 +1239,8 @@ def main():
                             ).start()
                     elif mgr and k == 'outputs':
                         layout.restore()
+                    elif mgr and k in CONSUMER_KEYS and _guest_audio_hotkey(k, mgr.env):
+                        record('Hotkey ' + k + ' sent to macOS')
                     elif mgr and k in ('mic-mute', 'volume-mute', 'volume-up', 'volume-down',
                                        'brightness-up', 'brightness-down',
                                        'touchpad-toggle', 'touchpad-off', 'touchpad-on',
