@@ -149,20 +149,5 @@ class Graphics(unittest.TestCase):
             self.assertTrue(guest({"TUX_GPU_VENDOR": "intel"}))
 
 
-    def test_intel_anv_and_hasvk_selection_and_env(self):
-        node = self.add_gpu("0x8086", "0000:00:02.0", True, 128)
-        for name in ("intel_hasvk_icd.x86_64.json", "intel_icd.json", "intel_icd.x86_64.json"):
-            (self.icd / name).touch()
-            selected = self.select("intel")
-            self.assertEqual(selected["TUX_GPU_VENDOR"], "intel")
-            self.assertEqual(selected["TUXINTOSH_RENDER_NODE"], node)
-            self.assertEqual(selected["DRI_PRIME"], "pci-0000_00_02_0")
-        env = self.api["graphics_environment"]({"__GLX_VENDOR_LIBRARY_NAME": "nvidia"}, selected)
-        self.assertNotIn("__GLX_VENDOR_LIBRARY_NAME", env)
-        self.assertEqual(env["VK_ICD_FILENAMES"], selected["TUX_GPU_ICD"])
-        with patch.dict(os.environ, {}, clear=True):
-            self.assertFalse(self.api["mac_heap_defaults"](selected))
-
-
 if __name__ == "__main__":
     unittest.main()

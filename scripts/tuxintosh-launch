@@ -50,8 +50,7 @@ DEFAULT_ROOT = installation_root()
 BUNDLE = "reims-graphics.bundle"
 ICD_DIRS = tuple(Path(base) / "vulkan/icd.d" for base in ("/etc", "/usr/local/share", "/usr/share"))
 ICD_NAMES = {"amd": ("radeon_icd.x86_64.json", "radeon_icd.json"),
-             "intel": ("intel_icd.x86_64.json", "intel_icd.json",
-                       "intel_hasvk_icd.x86_64.json", "intel_hasvk_icd.json"),
+             "intel": ("intel_icd.x86_64.json", "intel_icd.json"),
              "nvidia": ("nvidia_icd.x86_64.json", "nvidia_icd.json")}
 VENDORS = {0x1002: "amd", 0x10de: "nvidia", 0x8086: "intel"}
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
@@ -938,7 +937,7 @@ def run_desktop(args, monitor, lock, previous):
                          args.rate >= 120 and not args.apps_only)
                 if not args.unpaced and os.environ.get("TUX_EARLY_READBACK", "1" if early else "0") == "1":
                     cmd.append("--kernel-arg=--early-readback")
-                elif (not args.unpaced and
+                elif (not args.unpaced and not args.apps_only and
                       selected.get("TUX_GPU_VENDOR") == "nvidia" and
                       os.environ.get("TUX_PREPARE_SCANOUT", "1") == "1"):
                     cmd.append("--kernel-arg=--prepare-scanout")
