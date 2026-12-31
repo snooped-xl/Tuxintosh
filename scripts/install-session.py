@@ -53,8 +53,9 @@ def check_destination(dest):
         raise ValueError(f"Refusing to change a symlink at {dest}")
     if not dest.exists():
         return
+    names = {f.name for f in dest.iterdir()} if dest.is_dir() else set()
     if (not dest.is_dir() or dest.stat().st_uid != os.getuid() or
-            {f.name for f in dest.iterdir()} != FILES or
+            "login.json" not in names or not (names <= FILES) or
             any(f.is_symlink() or not f.is_file() for f in dest.iterdir())):
         raise ValueError(f"Unrecognized installation at {dest}")
     data = json.loads((dest / "login.json").read_text())
@@ -67,7 +68,7 @@ def install_user(dest, checkout, args):
     if args.remove:
         if dest.exists():
             for name in FILES:
-                (dest / name).unlink()
+                (dest / name).unlink(missing_ok=True)
             dest.rmdir()
         return
     valid_name = runpy.run_path(str(SOURCE / "displays.py"))["valid_name"]
