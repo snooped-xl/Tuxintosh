@@ -398,7 +398,7 @@ struct PanelSender {
   }
 
   bool alternate = false;
-  bool sized = false;  // The client has a complete native 1080p primary picture.
+  uint32_t sizedWidth = 0, sizedHeight = 0;  // Last complete native primary picture size.
   enum Result { Done, Missed, Disconnected };
   Result capture() {
 #ifdef __x86_64__
@@ -406,24 +406,30 @@ struct PanelSender {
       damage.reset();
       sent_hash = 0;
     }
-    if (!head && native && sized && client.gpu.load()) {
+    if (!head && native && sizedWidth && sizedHeight && client.gpu.load()) {
       GpuFrame frame;
       if (take_gpu_frame(&frame)) {
         panel_ipc::FD fd;
         fd.reset(frame.fd);
-        // The CPU snapshot predates this frame. Even if the next CPU
-        // pixels compare equal, the receiver needs a complete upload.
-        damage.reset();
-        sent_hash = 0;
-        const panel_ipc::GpuInfo info{frame.slot, seen, frame.size, frame.offset, frame.serial};
-        if (client.gpu.load() && client.shared.sendGpu(info, fd.value)) {
-          const uint32_t hdr[4] = {panel_ipc::gpuFrame, 1920, 1080, seen};
-          std::lock_guard<std::mutex> write(client.wire);
-          return write_all(client.fd, hdr, sizeof hdr) ? Done : Disconnected;
+        if (frame.width == sizedWidth && frame.height == sizedHeight) {
+          // The CPU snapshot predates this frame. Even if the next CPU
+          // pixels compare equal, the receiver needs a complete upload.
+          damage.reset();
+          sent_hash = 0;
+          const panel_ipc::GpuInfo info{frame.slot, seen, frame.size, frame.offset, frame.serial};
+          if (client.gpu.load() && client.shared.sendGpu(info, fd.value, frame.width, frame.height)) {
+            const uint32_t hdr[4] = {panel_ipc::gpuFrame, frame.width, frame.height, seen};
+            std::lock_guard<std::mutex> write(client.wire);
+            return write_all(client.fd, hdr, sizeof hdr) ? Done : Disconnected;
+          }
+          // No TCP header was written. Retire this transport and serve the
+          // very same change over the normal path below.
+          client.disableGpu(false);
+        } else {
+          // Resolution changed: release unused slot and fall back to CPU so Qt
+          // updates its panel geometry before the next GPU frame arrives.
+          release_gpu_slot(frame.slot);
         }
-        // No TCP header was written. Retire this transport and serve the
-        // very same change over the normal path below.
-        client.disableGpu(false);
       }
     }
 #endif
@@ -441,7 +447,8 @@ struct PanelSender {
       const bool changed = damage.capture(p, slot, panel_ipc::capacity);
       unlock();
       if (!changed) return Done;
-      sized = p.width == 1920 && p.height == 1080;
+      sizedWidth = p.width;
+      sizedHeight = p.height;
       sent_hash = 0;
       uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
                                   damage.x, damage.y, damage.width, damage.height};
@@ -460,7 +467,7 @@ struct PanelSender {
     }
     const uint64_t hash = scan(p, &out);
     unlock();
-    sized = false;
+    sizedWidth = sizedHeight = 0;
     if (hash == sent_hash) return Done;
     damage.reset();
     sent_hash = hash;

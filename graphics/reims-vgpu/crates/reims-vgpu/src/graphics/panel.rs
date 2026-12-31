@@ -17,10 +17,8 @@ use reims_vgpu_vulkan::core::raise::OnFault;
 
 use super::{ApiPlatform, GraphicsDevice, ShownTexture, decode, entry};
 
-const WIDTH: u64 = 1920;
-const HEIGHT: u64 = 1080;
-const ROW: u64 = WIDTH * 4;
-const BYTES: u64 = ROW * HEIGHT;
+const MIN_DIM: u64 = 320;
+const MAX_DIM: u64 = 4095;
 const PRIVATE: u64 = 2 << 4;
 const ON: OnFault = OnFault::Return;
 static SERIAL: AtomicU64 = AtomicU64::new(1);
@@ -31,7 +29,7 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub(super) enum Slot<P: Platform> {
     #[default]
     Empty,
-    Ready(P::CommandQueue, P::Buffer, u64),
+    Ready(P::CommandQueue, P::Buffer, u64, u64),
     Retired,
 }
 
@@ -50,9 +48,13 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
         height: u32,
         slot: u32,
     ) -> Result<(OwnedFd, u64, u64, u64), i32> {
-        if id == 0 || u64::from(width) != WIDTH || u64::from(height) != HEIGHT {
+        let w = u64::from(width);
+        let h = u64::from(height);
+        if id == 0 || !(MIN_DIM..=MAX_DIM).contains(&w) || !(MIN_DIM..=MAX_DIM).contains(&h) {
             return Err(1);
         }
+        let row = w * 4;
+        let bytes = row * h;
         entry::run(|_| {
             let control = self.ending.upgrade().ok_or(2)?;
             let _gate = control.reset_gate.try_read().ok_or(2)?;
@@ -72,7 +74,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             // Resolve the same live plane-zero texture that an ordinary
             // PRESENT_SURFACE would show, never a guess based on dimensions.
             let decoder = control.decoder();
-            let frame = decoder.panel_surface(id, WIDTH, HEIGHT, ROW).ok_or(6)?;
+            let frame = decoder.panel_surface(id, w, h, row).ok_or(6)?;
             if frame.span.ok_or(7)?.0 != block {
                 return Err(7);
             }
@@ -80,8 +82,8 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                 return Err(8);
             }
             let texture = &frame.texture;
-            if texture.width() != WIDTH
-                || texture.height() != HEIGHT
+            if texture.width() != w
+                || texture.height() != h
                 || texture.depth() != 1
                 || texture.array_length() != 1
                 || texture.sample_count() != 1
@@ -110,30 +112,35 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             );
             drop(decoder);
 
-            if matches!(*slot, Slot::Empty) {
+            let needs_alloc = match &*slot {
+                Slot::Empty => true,
+                Slot::Ready(_, _, _, alloc_bytes) => *alloc_bytes != bytes,
+                Slot::Retired => return Err(4),
+            };
+            if needs_alloc {
                 let queue = control.device.new_command_queue().ok_or(12)?;
                 let buffer = control
                     .device
-                    .new_exportable_buffer_of_length(ON, BYTES, PRIVATE, None)
+                    .new_exportable_buffer_of_length(ON, bytes, PRIVATE, None)
                     .map_err(|_| 12)?
                     .ok_or(12)?;
                 let serial = SERIAL
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .map_err(|_| 12)?;
-                *slot = Slot::Ready(queue, buffer, serial);
+                *slot = Slot::Ready(queue, buffer, serial, bytes);
             }
-            let Slot::Ready(queue, buffer, serial) = &*slot else {
+            let Slot::Ready(queue, buffer, serial, _) = &*slot else {
                 return Err(4);
             };
             let export = buffer.export_memory().map_err(|_| 13)?;
             if !export.dedicated
-                || export.length != BYTES
-                || export.offset.checked_add(BYTES).ok_or(13)? > export.allocation_size
+                || export.length != bytes
+                || export.offset.checked_add(bytes).ok_or(13)? > export.allocation_size
             {
                 return Err(13);
             }
             let serial = *serial;
-            if issue::<P>(queue, buffer, shown).is_none() {
+            if issue::<P>(queue, buffer, shown, w, h, row, bytes).is_none() {
                 *slot = Slot::Retired;
                 return Err(14);
             }
@@ -149,6 +156,10 @@ fn issue<P: Platform>(
     queue: &P::CommandQueue,
     buffer: &P::Buffer,
     shown: ShownTexture<P>,
+    width: u64,
+    height: u64,
+    row: u64,
+    bytes: u64,
 ) -> Option<()> {
     let cb = queue.command_buffer(ON).ok()??;
     let blit = cb.blit_encoder(ON).ok()??;
@@ -157,11 +168,11 @@ fn issue<P: Platform>(
         source_slice: 0,
         source_level: 0,
         source_origin: MtlOrigin::default(),
-        source_size: MtlSize::new(WIDTH, HEIGHT, 1),
+        source_size: MtlSize::new(width, height, 1),
         destination_buffer: buffer,
         destination_offset: 0,
-        destination_bytes_per_row: ROW,
-        destination_bytes_per_image: BYTES,
+        destination_bytes_per_row: row,
+        destination_bytes_per_image: bytes,
     };
     if !blit.encode(ON, copy).ok()?.recorded()
         || !blit.encode(ON, BlitCmd::EndEncoding).ok()?.recorded()

@@ -1357,15 +1357,18 @@ struct PanelExports {
     iosurface::Props lay;
     void* base = nullptr;
     if (!iosurface::hold(id, &lay, &base)) return false;
-    const bool matches = lay.width == 1920 && lay.height == 1080 && lay.plane_count == 0 &&
+    const bool matches = lay.width >= 320 && lay.width <= 4095 &&
+        lay.height >= 320 && lay.height <= 4095 && lay.plane_count == 0 &&
         lay.bytes_per_element == 4 && lay.element_width == 1 && lay.element_height == 1 &&
-        lay.bytes_per_row >= 7680 && lay.bytes_per_row <= lay.alloc_size / 1080;
+        lay.bytes_per_row >= lay.width * 4 && lay.bytes_per_row <= lay.alloc_size / lay.height;
     iosurface::unhold(id);  // the pipe holds the surface for the entire transaction
     if (!matches) return false;
     for (unsigned i = 0; i < 2; ++i) {
       const unsigned index = (next + i) % 2;
       if (busy[index].exchange(true)) continue;
       out.slot = index * 2;
+      out.width = lay.width;
+      out.height = lay.height;
       if (!gpu::scanout_copy(id, out)) {
         busy[index].store(false);
         ++misses;

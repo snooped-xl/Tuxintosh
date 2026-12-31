@@ -165,7 +165,7 @@ struct Picture {
 // completion can retire it. A disconnected consumer's slots stay retired.
 struct GpuFrame {
   int fd = -1;
-  uint32_t slot = 0;
+  uint32_t slot = 0, width = 0, height = 0;
   uint64_t size = 0, offset = 0, serial = 0;
 };
 void set_gpu_panel(bool enabled);

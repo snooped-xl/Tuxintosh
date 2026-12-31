@@ -62,12 +62,18 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
           // process. Never transfer an allocation in use by the GPU.
           static const bool enabled = getenv("TUX_PANEL_GPU") &&
                                       !strcmp(getenv("TUX_PANEL_GPU"), "1");
-          if (!enabled || rq.scalars_in != 2 || rq.scalars_out != 3 || !rq.in[0] ||
+          if (!enabled || (rq.scalars_in != 2 && rq.scalars_in != 4) || rq.scalars_out != 3 || !rq.in[0] ||
               rq.in[0] > UINT32_MAX || (rq.in[1] != 0 && rq.in[1] != 2)) {
             rp.result = kIOReturnUnsupported;
             break;
           }
-          PanelCopy panel{static_cast<uint32_t>(rq.in[1])};
+          const uint32_t pw = rq.scalars_in == 4 ? static_cast<uint32_t>(rq.in[2]) : 1920u;
+          const uint32_t ph = rq.scalars_in == 4 ? static_cast<uint32_t>(rq.in[3]) : 1080u;
+          if (pw < 320 || pw > 4095 || ph < 320 || ph > 4095) {
+            rp.result = kIOReturnUnsupported;
+            break;
+          }
+          PanelCopy panel{static_cast<uint32_t>(rq.in[1]), pw, ph};
           rp.result = surface_lock(fd, static_cast<uint32_t>(rq.in[0]), true, true, &panel);
           if (rp.result == kIOReturnSuccess && panel.fd >= 0) {
             pass_fd = panel.fd;
@@ -243,6 +249,7 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
     (3252, 3257): "    post(bytes_of(release), RGFX_EVT_COMPLETE, &reply);",
     (3332, 3332): """  struct PanelCopy {
     uint32_t slot;
+    uint32_t width = 1920, height = 1080;
     int32_t fd = -1;
     uint64_t size = 0, offset = 0, serial = 0;
   };
@@ -259,7 +266,7 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
           break;""",
     (3393, 3393): """    if (panel && written && result == kIOReturnSuccess) {
       const auto status = rvg_graphics_device_copy_panel(device_, surface, offset, cpu_generation,
-              1920, 1080, panel->slot, &panel->fd, &panel->size,
+              panel->width, panel->height, panel->slot, &panel->fd, &panel->size,
               &panel->offset, &panel->serial);
       if (status != 0 || panel->fd < 0) {
         static std::atomic<unsigned> failures{0};

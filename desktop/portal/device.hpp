@@ -23,12 +23,13 @@ inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
     info.pNext = &drm;
     vkGetPhysicalDeviceProperties2(device, &info);
     const auto vendor = info.properties.vendorID;
-    if (!drm.hasRender || (vendor != 0x10de && vendor != 0x1002))
+    if (!drm.hasRender || (vendor != 0x10de && vendor != 0x1002 && vendor != 0x8086))
         return std::nullopt;
     // Match the Reims host even when multiple ICDs are visible. Both
     // directions of an opaque-fd transfer must use the same adapter.
     const char *selected = std::getenv("TUX_GPU_VENDOR");
-    if (selected && *selected && std::strcmp(selected, vendor == 0x1002 ? "amd" : "nvidia"))
+    const char *name = vendor == 0x1002 ? "amd" : (vendor == 0x8086 ? "intel" : "nvidia");
+    if (selected && *selected && std::strcmp(selected, name))
         return std::nullopt;
     const dev_t render = makedev(drm.renderMajor, drm.renderMinor);
     if (const char *path = std::getenv("TUXINTOSH_RENDER_NODE"); path && *path) {

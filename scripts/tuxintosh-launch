@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Launch Tuxintosh with Reims on Mesa RADV or NVIDIA Vulkan."""
+"""Launch Tuxintosh with Reims on Mesa RADV, Intel ANV, or NVIDIA Vulkan."""
 import argparse
 import ctypes as c
 import re
@@ -49,8 +49,10 @@ DEFAULT_ROOT = installation_root()
 BUNDLE = "reims-graphics.bundle"
 ICD_DIRS = tuple(Path(base) / "vulkan/icd.d" for base in ("/etc", "/usr/local/share", "/usr/share"))
 ICD_NAMES = {"amd": ("radeon_icd.x86_64.json", "radeon_icd.json"),
+             "intel": ("intel_icd.x86_64.json", "intel_icd.json",
+                       "intel_hasvk_icd.x86_64.json", "intel_hasvk_icd.json"),
              "nvidia": ("nvidia_icd.x86_64.json", "nvidia_icd.json")}
-VENDORS = {0x1002: "amd", 0x10de: "nvidia"}
+VENDORS = {0x1002: "amd", 0x8086: "intel", 0x10de: "nvidia"}
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 LEGACY_STATE = STATE_HOME / "apfelkern-metal"
 STATE = (LEGACY_STATE if LEGACY_STATE.is_dir() or DEFAULT_ROOT.parent.name == "Apfelkern"
@@ -190,7 +192,7 @@ def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
     if (not requested and preference in ("auto", "nvidia") and "nvidia" in manifests
             and os.access(dev.parent / "nvidiactl", os.R_OK | os.W_OK)):
         return dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD=manifests["nvidia"])
-    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (Mesa RADV or NVIDIA required)")
+    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (Mesa RADV, Intel ANV, or NVIDIA required)")
 
 
 def portal_available(selected):
@@ -208,7 +210,7 @@ def graphics_environment(source, selected):
     for key in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT",
                 "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "TUXINTOSH_RENDER_NODE"):
         env.pop(key, None)
-    if selected["TUX_GPU_VENDOR"] == "amd":
+    if selected["TUX_GPU_VENDOR"] in ("amd", "intel"):
         for key in ("__GLX_VENDOR_LIBRARY_NAME", "__EGL_VENDOR_LIBRARY_FILENAMES",
                     "__EGL_VENDOR_LIBRARY_DIRS", "__NV_PRIME_RENDER_OFFLOAD",
                     "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus"):
@@ -221,9 +223,9 @@ def graphics_environment(source, selected):
 
 
 def use_default_heap(selected):
-    # Keep the standard host and guest allocators on RADV. Finder repeatedly
-    # exited during login on Tahoe 26.7.3 with the custom heap settings.
-    return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] == "amd" else "0") == "1"
+    # Keep the standard host and guest allocators on Mesa Vulkan (RADV/ANV).
+    # Finder repeatedly exited during login on Tahoe 26.7.3 with custom heap settings.
+    return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
 
 
 def begin_gpu(addr, verbose, selected, portal_dir=None):
@@ -493,11 +495,56 @@ def parse_xrandr_mode(output, monitor):
     size = preferred or active
     return (size, panel_rate(round(rates[size]))) if size else (None, None)
 
-def detect_display_mode(monitor):
+def drm_native_size(monitor=None, drm=Path("/sys/class/drm")):
+    """Read the preferred physical panel resolution from DRM sysfs modes."""
+    candidates = []
+    try:
+        for entry in sorted(Path(drm).iterdir()):
+            match = re.fullmatch(r"card[0-9]+-(.+)", entry.name)
+            if not match:
+                continue
+            conn = match[1]
+            short = conn.replace("HDMI-A-", "HDMI-", 1) if re.fullmatch(r"HDMI-A-[0-9]+", conn) else conn
+            try:
+                if (entry / "status").read_text().strip() != "connected":
+                    continue
+                if (entry / "enabled").read_text().strip() != "enabled":
+                    continue
+                modes_text = (entry / "modes").read_text().splitlines()
+            except OSError:
+                continue
+            if not modes_text:
+                continue
+            first = re.fullmatch(r"([0-9]{3,4})x([0-9]{3,4})", modes_text[0].strip())
+            if not first:
+                continue
+            w, h = int(first[1]), int(first[2])
+            if 320 <= w <= 4095 and 320 <= h <= 4095:
+                candidates.append((conn, short, f"{w}x{h}"))
+    except OSError:
+        return None
+    if monitor and not monitor.startswith("XWAYLAND"):
+        for conn, short, size in candidates:
+            if monitor in (conn, short):
+                return size
+    return candidates[0][2] if len(candidates) == 1 else None
+
+def detect_display_mode(monitor, drm=Path("/sys/class/drm")):
     try:
         output = subprocess.check_output(["/usr/bin/xrandr", "--query"], text=True,
                                          timeout=1, stderr=subprocess.DEVNULL)
-        return parse_xrandr_mode(output, monitor)
+        size, rate = parse_xrandr_mode(output, monitor)
+        # Under Wayland with fractional scaling (e.g. 125%/150%), XWayland often
+        # exposes a scaled logical mode on XWAYLAND* outputs, causing black bars
+        # and soft output. Prefer the physical DRM EDID size when unambiguous.
+        if size and (not monitor or monitor.startswith("XWAYLAND")) and "XWAYLAND" in output:
+            native = drm_native_size(monitor, drm=drm)
+            if native:
+                nw, nh = map(int, native.split("x"))
+                sw, sh = map(int, size.split("x"))
+                if nw >= sw and nh >= sh and (nw, nh) != (sw, sh):
+                    size = native
+        return size, rate
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return None, None
 
@@ -543,8 +590,8 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
     mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
-    parser.add_argument("--gpu", choices=("auto", "amd", "nvidia"), default="auto",
-                        help="Vulkan driver for Metal (default: auto, AMD uses Mesa RADV)")
+    parser.add_argument("--gpu", choices=("auto", "amd", "intel", "nvidia"), default="auto",
+                        help="Vulkan driver for Metal (default: auto; AMD uses RADV, Intel uses ANV)")
     parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
     parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
     parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=None,
@@ -724,9 +771,10 @@ def run_desktop(args, monitor, lock, previous):
             if not args.display_only:
                 note(f"{exc}. Using the original display mode.")
     # The outer Wayland compositor owns scanout. Let the paced guest
-    # issue its completed image without waiting on a second XWayland clock.
+    # issue its completed image without waiting on a second XWayland clock
+    # (which otherwise quantizes 60 Hz iGPUs to 30 FPS under double-VSync).
     # Limit this to the Qt client, never the applications or the GPU service.
-    paced_xcb = (selected and selected.get("TUX_GPU_VENDOR") == "nvidia" and
+    paced_xcb = (selected is not None and
                   os.environ.get("XDG_SESSION_TYPE") == "wayland" and
                   os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
                   not args.unpaced)
@@ -819,7 +867,7 @@ def run_desktop(args, monitor, lock, previous):
                 # display link and sender keep the requested refresh rate.
                 if not args.unpaced and os.environ.get("TUX_EARLY_READBACK") == "1":
                     cmd.append("--kernel-arg=--early-readback")
-                elif (not args.unpaced and args.rate == 72 and
+                elif (not args.unpaced and
                       selected.get("TUX_GPU_VENDOR") == "nvidia" and
                       os.environ.get("TUX_PREPARE_SCANOUT", "1") == "1"):
                     cmd.append("--kernel-arg=--prepare-scanout")
@@ -832,7 +880,7 @@ def run_desktop(args, monitor, lock, previous):
                     cmd.append("--kernel-arg=--gpu-glass")
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
-                driver = "AMD RADV" if selected["TUX_GPU_VENDOR"] == "amd" else "NVIDIA"
+                driver = {"amd": "AMD RADV", "intel": "Intel ANV", "nvidia": "NVIDIA"}[selected["TUX_GPU_VENDOR"]]
                 note(f"Metal via Reims and {driver} Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
                 if portal_dir is not None and manager.is_file():
                     if os.environ.get("TUX_LINUX_FILES","1")!="0":
@@ -944,16 +992,20 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
         if paced_xcb and host is not None and not closing:
-            if args.rate == 72:
-                env.setdefault("TUX_PANEL_SHARED", "1")
-                env.setdefault("TUX_PANEL_PAIR", "1")
-            env.setdefault("TUX_PANEL_GPU", "1")
-            if env["TUX_PANEL_GPU"] == "1":
-                env.setdefault("TUX_PANEL_FLUSH", "1")
+            env.setdefault("TUX_PANEL_SHARED", "1")
+            env.setdefault("TUX_PANEL_PAIR", "1")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                env.setdefault("TUX_PANEL_GPU", "1")
+                if env["TUX_PANEL_GPU"] == "1":
+                    env.setdefault("TUX_PANEL_FLUSH", "1")
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
-                env.setdefault("__GL_SYNC_TO_VBLANK", "0")
-            configure_panel_gl(env)
+                if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                    env.setdefault("__GL_SYNC_TO_VBLANK", "0")
+                else:
+                    env.setdefault("vblank_mode", "0")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                configure_panel_gl(env)
         if closing:
             return 1
         window = subprocess.Popen(cmd, env=env)

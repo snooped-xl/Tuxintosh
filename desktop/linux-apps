@@ -149,7 +149,8 @@ def client_graphics_env(base):
     """Allow 32-bit game clients when the distro ships split Vulkan manifests."""
     env = base.copy()
     primary = Path(env.get("TUX_GPU_ICD") or "")
-    if primary.name in ("radeon_icd.x86_64.json", "nvidia_icd.x86_64.json"):
+    if primary.name in ("radeon_icd.x86_64.json", "nvidia_icd.x86_64.json",
+                        "intel_icd.x86_64.json", "intel_hasvk_icd.x86_64.json"):
         compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
         if compat.is_file():
             drivers = os.pathsep.join((str(primary), str(compat)))

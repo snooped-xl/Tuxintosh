@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
   QCoreApplication app(argc, argv);
   QTcpServer server;
   assert(server.listen(QHostAddress::LocalHost));
-  constexpr int w=1920, h=1080;
+  constexpr int w=2560, h=1440;
   PanelLink link;
   link.enableNativeFrames(true);
   link.start(server.serverPort());
@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     ++baseline;
   });
   QObject::connect(&link,&PanelLink::gpuFrame,[&](const std::shared_ptr<PanelGpuFrame>& f) {
-    assert(f->fd.value>=0 && f->info.valid() && f->owner);
+    assert(f->fd.value>=0 && f->info.valid(w,h) && f->width==w && f->height==h && f->owner);
     assert(fcntl(f->fd.value,F_GETFD)&FD_CLOEXEC);
     int slot=f->info.slot/2;
     assert(!lease[slot]);
@@ -63,7 +63,7 @@ int main(int argc, char** argv) {
   panel_ipc::FD dummy;dummy.reset(memfd_create("test",MFD_CLOEXEC));assert(dummy.value>=0);
   auto picture=[&](panel_ipc::Sender& s,quint32 slot,quint32 sequence) {
     int before=got;
-    assert(s.sendGpu({slot,sequence,panel_ipc::capacity+4,4,0x1'0000'0002},dummy.value));
+    assert(s.sendGpu({slot,sequence,uint64_t(w)*h*4+4,4,0x1'0000'0002},dummy.value,w,h));
     auto header=words({panel_ipc::gpuFrame,w,h,sequence});
     send(header.first(15));
     assert(got==before);

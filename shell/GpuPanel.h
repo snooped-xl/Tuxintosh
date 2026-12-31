@@ -45,7 +45,7 @@ class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions {
   PanelView* view_;
   std::unique_ptr<QOpenGLShaderProgram> program_, texel_;
   bool directPicture_ = false, savedDirect_ = false, directLogged_ = false;
-  int texelOffset_ = -1;
+  int texelOffset_ = -1, texelWidth_ = -1, texelHeight_ = -1;
   QOpenGLVertexArrayObject vao_;
   GLuint texture_ = 0, spare_ = 0;
   std::unique_ptr<PanelImports> imports_;

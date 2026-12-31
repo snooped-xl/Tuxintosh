@@ -258,7 +258,7 @@ static void dimensions() {
   handshake(tcp,s,r,false);
   PanelDamage d;
   std::vector<uint8_t> src(capacity+4,0x33);
-  Picture p{src.data(),1920,1080,1920*4,false};
+  Picture p{src.data(),3840,2160,3840*4,false};
   assert(d.capture(p,s.buffer(0),capacity) && d.isExternal());
   assert(!memcmp(r.pixels,src.data(),capacity));
   // One extra pixel, no resizing permitted, use IDBX.
@@ -352,11 +352,20 @@ static void gpuChannels(bool dual) {
   malformed(a,0);malformed(a,2);malformed(a,3);malformed(a,1,-1);malformed(a,1,1);
   auto bad=a;
   bad.slot=1;malformed(bad);
-  bad=a;bad.size=capacity-1;malformed(bad);
-  bad=a;bad.size=64*1024*1024+1;malformed(bad);
+  bad=a;bad.size=1920*1080*4-1;malformed(bad);
+  bad=a;bad.size=128*1024*1024+1;malformed(bad);
   bad=a;bad.offset=255;malformed(bad);
   bad=a;bad.offset=UINT64_MAX-3;malformed(bad);
   bad=a;bad.serial=0;malformed(bad);
+  // Higher-resolution frame (2560x1440) accepted with matching dimensions and rejected if undersized.
+  const uint64_t qhdBytes = uint64_t(2560) * 1440 * 4;
+  const GpuInfo qhd{0, 7, qhdBytes + 256, 256, 3};
+  assert(qhd.valid(2560, 1440) && !GpuInfo{0, 7, qhdBytes - 4, 0, 3}.valid(2560, 1440));
+  assert(tx.sendGpu(qhd, fd.value, 2560, 1440));
+  FD qhdFd;
+  qhdFd.reset(rx.receiveGpu(info, 2560, 1440));
+  assert(qhdFd.value >= 0 && info.valid(2560, 1440) && info.seq == 7);
+  assert(tx.releaseGpu(0, 7));
   assert(tx.sendGpu(a,fd.value));
   rx.reset();
   assert(!rx.retainPeer && rx.peer.value<0 && !tx.sendGpu(b,fd.value));

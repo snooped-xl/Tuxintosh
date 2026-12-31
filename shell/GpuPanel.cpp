@@ -37,10 +37,12 @@ void main() {
 constexpr auto directFragment = R"(#version 330 core
 uniform samplerBuffer picture;
 uniform int base;
+uniform int width;
+uniform int height;
 out vec4 color;
 void main() {
   ivec2 p = ivec2(gl_FragCoord.xy);
-  color = vec4(texelFetch(picture, base + (1079 - p.y)*1920 + p.x).bgr, 1.0);
+  color = vec4(texelFetch(picture, base + (height - 1 - p.y)*width + p.x).bgr, 1.0);
 })";
 QSurfaceFormat panelFormat(bool unpaced) {
   QSurfaceFormat format;
@@ -152,7 +154,7 @@ void GpuPanel::receiveGpu(const std::shared_ptr<PanelGpuFrame>& frame) {
   // Keep the CPU image only for geometry. The next CPU packet must replace
   // it in full. A skipped GPU packet has no submitted read to wait for.
   if (!ready_ || !isValid() || !isVisible() || !view_->on_ ||
-      view_->image_.size() != QSize(1920, 1080)) return;
+      view_->image_.size() != QSize(int(frame->width), int(frame->height))) return;
   frame->accepted = true;
   incoming_ = frame;
   dirty_ = view_->image_.rect();
@@ -204,7 +206,11 @@ void GpuPanel::initializeGL() {
     if (!texel_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex) ||
         !texel_->addShaderFromSourceCode(QOpenGLShader::Fragment, directFragment) ||
         !texel_->link()) texel_.reset();
-    else texelOffset_ = texel_->uniformLocation("base");
+    else {
+      texelOffset_ = texel_->uniformLocation("base");
+      texelWidth_ = texel_->uniformLocation("width");
+      texelHeight_ = texel_->uniformLocation("height");
+    }
   }
   texture_ = createTexture();
   bgrxLocation_ = program_->uniformLocation("bgrx");
@@ -240,7 +246,8 @@ void GpuPanel::saveDirect() {
     glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0);
     if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
       glDisable(GL_SCISSOR_TEST);
-      gl->glBlitFramebuffer(0,0,1920,1080,0,1080,1920,0,GL_COLOR_BUFFER_BIT,GL_NEAREST);
+      const int w = allocated_.width(), h = allocated_.height();
+      gl->glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
       if (glGetError() == GL_NO_ERROR) {
         directPicture_ = false;
         savedDirect_ = true;
@@ -306,9 +313,9 @@ void GpuPanel::paintGL() {
   std::shared_ptr<PanelGpuFrame> direct;
   if (incoming_) {
     auto packet = std::move(incoming_);
-    bool exact = texel_ && viewport == QRect(0,0,1920,1080) && dpr == 1 && size() == image.size();
+    bool exact = texel_ && viewport == QRect(0, 0, image.width(), image.height()) && dpr == 1 && size() == image.size();
     if (resized)
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1920, 1080, 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     if (!imports_) imports_ = std::make_unique<PanelImports>();
     if (!imports_->upload(packet, context(), exact)) {
       qWarning() << "Tuxintosh display GPU import unavailable, requesting full CPU picture";
@@ -355,8 +362,13 @@ void GpuPanel::paintGL() {
   QOpenGLVertexArrayObject::Binder binding(&vao_);
   auto* shader = direct ? texel_.get() : program_.get();
   shader->bind();
-  if (direct) shader->setUniformValue(texelOffset_, int(direct->info.offset / 4));
-  else shader->setUniformValue(bgrxLocation_, !savedDirect_ && (gpuPicture_ || image.format() == QImage::Format_RGB32) ? 1 : 0);
+  if (direct) {
+    shader->setUniformValue(texelOffset_, int(direct->info.offset / 4));
+    shader->setUniformValue(texelWidth_, image.width());
+    shader->setUniformValue(texelHeight_, image.height());
+  } else {
+    shader->setUniformValue(bgrxLocation_, !savedDirect_ && (gpuPicture_ || image.format() == QImage::Format_RGB32) ? 1 : 0);
+  }
   if (reset || full) {
     glDrawArrays(GL_TRIANGLES, 0, 3);
   } else {

@@ -137,7 +137,8 @@ class PanelImports {
       if (direct) return gl->glGetError() == GL_NO_ERROR;
     }
     gl->glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-    gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 1920, 1080, GL_RGBA, GL_UNSIGNED_BYTE,
+    gl->glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, GLsizei(frame->width), GLsizei(frame->height),
+                        GL_RGBA, GL_UNSIGNED_BYTE,
                         reinterpret_cast<const void*>(quintptr(frame->info.offset)));
     gl->glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
     return finish(frame, gl);

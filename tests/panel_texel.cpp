@@ -57,7 +57,9 @@ int main() {
   require(surface != EGL_NO_SURFACE && ctx != EGL_NO_CONTEXT &&
           eglMakeCurrent(display, surface, surface, ctx), "Cannot bind EGL context");
   std::printf("GL renderer %s\n", glGetString(GL_RENDERER));
-  constexpr int w = 1920, h = 1080, n = w*h;
+  struct Mode { int w, h; };
+  for (const Mode mode : {Mode{1920, 1080}, Mode{1920, 1200}, Mode{2560, 1440}}) {
+  const int w = mode.w, h = mode.h, n = w * h;
   GLint limit = 0;
   glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &limit);
   require(limit >= n + 4096, "Texture buffer too small for this test");
@@ -102,17 +104,31 @@ int main() {
       require(linked, "Shader link failed");
       glUseProgram(program);
       glUniform1i(glGetUniformLocation(program, "picture"), 0);
-      glUniform1i(glGetUniformLocation(program, direct ? "base" : "bgrx"), direct ? base : 1);
+      if (direct) {
+        glUniform1i(glGetUniformLocation(program, "base"), base);
+        glUniform1i(glGetUniformLocation(program, "width"), w);
+        glUniform1i(glGetUniformLocation(program, "height"), h);
+      } else {
+        glUniform1i(glGetUniformLocation(program, "bgrx"), 1);
+      }
       glClearColor(0,0,0,0);
       glClear(GL_COLOR_BUFFER_BIT);
       glDrawArrays(GL_TRIANGLES, 0, 3);
       glReadPixels(0,0,w,h,GL_RGBA,GL_UNSIGNED_BYTE,actual.data());
       require(glGetError() == GL_NO_ERROR && actual == expected, "Unexpected rendered pixels");
-      std::printf("PASS %s, base %d, %d pixels\n", direct ? "direct" : "texture", base, n);
+      std::printf("PASS %s %dx%d, base %d, %d pixels\n", direct ? "direct" : "texture", w, h, base, n);
       glUseProgram(0);
       glDeleteShader(frag);
       glDeleteProgram(program);
     }
+  }
+  glDeleteShader(vertex);
+  glDeleteBuffers(1, &data);
+  glDeleteTextures(1, &texels);
+  glDeleteTextures(1, &bgrx);
+  glDeleteTextures(1, &rgba);
+  glDeleteFramebuffers(1, &fb);
+  glDeleteVertexArrays(1, &vao);
   }
   eglMakeCurrent(display,EGL_NO_SURFACE,EGL_NO_SURFACE,EGL_NO_CONTEXT);
   eglDestroyContext(display,ctx);

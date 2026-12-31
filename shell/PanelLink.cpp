@@ -126,12 +126,15 @@ bool PanelLink::beginMessage() {
     if (shared_->gpuDisabled) return true;
     auto packet = std::make_shared<PanelGpuFrame>();
     auto& info = packet->info;
-    packet->fd.reset(shared_->mapping.receiveGpu(info));
-    if (packet->fd.value < 0 || info.seq != h[3] || h[1] != 1920 || h[2] != 1080 ||
+    const bool dimsOk = h[1] >= 320 && h[1] <= 4095 && h[2] >= 320 && h[2] <= 4095;
+    packet->fd.reset(dimsOk ? shared_->mapping.receiveGpu(info, h[1], h[2]) : -1);
+    if (packet->fd.value < 0 || info.seq != h[3] || !dimsOk ||
         shared_->gpuHeld[info.slot / 2]) {
       shared_->disableGpu();
       return true;
     }
+    packet->width = h[1];
+    packet->height = h[2];
     shared_->gpuHeld[info.slot / 2] = true;
     packet->owner = shared_;
     emit gpuFrame(packet);

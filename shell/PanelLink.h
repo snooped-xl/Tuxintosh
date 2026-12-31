@@ -37,6 +37,7 @@ class PanelMapping : public QObject {
 struct PanelGpuFrame {
   std::shared_ptr<PanelMapping> owner;
   panel_ipc::GpuInfo info{};
+  quint32 width = 0, height = 0;
   panel_ipc::FD fd;
   bool accepted = false;
   ~PanelGpuFrame() {

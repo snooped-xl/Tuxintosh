@@ -1106,7 +1106,9 @@ void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock,
 
 #ifdef __x86_64__
 bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
-  if (!id || g_host.empty() || (frame.slot != 0 && frame.slot != 2)) return false;
+  if (!id || g_host.empty() || (frame.slot != 0 && frame.slot != 2) ||
+      frame.width < 320 || frame.width > 4095 || frame.height < 320 || frame.height > 4095)
+    return false;
   int fd = -1;
   {
     std::lock_guard<std::mutex> hold(g_plain_lock);
@@ -1120,9 +1122,11 @@ bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kPanelCopy;
-  rq.scalars_in = 2;
+  rq.scalars_in = 4;
   rq.in[0] = id;
   rq.in[1] = frame.slot;
+  rq.in[2] = frame.width;
+  rq.in[3] = frame.height;
   rq.scalars_out = 3;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
@@ -1133,9 +1137,10 @@ bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
     if (answered && g_plain_pid == getpid() && g_plain.size() < 4) g_plain.push_back(fd);
     else ::close(fd);
   }
+  const uint64_t need = uint64_t(frame.width) * uint64_t(frame.height) * 4u;
   if (!answered || rp.result || memory < 0 || !bytes.empty() || rp.scalars_out != 3 ||
-      rp.out[0] > (64u << 20) || rp.out[1] > rp.out[0] || rp.out[1] % 4 ||
-      rp.out[0] - rp.out[1] < 1920 * 1080 * 4 || !rp.out[2]) {
+      rp.out[0] > (128u << 20) || rp.out[1] > rp.out[0] || rp.out[1] % 4 ||
+      rp.out[0] - rp.out[1] < need || !rp.out[2]) {
     if (memory >= 0) ::close(memory);
     return false;
   }

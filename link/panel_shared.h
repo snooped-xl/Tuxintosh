@@ -31,19 +31,22 @@ constexpr uint32_t primary = 0x31464d54, secondary = 0x32464d54;
 // Consumed uses head + 2 for alternates. Old peers stay on ordinary IDBX.
 constexpr uint32_t pairOffer = 0x34534d54;
 constexpr uint32_t primaryAlt = 0x33464d54, secondaryAlt = 0x34464d54;
-constexpr size_t capacity = 1920 * 1080 * 4;  // Per head, never resized.
+constexpr size_t capacity = 3840 * 2160 * 4;  // Per head (up to 4K), demand-paged, never resized.
 // TMS5 negotiates paired CPU pages and retains the private socket. A
-// complete 1080p primary frame may then travel as one dedicated opaque
-// memory FD + GpuInfo on that socket, followed by TMG1 1920 1080 seq on
-// TCP. The consumer returns IDBX TMR1 slot seq 0 only after GPU completion.
-// IDBX TMR1 slot seq 1 retires this transport without releasing any slot.
+// complete primary frame at any supported resolution may then travel as one
+// dedicated opaque memory FD + GpuInfo on that socket, followed by
+// TMG1 width height seq on TCP. The consumer returns IDBX TMR1 slot seq 0
+// only after GPU completion. IDBX TMR1 slot seq 1 retires this transport
+// without releasing any slot.
 constexpr uint32_t gpuOffer = 0x35534d54, gpuFrame = 0x31474d54, gpuRelease = 0x31524d54;
 struct GpuInfo {
   uint32_t slot, seq;
   uint64_t size, offset, serial;
-  bool valid() const {
-    return (slot == 0 || slot == 2) && serial && size >= capacity &&
-           size <= 64 * 1024 * 1024 && offset <= size - capacity && !(offset & 3);
+  bool valid(uint32_t width = 1920, uint32_t height = 1080) const {
+    if ((slot != 0 && slot != 2) || !serial || (offset & 3)) return false;
+    if (width < 320 || width > 4095 || height < 320 || height > 4095) return false;
+    const uint64_t need = uint64_t(width) * uint64_t(height) * 4u;
+    return size >= need && size <= 128u * 1024u * 1024u && offset <= size - need;
   }
 };
 static_assert(sizeof(GpuInfo) == 32);
@@ -173,9 +176,9 @@ struct Sender {
     offered = true;
   }
 
-  bool sendGpu(GpuInfo info, int fd) {
+  bool sendGpu(GpuInfo info, int fd, uint32_t width = 1920, uint32_t height = 1080) {
     if (!enabled.load(std::memory_order_acquire) || peer.value < 0 ||
-        !info.valid() || fd < 0 || gpuPending[info.slot / 2].load() ||
+        !info.valid(width, height) || fd < 0 || gpuPending[info.slot / 2].load() ||
         !sendHandle(peer.value, fd, &info, sizeof info)) return false;
     gpuPending[info.slot / 2].store(uint64_t(info.seq) + 1);
     return true;
@@ -307,7 +310,7 @@ struct Receiver {
   // The TCP header is sent after the local datagram. A missing datagram
   // means this stream is out of sync. Never wait for one on the UI thread.
   // Success transfers a single close-on-exec descriptor to the caller.
-  int receiveGpu(GpuInfo& info) {
+  int receiveGpu(GpuInfo& info, uint32_t width = 1920, uint32_t height = 1080) {
     if (!pixels || peer.value < 0 || !retainPeer) return -1;
     GpuInfo frame{};
     iovec iov{&frame, sizeof frame};
@@ -321,7 +324,7 @@ struct Receiver {
     if (n < 0) return -1;
     FD fd;
     fd.reset(singleHandle(msg));
-    if (n != ssize_t(sizeof frame) || fd.value < 0 || !frame.valid()) return -1;
+    if (n != ssize_t(sizeof frame) || fd.value < 0 || !frame.valid(width, height)) return -1;
     info = frame;
     return fd.take();
   }
