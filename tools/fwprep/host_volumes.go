@@ -66,7 +66,10 @@ func validateVolumeFile(data []byte, cli, installed bool) error {
 			symbols[sym.Name] = true
 		}
 	}
-	if !symbols["_main"] || symbols["_OBJC_CLASS_$_Opener"] == cli {
+	// Without a macOS SDK the viewer registers its class at run time, so only
+	// the method implementation has a symbol (guest/disk-opener/nosdk).
+	viewer := symbols["_OBJC_CLASS_$_Opener"] || symbols["_opener_open_files"]
+	if !symbols["_main"] || viewer == cli {
 		return errors.New("unexpected disk image helper role")
 	}
 	markers := []string{"/Library/Application Support/Apfelkern/DiskImages", ".request", ".reply"}

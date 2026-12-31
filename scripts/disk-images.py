@@ -39,6 +39,12 @@ def regular(fd, name):
         raise Problem("Choose a regular disk image.")
     return os.fdopen(f, 'rb', buffering=0)
 
+def refuse_alias(file):
+    # Finder keeps the .dmg suffix on an alias, so it reaches the viewer too.
+    head=os.pread(file.fileno(),12,0)
+    if head[:4]==b'book' and head[8:]==b'mark':
+        raise Problem("This is a shortcut to a disk image. Open the original DMG instead.")
+
 def unpack(file, scratch, tool):
     # The reader sees only the read-only input, its runtime, and a fresh
     # output tree. Keep the input pinned across lookup, hashing and unpack.
@@ -143,11 +149,12 @@ def arm_only(app):
     return False
 
 def open_image(root, state, tool, raw):
-    if not raw.startswith('/'+HOME+'/') or not raw.lower().endswith('.dmg') or any(ord(c)<32 for c in raw):
-        raise Problem("Save the DMG in your Mac home folder, then open it from Finder.")
+    if not raw.startswith(('/'+HOME+'/','/Applications/')) or not raw.lower().endswith('.dmg') or any(ord(c)<32 for c in raw):
+        raise Problem("Save the DMG in your Mac home or Applications folder, then open it from Finder.")
     path=PurePosixPath(raw[1:])
     if '..' in path.parts: raise Problem("Invalid disk image path.")
     with folder(root,str(path.parent)) as parent, regular(parent,path.name) as f:
+        refuse_alias(f)
         st=os.fstat(f.fileno())
         if st.st_size<512 or st.st_size>8*GB: raise Problem("The image is incomplete or larger than 8 GiB.")
         f.seek(-512,2)
@@ -310,14 +317,15 @@ class ImageVolumes:
         if not isinstance(label,str) or not label or label[0]=='.' or label!=label.strip():return False
         return not re.search(r'[/:\\\x00-\x1f\x7f]',label) and len(os.fsencode(label))<=120 and not label.endswith(('.app','.pkg'))
     def attach(self,raw,wanted='',hidden=False):
-        if not raw.startswith(('/'+HOME+'/','/private/tmp/','/private/var/folders/')) or not raw.lower().endswith('.dmg'):
-            raise Problem('Use a DMG in your Mac home or temporary folder.')
+        if not raw.startswith(('/'+HOME+'/','/Applications/','/private/tmp/','/private/var/folders/')) or not raw.lower().endswith('.dmg'):
+            raise Problem('Use a DMG in your Mac home, Applications or temporary folder.')
         if any(ord(c)<32 for c in raw) or any(x in ('','.','..') for x in raw[1:].split('/')):
             raise Problem('Invalid image path.')
         if wanted and (not wanted.startswith('/Volumes/') or not self.safe_label(wanted[9:])):
             raise Problem('Choose a new mount point directly inside /Volumes.')
         path=PurePosixPath(raw[1:])
         with folder(self.root,str(path.parent)) as parent,regular(parent,path.name) as f:
+            refuse_alias(f)
             st=os.fstat(f.fileno())
             if not 512<=st.st_size<=8*GB:raise Problem('The image is incomplete or larger than 8 GiB.')
             ident=(st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns)
