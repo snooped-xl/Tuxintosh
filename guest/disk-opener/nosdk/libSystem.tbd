@@ -1,0 +1,17 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libSystem.B.dylib'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [
+      ___error, ___stderrp, ___stdoutp, __NSConcreteGlobalBlock,
+      _arc4random_buf, _close, _dprintf, _fflush, _fprintf, _fstat$INODE64,
+      _fwrite, _lstat$INODE64, _memchr, _memcpy, _memset, _open, _openat,
+      _printf, _read, _renameat, _snprintf, _statfs$INODE64, _strcmp,
+      _strlen, _strncmp, _strspn, _unlinkat, _usleep, _write,
+      _dispatch_async, __dispatch_main_q, dyld_stub_binder
+    ]
+...

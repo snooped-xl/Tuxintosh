@@ -1,0 +1,15 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [
+      _CFRelease, _CFAbsoluteTimeGetCurrent,
+      _CFRunLoopGetCurrent, _CFRunLoopAddTimer,
+      _CFRunLoopTimerCreate, _CFRunLoopTimerInvalidate,
+      _kCFRunLoopCommonModes
+    ]
+...

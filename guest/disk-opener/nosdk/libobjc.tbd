@@ -1,0 +1,15 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/usr/lib/libobjc.A.dylib'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [
+      _objc_getClass, _sel_registerName, _objc_msgSend,
+      _objc_autoreleasePoolPush, _objc_autoreleasePoolPop,
+      _objc_allocateClassPair, _objc_registerClassPair, _class_addMethod,
+      _objc_retain, _objc_release
+    ]
+...

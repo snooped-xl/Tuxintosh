@@ -1,0 +1,14 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/CoreServices.framework/Versions/A/CoreServices'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [
+      _LSRegisterURL,
+      _LSCopyDefaultRoleHandlerForContentType,
+      _LSSetDefaultRoleHandlerForContentType
+    ]
+...

@@ -420,6 +420,35 @@ static void start_linux_apps(void) {
   _exit(127);
 }
 
+// Tuxintosh: register Tuxintosh Disk Image Opener as the default .dmg viewer
+// when installed so double-clicking any .dmg in Finder works immediately
+// instead of failing with macOS DiskImageMounter error 153.
+// Only retries if LaunchServices itself has not initialized yet (exit 3 or 4,
+// before LSSetDefaultRoleHandlerForContentType is called); once requested
+// (exit 0 or 7), stop immediately so macOS never opens duplicate prompts.
+static void register_disk_opener(void) {
+  static const char opener[] =
+      "/Applications/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener";
+  int pid = fork();
+  if (pid != 0) return;
+  sleep(3);
+  for (int attempt = 0; attempt < 3; ++attempt) {
+    if (attempt > 0) sleep(5);
+    int child = fork();
+    if (child == 0) {
+      char* const args[] = {(char*)opener, "--register", (char*)0};
+      execv(opener, args);
+      _exit(127);
+    }
+    int status = 0;
+    if (child < 0 || waitpid(child, &status, 0) != child) _exit(0);
+    int code = (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : -1;
+    // Retry ONLY if LSRegisterURL failed (3) or UTType was not ready yet (4).
+    if (code != 3 && code != 4) _exit(0);
+  }
+  _exit(0);
+}
+
 // Tuxintosh: a missing private sysctl means an older kernel or a boot
 // without a scratch directory. Leave the login unchanged in either case.
 static int host_halt_requested(void) {
@@ -586,6 +615,7 @@ int main(int argc, char** argv) {
   else kickstart(uid, "com.apple.SystemUIServer.agent");
   // Tuxintosh: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();
+  register_disk_opener();
   // Tuxintosh: the Intel setup removes launch triggers. Bring up the two
   // catalogue services after Finder so that the first App Store request
   // has a live XPC endpoint. No sign-in or Store transaction is performed.

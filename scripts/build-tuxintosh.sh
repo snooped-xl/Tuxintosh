@@ -14,6 +14,11 @@ scripts/build-kernel.sh
 scripts/build-fwprep.sh
 scripts/build-session.sh
 scripts/build-audio.sh
+if [ -n "${SDKROOT:-}" ] && [ -r "$SDKROOT/usr/lib/libSystem.tbd" ]; then
+  guest/disk-opener/build.sh
+else
+  guest/disk-opener/build-nosdk.sh
+fi
 mkdir -p graphics/{bin,lib} build/runtime/bin build/runtime/kernel build/metal/{bin,lib,kernel}
 graphics/build-lib.sh
 graphics/linux-host/build.sh

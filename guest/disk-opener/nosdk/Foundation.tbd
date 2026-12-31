@@ -1,0 +1,10 @@
+--- !tapi-tbd
+# SPDX-License-Identifier: GPL-3.0-or-later
+tbd-version:     4
+targets:         [ x86_64-macos ]
+install-name:    '/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation'
+current-version: 1
+exports:
+  - targets:     [ x86_64-macos ]
+    symbols:     [ _NSHomeDirectory, _OBJC_CLASS_$_NSFileManager ]
+...
