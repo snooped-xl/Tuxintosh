@@ -1197,6 +1197,12 @@ def main():
     parser.add_argument('--scan-seconds',type=int,default=600)
     args=parser.parse_args()
     os.umask(0o077)
+    # Keep background indexing below interactive display/audio threads.
+    with contextlib.suppress(OSError):
+        os.setpriority(os.PRIO_PROCESS, 0, 5)
+    with contextlib.suppress(OSError, AttributeError):
+        import ctypes
+        ctypes.CDLL('libc.so.6').syscall(251, 1, 0, (2 << 13) | 6)
     stop=threading.Event()
     for signum in (signal.SIGINT,signal.SIGTERM):
         signal.signal(signum,lambda *_:stop.set())

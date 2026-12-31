@@ -22,8 +22,36 @@ PY = '/usr/bin/python3'
 STATE = HOME / '.local/state/tuxintosh-session'
 READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CURRENT_DESKTOP', 'HYPRLAND_CMD')
 EVENTS = ('session', 'emergency', 'ready', 'outputs',
-          'mic-mute', 'touchpad-toggle', 'touchpad-off', 'touchpad-on')
+          'mic-mute', 'volume-mute', 'volume-up', 'volume-down',
+          'brightness-up', 'brightness-down',
+          'touchpad-toggle', 'touchpad-off', 'touchpad-on')
 STABLE = 120
+
+
+def normalize_priority():
+    """Reset degraded CPU nice and IDLE I/O class inherited from display managers.
+
+    Policy daemons such as ananicy-cpp assign display managers (plasmalogin,
+    sddm, gdm, lightdm, greetd) to low-priority Launcher/BG_CPUIO profiles
+    (e.g. nice +16 and IOPRIO_CLASS_IDLE). Because a standalone session is
+    spawned directly by the display manager instead of systemd --user, the
+    entire compositor, GPU server, and audio stack would otherwise inherit
+    background CPU/IO starvation.
+    """
+    with contextlib.suppress(OSError):
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    with contextlib.suppress(OSError, AttributeError):
+        import ctypes
+        libc = ctypes.CDLL('libc.so.6')
+        # Linux x86_64 SYS_ioprio_get=252, SYS_ioprio_set=251, IOPRIO_WHO_PROCESS=1
+        current = libc.syscall(252, 1, 0)
+        if current >= 0:
+            cls = current >> 13
+            data = current & 0x1fff
+            if cls == 3 or (cls == 2 and data > 4):
+                # IOPRIO_CLASS_BE=2, normal priority=4
+                libc.syscall(251, 1, 0, (2 << 13) | 4)
 
 
 def record(text):
@@ -473,6 +501,7 @@ def main():
     # display into systemd --user or the user's normal desktop bus.
     if not configuration():
         return 78
+    normalize_priority()
     if sys.argv[1] == 'login':
         env = dict(os.environ, TUX_PRIVATE_BUS='1', XDG_SESSION_DESKTOP='Tuxintosh',
                  XDG_CURRENT_DESKTOP='Hyprland', XDG_SESSION_TYPE='wayland')
@@ -542,7 +571,9 @@ def main():
                             ).start()
                     elif mgr and k == 'outputs':
                         layout.restore()
-                    elif mgr and k in ('mic-mute', 'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
+                    elif mgr and k in ('mic-mute', 'volume-mute', 'volume-up', 'volume-down',
+                                       'brightness-up', 'brightness-down',
+                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
                         dev_mod = HERE / 'device_state.py'
                         if dev_mod.is_file():
                             dev_api = runpy.run_path(str(dev_mod))
@@ -550,6 +581,17 @@ def main():
                             if k == 'mic-mute':
                                 muted = dev_api['toggle_mic_mute'](sp, mgr.env)
                                 record('Mic ' + ('muted' if muted else 'unmuted'))
+                            elif k == 'volume-mute':
+                                muted = dev_api['toggle_speaker_mute'](sp, mgr.env)
+                                record('Speaker ' + ('muted' if muted else 'unmuted'))
+                            elif k == 'volume-up':
+                                dev_api['adjust_volume'](5, mgr.env)
+                            elif k == 'volume-down':
+                                dev_api['adjust_volume'](-5, mgr.env)
+                            elif k == 'brightness-up':
+                                dev_api['adjust_brightness'](5, mgr.env)
+                            elif k == 'brightness-down':
+                                dev_api['adjust_brightness'](-5, mgr.env)
                             elif k == 'touchpad-toggle':
                                 off = dev_api['toggle_touchpad'](sp, mgr.env)
                                 record('Touchpad ' + ('disabled' if off else 'enabled'))

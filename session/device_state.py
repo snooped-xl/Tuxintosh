@@ -24,10 +24,9 @@ def load_state(path=None):
         if not isinstance(raw, dict):
             return {}
         out = {}
-        if isinstance(raw.get("mic_muted"), bool):
-            out["mic_muted"] = raw["mic_muted"]
-        if isinstance(raw.get("touchpad_disabled"), bool):
-            out["touchpad_disabled"] = raw["touchpad_disabled"]
+        for key in ("mic_muted", "speaker_muted", "touchpad_disabled"):
+            if isinstance(raw.get(key), bool):
+                out[key] = raw[key]
         return out
     except (OSError, ValueError):
         return {}
@@ -36,10 +35,9 @@ def load_state(path=None):
 def save_state(state, path=None):
     path = Path(path or state_path())
     clean = {}
-    if isinstance(state.get("mic_muted"), bool):
-        clean["mic_muted"] = state["mic_muted"]
-    if isinstance(state.get("touchpad_disabled"), bool):
-        clean["touchpad_disabled"] = state["touchpad_disabled"]
+    for key in ("mic_muted", "speaker_muted", "touchpad_disabled"):
+        if isinstance(state.get(key), bool):
+            clean[key] = state[key]
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".device-state-", dir=path.parent)
     tmp = Path(tmp)
@@ -75,6 +73,14 @@ def _run(argv, env=None, timeout=2.0):
         return -1, ""
 
 
+def _hyprctl_prefix(env=None):
+    source = os.environ if env is None else env
+    sig = source.get("HYPRLAND_INSTANCE_SIGNATURE", "")
+    if sig and "\0" not in sig:
+        return ["hyprctl", "-i", sig]
+    return ["hyprctl"]
+
+
 def read_mic_muted(env=None):
     rc, out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], env=env)
     if rc != 0 or not out.strip():
@@ -99,8 +105,44 @@ def toggle_mic_mute(path=None, env=None):
     return state["mic_muted"]
 
 
+def read_speaker_muted(env=None):
+    rc, out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], env=env)
+    if rc != 0 or not out.strip():
+        return None
+    return "[MUTED]" in out
+
+
+def apply_speaker_muted(muted, env=None):
+    rc, _ = _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1" if muted else "0"], env=env)
+    return rc == 0
+
+
+def toggle_speaker_mute(path=None, env=None):
+    state = load_state(path)
+    rc, _ = _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "toggle"], env=env)
+    muted = read_speaker_muted(env=env) if rc == 0 else None
+    if muted is None:
+        muted = not state.get("speaker_muted", False)
+        apply_speaker_muted(muted, env=env)
+    state["speaker_muted"] = bool(muted)
+    save_state(state, path)
+    return state["speaker_muted"]
+
+
+def adjust_volume(delta, env=None):
+    step = f"{abs(int(delta))}%{'+' if delta >= 0 else '-'}"
+    rc, _ = _run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", step], env=env)
+    return rc == 0
+
+
+def adjust_brightness(delta, env=None):
+    step = f"{abs(int(delta))}%{'+' if delta >= 0 else '-'}"
+    rc, _ = _run(["brightnessctl", "set", step], env=env)
+    return rc == 0
+
+
 def discover_touchpads(env=None):
-    rc, out = _run(["hyprctl", "-j", "devices"], env=env)
+    rc, out = _run([*_hyprctl_prefix(env), "-j", "devices"], env=env)
     if rc != 0 or not out.strip():
         return []
     try:
@@ -126,10 +168,20 @@ def apply_touchpad_disabled(disabled, env=None):
     if not devices:
         return False
     val = "false" if disabled else "true"
+    prefix = _hyprctl_prefix(env)
     applied = False
     for name in devices:
-        rc, _ = _run(["hyprctl", "keyword", f"device[{name}]:enabled", val], env=env)
-        if rc == 0:
+        if any(ch in name for ch in ("\n", "\r", "\0")):
+            continue
+        # Hyprland >= 0.57 Lua config uses `hyprctl eval hl.device(...)`; fall back
+        # to legacy `hyprctl keyword device[...]:enabled` on older Hyprland builds.
+        lua = f"hl.device({{name={json.dumps(name)}, enabled={val}}})"
+        rc, out = _run([*prefix, "eval", lua], env=env)
+        if rc == 0 and out.strip() == "ok":
+            applied = True
+            continue
+        rc, out = _run([*prefix, "keyword", f"device[{name}]:enabled", val], env=env)
+        if rc == 0 and out.strip() == "ok":
             applied = True
     return applied
 
@@ -153,13 +205,16 @@ def restore_state(path=None, env=None, retries=5, delay=0.5):
     if not state:
         return state
     need_mic = "mic_muted" in state
+    need_spk = "speaker_muted" in state
     need_tp = "touchpad_disabled" in state
     for attempt in range(max(1, retries)):
         if need_mic and apply_mic_muted(state["mic_muted"], env=env):
             need_mic = False
+        if need_spk and apply_speaker_muted(state["speaker_muted"], env=env):
+            need_spk = False
         if need_tp and apply_touchpad_disabled(state["touchpad_disabled"], env=env):
             need_tp = False
-        if not need_mic and not need_tp:
+        if not need_mic and not need_spk and not need_tp:
             break
         if attempt + 1 < retries:
             time.sleep(delay)

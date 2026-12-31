@@ -7,6 +7,9 @@ sync   scan XDG desktop entries, maintain /Applications bundles, register apps
 serve  run per-application Wayland/GPU portals for requests from SurfaceHost.
 """
 import argparse
+import contextlib
+import ctypes
+import resource
 import runpy
 import copy
 import hashlib
@@ -396,7 +399,34 @@ def place_app(client, high):
     return False
 
 
+def _apply_priority(nice_target, io_level):
+    """Apply best-effort CPU nice (clamped to RLIMIT_NICE) and BE I/O priority."""
+    with contextlib.suppress(OSError, ValueError):
+        target = int(nice_target)
+        if target < 0:
+            soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+            min_nice = 20 - soft if soft > 0 else 0
+            target = max(target, min_nice)
+        os.setpriority(os.PRIO_PROCESS, 0, target)
+    with contextlib.suppress(OSError, AttributeError):
+        libc = ctypes.CDLL("libc.so.6")
+        # Linux x86_64 SYS_ioprio_set=251, IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_BE=2
+        libc.syscall(251, 1, 0, (2 << 13) | max(0, min(7, int(io_level))))
+
+
+def _priority_preexec(nice_target, io_level, chained=None):
+    def _setup():
+        _apply_priority(nice_target, io_level)
+        if chained is not None:
+            chained()
+    return _setup
+
+
 def spawn_client(cmd, high, **options):
+    # Reset user apps to normal priority (nice 0, BE/4) so they neither
+    # starve latency-critical portal/GPU daemons nor inherit degraded DM nice.
+    options = dict(options)
+    options["preexec_fn"] = _priority_preexec(0, 4, options.get("preexec_fn"))
     # File-descriptor launches keep their original executable and descriptor
     # contract. Flatpak manages its own scopes. Never launch a client twice.
     if not high or "pass_fds" in options or "executable" in options:
@@ -2520,7 +2550,8 @@ class Manager:
             broker = subprocess.Popen(
                 [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
                 stdout=broker_log, stderr=subprocess.STDOUT, env=comp_env,
-                cwd=str(self.package), start_new_session=True, close_fds=True)
+                cwd=str(self.package), start_new_session=True, close_fds=True,
+                preexec_fn=_priority_preexec(-4, 1))
         except OSError as exc:
             broker_log.close(); display_log.close()
             self._fail(inst, f"Could not start the GPU portal service: {exc}")
@@ -2558,7 +2589,8 @@ class Manager:
                 [str(PORTAL / "tuxintosh-wayland"), str(portal)], stdin=subprocess.DEVNULL,
                 stdout=display_log, stderr=subprocess.STDOUT, env=display_env,
                 pass_fds=(pacing.fileno(),) if pacing else (),
-                cwd=str(self.package), start_new_session=True, close_fds=True)
+                cwd=str(self.package), start_new_session=True, close_fds=True,
+                preexec_fn=_priority_preexec(-4, 1))
         except OSError as exc:
             display_log.close()
             self._fail(inst, f"Could not start the Wayland display: {exc}")
