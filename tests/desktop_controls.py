@@ -39,7 +39,7 @@ class Message(c.Structure):
 
 def run(exe, finish):
     check_private_display()
-    for name in ("TUX_SESSION_DIR", "TUX_ABSOLUTE_MOUSE"):
+    for name in ("TUX_SESSION_DIR", "TUX_ABSOLUTE_MOUSE", "TUX_RAW_MOUSE", "TUX_HOST_CURSOR", "TUX_DUAL_DISPLAY", "TUX_BRIDGE_DIR"):
         os.environ.pop(name, None)
     supports = finish == "R"
     x = c.CDLL("libX11.so.6")
@@ -60,6 +60,20 @@ def run(exe, finish):
             assert code
             test.XTestFakeKeyEvent(d, code, b, 0)
             sync()
+
+    def cursor_image():
+        class Cursor(c.Structure):
+            _fields_ = [(name, c.c_ushort) for name in ("x", "y", "width", "height", "hot_x", "hot_y")]
+
+        fixes = c.CDLL("libXfixes.so.3")
+        fixes.XFixesGetCursorImage.restype = c.POINTER(Cursor)
+        image = fixes.XFixesGetCursorImage(d)
+        assert image
+        try:
+            cur = image.contents
+            return cur.width, cur.height, cur.hot_x, cur.hot_y
+        finally:
+            x.XFree(image)
 
     def grabbed():
         kb = x.XGrabKeyboard(d, root, 0, 1, 1, 0)
@@ -93,6 +107,9 @@ def run(exe, finish):
         env = dict(os.environ, HOME=name, XDG_CONFIG_HOME=str(tmp / "config"), XDG_CACHE_HOME=str(tmp / "cache"),
                    XDG_DATA_HOME=str(tmp / "data"), XDG_RUNTIME_DIR=name, TUXINTOSH_SOFTWARE="1",
                    QT_QPA_PLATFORM="xcb", QT_ACCESSIBILITY="0")
+        if supports:
+            os.mkfifo(tmp / "cursor", 0o600)
+            env["TUX_BRIDGE_DIR"] = name
         log = tmp / "output"
         with log.open("w") as stream, subprocess.Popen(args, cwd=tmp, env=env, stderr=stream) as app:
             try:
@@ -207,7 +224,12 @@ def run(exe, finish):
                             test.XTestFakeButtonEvent(d, 1, 0, 0)
                             sync()
                             burst = mouse()
-                            assert burst == [(b"IDRM",0,0,1)] + [(b"IDRM",3,-2,1)]*8 + [(b"IDRM",0,0,0)], burst
+                            # XI2 may combine consecutive moves, never across a button change.
+                            assert burst[0] == (b"IDRM",0,0,1) and burst[-1] == (b"IDRM",0,0,0), burst
+                            moves = burst[1:-1]
+                            assert all(k == b"IDRM" and b == 1 and dx > 0 and 2*dx == -3*dy
+                                       for k,dx,dy,b in moves), burst
+                            assert sum(dx for _,dx,_,_ in moves) == 24, burst
                         print("PASS 8 rapid drags with no event reordering")
                         button(1, 1, 1)
                         motion(2400,0,1)
@@ -232,6 +254,39 @@ def run(exe, finish):
                         assert after and all(k == b"IDPR" for k,*_ in after), after
                         key("F6")
                         motion(9,5,0)
+                        # Only a valid shape confirms that the guest hid its cursor.
+                        fd = os.open(tmp / "cursor", os.O_NONBLOCK | os.O_WRONLY)
+                        with os.fdopen(fd, "wb", buffering=0) as pipe:
+                            packet = struct.pack("<4sBBBB", b"CUR1", 14, 20, 3, 3) + struct.pack("<I", 0xff202122)*961
+                            assert pipe.write(packet) == len(packet)
+                            sync()
+                            test.XTestFakeMotionEvent(d, 0, 640, 400, 0)
+                            sync()
+                            shape = cursor_image()
+                            assert shape == (14, 20, 3, 3), shape
+                            test.XTestFakeButtonEvent(d, 1, 1, 0)
+                            sync()
+                            test.XTestFakeMotionEvent(d, 0, 960, 400, 0)
+                            sync()
+                            test.XTestFakeButtonEvent(d, 1, 0, 0)
+                            sync()
+                            drag = mouse()
+                            assert drag == [(b"IDPR", .5, .5, 0), (b"IDPR", .5, .5, 1),
+                                            (b"IDPR", .75, .5, 1), (b"IDPR", .75, .5, 0)], drag
+                        sync()
+                        motion(11, 7, 0)
+                        # The bridge can briefly disconnect while macOS finishes logging in.
+                        time.sleep(.2)
+                        fd = os.open(tmp / "cursor", os.O_NONBLOCK | os.O_WRONLY)
+                        with os.fdopen(fd, "wb", buffering=0) as pipe:
+                            large = struct.pack("<4sBBBB", b"CUR1", 22, 31, 4, 4) + packet[8:]
+                            assert pipe.write(large) == len(large)
+                            sync()
+                            shape = cursor_image()
+                            assert shape == (22, 31, 4, 4), shape
+                        sync()
+                        motion(2, 1, 0)
+                        print("PASS native cursor handoff, absolute drag, fallback and larger cursor after reconnect", flush=True)
                     else:
                         test.XTestFakeMotionEvent(d, 0, 444, 375, 0)
                         test.XTestFakeButtonEvent(d, 1, 1, 0)

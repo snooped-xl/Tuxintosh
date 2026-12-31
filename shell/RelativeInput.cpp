@@ -33,6 +33,7 @@ RelativeInput::RelativeInput(std::function<bool()> allow, std::function<void()> 
   connect(n,&QSocketNotifier::activated,this,[this]{incoming();});
 }
 RelativeInput::~RelativeInput(){
+  lockChanged = {};
   cancel();
   if (fd_>=0) close(fd_);
   if (!me_.isEmpty()) unlink(me_);
@@ -44,22 +45,28 @@ void RelativeInput::send(const QByteArray& message) {
   sendto(fd_,message,message.size(),MSG_DONTWAIT|MSG_NOSIGNAL,reinterpret_cast<sockaddr*>(&a),sizeof a);
 }
 void RelativeInput::dropPeer() {
-  if (!peer_.isEmpty()) send("CANCEL "+surface_);
+  if (peer_.isEmpty()) return;
+  send("CANCEL "+surface_);
   peer_.clear(); surface_.clear();
   axes_.clear();
-  if (!guest_) cancel();
+  if (!guest_) stopGuest();
+  if (lockChanged) lockChanged();
 }
-void RelativeInput::cancel() {
+void RelativeInput::stopGuest() {
+  // A Linux surface can still own the XI2 subscription.
   guest_ = {};
   button_ = {};
   hostMotion_ = false;
   buttonMap_.clear();
+  if (!peer_.isEmpty()) return;
   axes_.clear();
   timer_.stop();
   if (events_) {events_->setEnabled(false);events_->deleteLater();events_=nullptr;}
   if (x_) {xcb_disconnect(x_);x_=nullptr;}
-  if (!peer_.isEmpty()) send("CANCEL "+surface_);
-  peer_.clear(); surface_.clear();
+}
+void RelativeInput::cancel() {
+  stopGuest();
+  dropPeer();
 }
 bool RelativeInput::startGuest(std::function<void(double, double)> callback,
                                std::function<void(uint32_t, bool)> button, bool hostMotion) {
@@ -125,11 +132,13 @@ void RelativeInput::incoming() {
     if (parts[0]=="UNLOCK") {
       if (peer==peer_ && surface_==parts[2]) dropPeer();
     } else if (parts[0]=="LOCK" && allowed_()) {
+      const bool changed = !locked() || peer_!=peer || surface_!=parts[2];
       if (peer_!=peer || surface_!=parts[2]) {
         dropPeer(); peer_=peer; surface_=parts[2];
         if (!x_ && !begin()) {cancel();continue;}
       }
       age_.start();
+      if (changed && lockChanged) lockChanged();
       send("ACTIVE "+surface_);
     }
   }

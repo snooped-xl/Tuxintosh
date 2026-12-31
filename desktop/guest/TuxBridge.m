@@ -244,6 +244,7 @@ static BOOL publishPending(int d,NSPasteboard *board,NSInteger expected,uint64_t
     }
     return YES;
 }
+#include "Cursor.inc"
 #include "Sound.inc"
 #include "Playback.inc"
 #include "Tray.inc"
@@ -268,13 +269,36 @@ int main(int argc,char **argv) {
             if(fifo>=0)close(fifo);
             fifo=-1;
         }
+        TXCursorBridge cursor=txOpenCursor(d);
+        BOOL cursorEnabled=cursor.fd>=0;
+        uint64_t retryCursor=0;
         NSPasteboard *board=nil;
         NSInteger seen=-1;
         unsigned pending=0;
         uint64_t last=0;
-        struct pollfd poller={.fd=fifo,.events=POLLIN};
+        struct pollfd pollers[2]={{.fd=fifo,.events=POLLIN},{.fd=-1}};
         for(;;)@autoreleasepool {
-            if(poll(&poller,1,65)>0 && (poller.revents&POLLIN)){
+            // WindowServer can temporarily reject background cursor control
+            // during login. Retry only if a panel opted in at startup.
+            if(cursorEnabled && cursor.fd<0){
+                if(!retryCursor)retryCursor=txNow()+1000000;
+                else if(txNow()>=retryCursor){
+                    cursor=txOpenCursor(d);
+                    retryCursor=0;
+                }
+            }
+            // Preserve clipboard polling cadence while sampling cursor shape.
+            int slices=cursor.fd>=0 ? 4 : 1;
+            int ready=0;
+            for(int i=0;i<slices;++i){
+                txUpdateCursor(&cursor);
+                pollers[1].fd=cursor.fd;
+                ready=poll(pollers,cursor.fd>=0 ? 2 : 1,65/slices);
+                if(ready!=0)break;
+            }
+            if(ready>0 && cursor.fd>=0 && (pollers[1].revents&(POLLERR|POLLHUP|POLLNVAL)))
+                txEndCursor(&cursor);
+            if(ready>0 && (pollers[0].revents&POLLIN)){
                 char key[2];
                 for(int i=0;i<8 && read(fifo,key,2)==2;i++)capture(key);
             }
@@ -297,6 +321,7 @@ int main(int argc,char **argv) {
                 (void)exception;board=nil;pending=0;usleep(100000);
             }
         }
+        txEndCursor(&cursor);
         if(fifo>=0)close(fifo);
         txFinishMenu();
         close(d);

@@ -7,7 +7,9 @@
 #include "PanelTiming.h"
 #include "RelativeInput.h"
 #include <QAbstractNativeEventFilter>
+#include <QCursor>
 #include <QElapsedTimer>
+#include <optional>
 #include <QImage>
 #include <QPointer>
 #include <memory>
@@ -63,7 +65,9 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
  private:
   QRectF pictureRect() const;
   void refreshHostCursor();
-  void setHostCursorHidden(bool hidden);
+  void watchCursor();
+  void applyCursor();
+  void setOverGuest(bool on);
   void pointer(QMouseEvent* event);
   void wheel(float x, float y);
   void key(QKeyEvent* event, bool down);
@@ -113,7 +117,8 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   quint32 pointerButtons_ = 0;
   bool f6Down_ = false;
   bool f5Down_ = false;
-  bool hostCursorHidden_ = false;
+  bool overGuest_ = false;
+  std::optional<QCursor> guestCursor_;
   PanelTiming timing_;
   QElapsedTimer clock_;
   qint64 sampleNs_ = 0, lastPresentNs_ = -1, intervalNs_ = 0;

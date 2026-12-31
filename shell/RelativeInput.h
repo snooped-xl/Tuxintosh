@@ -15,8 +15,10 @@ class RelativeInput : public QObject {
   bool startGuest(std::function<void(double, double)> callback,
                   std::function<void(uint32_t, bool)> button, bool hostMotion = false);
   bool guestActive() const { return x_ && bool(guest_); }
+  void stopGuest();
   bool locked() const { return x_ && allowed_() && !peer_.isEmpty() && age_.elapsed()<750; }
   void cancel();
+  std::function<void()> lockChanged;
  private:
   bool begin();
   void incoming();

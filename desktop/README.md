@@ -64,7 +64,8 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_DESKTOP=0` | Skip the host Linux app bridge and projection. Previously registered wrappers may still appear. |
 | `TUX_XWAYLAND=0` | Skip the per-app X11 helper. |
 | `TUX_DIRECT=0` | Disable the direct GPU transfer path for troubleshooting. |
-| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during capture if an app has trouble with relative input. |
+| `TUX_HOST_CURSOR=0` | Let macOS draw the pointer and use relative motion during capture. Use this for native Mac games that hide or recenter the cursor. |
+| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute positioning and let macOS draw the pointer. |
 | `TUX_RAW_MOUSE=1` | Use raw mouse counts during capture instead of Linux pointer speed. Locked Linux windows already receive raw input. |
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "PanelView.h"
+#include "CursorWire.h"
+#include <limits.h>
 
 #include <QApplication>
 #include <QCursor>
@@ -15,6 +17,7 @@
 #include <QFontDatabase>
 #include <QLabel>
 #include <QMimeData>
+#include <QSocketNotifier>
 #include <QUrl>
 #include <QWheelEvent>
 #include <QWindow>
@@ -223,6 +226,10 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
           if (peer_ && peer_->capture_.active()) peer_->releaseInput();
           else releaseInput();
         });
+    relative_->lockChanged = [view = QPointer<PanelView>(this)] {
+      if (view && view->guestCursor_) view->applyCursor();
+    };
+    watchCursor();
   }
   setAcceptDrops(true);
   captureTimer_.setSingleShot(true);
@@ -483,7 +490,7 @@ void PanelView::clear() {
   releaseInput();
   if (gpu_) gpu_->hide();
   image_ = QImage();
-  setHostCursorHidden(false);
+  setOverGuest(false);
   painted_ = presented_ = delivered_;
   lastPresentNs_ = -1;
   positionOverlay();
@@ -496,13 +503,64 @@ QRectF PanelView::pictureRect() const {
   return QRectF(QPointF((width() - s.width()) / 2, (height() - s.height()) / 2), s);
 }
 
-// The guest draws its own cursor. Set only this widget's cursor so host
-// controls, other windows and monitors always keep their native pointer.
-void PanelView::setHostCursorHidden(bool hidden) {
-  if (hostCursorHidden_ == hidden) return;
-  hostCursorHidden_ = hidden;
-  if (hidden) setCursor(Qt::BlankCursor);
-  else unsetCursor();
+// The guest bridge opens its end only when a compatible reader exists.
+// Until it confirms that the software cursor is hidden, retain XI2 input
+// and the cursor in the panel image.
+void PanelView::watchCursor() {
+  const QByteArray dir = qgetenv("TUX_BRIDGE_DIR");
+  if (!dir.startsWith('/') || qgetenv("TUX_HOST_CURSOR") == "0" ||
+      qEnvironmentVariableIntValue("TUX_DUAL_DISPLAY") ||
+      qEnvironmentVariableIntValue("TUX_RAW_MOUSE") ||
+      qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) return;
+  const int fd = open((dir + "/cursor").constData(), O_RDONLY | O_CLOEXEC | O_NONBLOCK | O_NOFOLLOW);
+  if (fd < 0) return;
+  struct stat st{};
+  if (fstat(fd, &st) || !S_ISFIFO(st.st_mode) || st.st_uid != geteuid() ||
+      st.st_nlink != 1 || (st.st_mode & 0777) != 0600) {
+    ::close(fd);
+    return;
+  }
+  static_assert(sizeof(TXCursor) <= PIPE_BUF);
+  auto* notify = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+  connect(notify, &QObject::destroyed, [fd] { ::close(fd); });
+  connect(notify, &QSocketNotifier::activated, this, [this, notify, fd] {
+    TXCursor packet{};
+    const auto n = ::read(fd, &packet, sizeof packet);
+    if (n < 0 && (errno == EINTR || errno == EAGAIN)) return;
+    if (n != sizeof packet || packet.magic != TXCursorMagic ||
+        packet.width > TXCursorSide || packet.height > TXCursorSide ||
+        packet.hotX >= packet.width || packet.hotY >= packet.height) {
+      notify->setEnabled(false);
+      notify->deleteLater();
+      guestCursor_.reset();
+      applyCursor();
+      startRelative();
+      // Reopen after EOF so a restarted bridge can hand off again.
+      if (n == 0) QTimer::singleShot(100, this, &PanelView::watchCursor);
+      return;
+    }
+    const QImage image(reinterpret_cast<const uchar*>(packet.pixels), packet.width, packet.height,
+                       TXCursorSide * 4, QImage::Format_ARGB32_Premultiplied);
+    const bool first = !guestCursor_;
+    guestCursor_.emplace(QPixmap::fromImage(image.copy()), packet.hotX, packet.hotY);
+    if (first) {
+      relative_->stopGuest();
+      qInfo("Tuxintosh native host cursor active");
+    }
+    applyCursor();
+  });
+}
+
+void PanelView::applyCursor() {
+  if (!overGuest_) unsetCursor();
+  else if (guestCursor_ && !relative_->locked()) setCursor(*guestCursor_);
+  else setCursor(Qt::BlankCursor);
+}
+
+void PanelView::setOverGuest(bool on) {
+  if (overGuest_ == on) return;
+  overGuest_ = on;
+  applyCursor();
 }
 
 bool PanelView::desktopActive() const {
@@ -514,7 +572,7 @@ bool PanelView::captureAllowed() const {
 }
 
 void PanelView::refreshHostCursor() {
-  setHostCursorHidden(on_ && !image_.isNull() && isVisible() && desktopActive() &&
+  setOverGuest(on_ && !image_.isNull() && isVisible() && desktopActive() &&
                       (capture_.active() || pictureRect().contains(mapFromGlobal(QCursor::pos()))));
 }
 
@@ -542,7 +600,7 @@ bool PanelView::event(QEvent* e) {
       releaseInput();
       [[fallthrough]];
     case QEvent::Leave:
-      setHostCursorHidden(capture_.active());
+      setOverGuest(capture_.active());
       break;
     default:
       break;
@@ -611,7 +669,7 @@ void PanelView::pointer(QMouseEvent* e) {
       on = true;
     }
   }
-  setHostCursorHidden(on && on_ && desktopActive());
+  setOverGuest(on && on_ && desktopActive());
   if (!on && !(inside_ && (buttons || pointerButtons_))) {
     inside_ = false;
     return;
@@ -873,7 +931,7 @@ void PanelView::acquireInput() {
     }
   }
   QCoreApplication::instance()->installNativeEventFilter(this);
-  setHostCursorHidden(true);
+  setOverGuest(true);
   if (showGrabHint_) {
     showGrabHint_ = false;
     captureNotice(tr("macOS has control  ·  Hold F6 for 10 seconds to release"));
@@ -882,7 +940,7 @@ void PanelView::acquireInput() {
 
 void PanelView::startRelative() {
   // Negotiation can arrive after the first frame and auto-grab.
-  if (!capture_.active() || relative_->guestActive() || !link_->supportsRelative() ||
+  if (guestCursor_ || !capture_.active() || relative_->guestActive() || !link_->supportsRelative() ||
       qEnvironmentVariableIntValue("TUX_ABSOLUTE_MOUSE")) return;
   relative_->startGuest([this](double dx, double dy) {
     if (link_->useHostMotion()) {

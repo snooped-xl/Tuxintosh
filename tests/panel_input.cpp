@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Run with sh tests/panel_input.sh. The offscreen platform owns the simulated cursor.
+#include "CursorWire.h"
 #include "PanelLink.h"
 #include "PanelView.h"
 
@@ -80,6 +81,28 @@ struct Fixture {
 class PanelInputTest : public QObject {
   Q_OBJECT
  private slots:
+  void cursorPaddingPreservesPixelsAndClickPoint() {
+    TXCursor packet{};
+    uint32_t pixels[28 * 40]{};
+    pixels[2 * 28 + 2] = 0x01000000; // Faint shadow
+    pixels[5 * 28 + 5] = 0xff123456;
+    pixels[23 * 28 + 16] = 0xff000000;
+    QVERIFY(txPackCursor(&packet, pixels, 28, 40, 5, 5));
+    QCOMPARE(packet.width, 15);
+    QCOMPARE(packet.height, 22);
+    QCOMPARE(packet.hotX, 3);
+    QCOMPARE(packet.hotY, 3);
+    QCOMPARE(packet.pixels[0], 0x01000000u);
+    QCOMPARE(packet.pixels[3 * TXCursorSide + 3], 0xff123456u);
+    QCOMPARE(packet.pixels[21 * TXCursorSide + 14], 0xff000000u);
+    // The click point can be outside the artwork. Never crop it away.
+    QVERIFY(txPackCursor(&packet, pixels, 28, 40, 0, 0));
+    QCOMPARE(packet.hotX, 0);
+    QCOMPARE(packet.height, 24);
+    pixels[39 * 28] = 0xff000000;
+    QVERIFY(!txPackCursor(&packet, pixels, 28, 40, 5, 5));
+  }
+
   void dragBetweenDisplays() {
     Fixture f;
     QWidget second;
