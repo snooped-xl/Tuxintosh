@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/sha512"
 	"encoding/binary"
+	"flag"
 	"fmt"
 	"hash/fnv"
 	stdimage "image"
@@ -734,8 +735,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifid":                         true,
 	"com.apple.wifiFirmwareLoader":            true,
 	"com.apple.bluetoothd":                    true,
-	"com.apple.audiomxd":                      true,
-	"com.apple.AirPlayXPCHelper":              true,
 	"com.apple.CommCenter":                    true,
 	"com.apple.locationd":                     true,
 	"com.apple.cloudd":                        true,
@@ -896,8 +895,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":            true,
 	"com.apple.StatusKitAgent":                              true,
 	"com.apple.PowerUIAgent":                                true,
-	"com.apple.btsa":                                        true,
-	"com.apple.bluetoothUIServer":                           true,
 }
 
 func macJobProgram(job map[string]any) string {
@@ -1670,5 +1667,84 @@ func repairMacOSData(root string) error {
 			return err
 		}
 	}
+	return nil
+}
+
+// restoreMacWidgets restores the stock Apple com.apple.chronod agent definition from
+// launchd.plist.orig into an already-prepared Intel macOS root (upgrading roots created
+// before chronod was added to macCoreAgents without re-extracting the installer).
+func restoreMacWidgets(root string) error {
+	const key = "/System/Library/LaunchAgents/com.apple.chronod.plist"
+	cachePath := filepath.Join(root, "System/Library/xpc/launchd.plist")
+	origPath := cachePath + ".orig"
+	origRaw, err := os.ReadFile(origPath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", origPath, err)
+	}
+	var origDoc map[string]any
+	if _, err := plist.Unmarshal(origRaw, &origDoc); err != nil {
+		return fmt.Errorf("parse %s: %w", origPath, err)
+	}
+	origJobs, _ := origDoc["LaunchDaemons"].(map[string]any)
+	job, ok := origJobs[key].(map[string]any)
+	if !ok {
+		return fmt.Errorf("%s not found in %s", key, origPath)
+	}
+	prog := macJobProgram(job)
+	if prog == "" {
+		return fmt.Errorf("stock chronod job has no program path")
+	}
+	if _, err := os.Stat(filepath.Join(root, strings.TrimPrefix(prog, "/"))); err != nil {
+		return fmt.Errorf("chronod executable missing at %s: %w", prog, err)
+	}
+
+	curRaw, err := os.ReadFile(cachePath)
+	if err != nil {
+		return fmt.Errorf("read %s: %w", cachePath, err)
+	}
+	var curDoc map[string]any
+	if _, err := plist.Unmarshal(curRaw, &curDoc); err != nil {
+		return fmt.Errorf("parse %s: %w", cachePath, err)
+	}
+	curJobs, _ := curDoc["LaunchDaemons"].(map[string]any)
+	if curJobs == nil {
+		curJobs = map[string]any{}
+		curDoc["LaunchDaemons"] = curJobs
+	}
+	curJobs[key] = job
+	cacheOut, err := plist.Marshal(curDoc, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(cachePath, cacheOut); err != nil {
+		return err
+	}
+	_ = os.Chmod(cachePath, 0o444)
+
+	agentPath := filepath.Join(root, strings.TrimPrefix(key, "/"))
+	if err := os.MkdirAll(filepath.Dir(agentPath), 0o755); err != nil {
+		return err
+	}
+	agentOut, err := plist.Marshal(job, plist.BinaryFormat)
+	if err != nil {
+		return err
+	}
+	if err := writeFileAtomic(agentPath, agentOut); err != nil {
+		return err
+	}
+	_ = os.Chmod(agentPath, 0o644)
+	return nil
+}
+
+func widgetsCmd(args []string) error {
+	fs := flag.NewFlagSet("widgets", flag.ContinueOnError)
+	root := fs.String("root", "", "stopped Intel macOS root directory")
+	if err := fs.Parse(args); err != nil || *root == "" || fs.NArg() != 0 {
+		return fmt.Errorf("use widgets -root DIR")
+	}
+	if err := restoreMacWidgets(*root); err != nil {
+		return err
+	}
+	fmt.Println("Restored stock com.apple.chronod widget service.")
 	return nil
 }

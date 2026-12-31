@@ -69,6 +69,8 @@ func main() {
 		err = hostNameCmd(os.Args[2:])
 	case "host-session": // Tuxintosh: update only an existing Intel login helper
 		err = hostSessionCmd(os.Args[2:])
+	case "widgets": // Tuxintosh: restore stock chronod widget service in an existing root
+		err = widgetsCmd(os.Args[2:])
 	case "intel-cloud-jobs": // Tuxintosh: restore only the Intel iCloud service definitions
 		err = cloudJobsCmd(os.Args[2:])
 	case "intel": // Tuxintosh
@@ -100,6 +102,7 @@ func usage() {
        fwprep audio -root DIR (-driver PATH | -remove)
        fwprep host-name -root DIR -name NAME
        fwprep host-session -root DIR -session PATH
+       fwprep widgets -root DIR
        fwprep ls IMAGE [PATH]
        fwprep extract IMAGE DEST [PATH]
        fwprep decrypt IMAGE.aea OUT

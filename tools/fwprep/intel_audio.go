@@ -157,8 +157,25 @@ func intelAudioCmd(args []string) error {
 	if err := os.WriteFile(filepath.Join(temp, audioExe), files[audioExe], 0755); err != nil {
 		return err
 	}
-	if err := os.Chmod(temp, 0755); err != nil {
-		return err
+	// Explicitly chmod every directory and file so a strict process umask
+	// (such as 077) can never lock _coreaudiod (uid 202) out of loading the HAL.
+	for _, entry := range []struct {
+		rel  string
+		mode os.FileMode
+	}{
+		{"", 0755},
+		{"Contents", 0755},
+		{"Contents/MacOS", 0755},
+		{audioInfo, 0644},
+		{audioExe, 0755},
+	} {
+		target := temp
+		if entry.rel != "" {
+			target = filepath.Join(temp, entry.rel)
+		}
+		if err := os.Chmod(target, entry.mode); err != nil {
+			return err
+		}
 	}
 	return unix.Renameat2(fd, filepath.Base(temp), fd, audioDriver, flags)
 }
