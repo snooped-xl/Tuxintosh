@@ -375,7 +375,11 @@ class Cases(unittest.TestCase):
             if argv[:2] == ["wpctl", "get-volume"]:
                 return 0, "Volume: 0.70 [MUTED]\n"
             if "-j" in argv and "devices" in argv:
-                return 0, json.dumps({"mice": [{"name": "asue120a:00-04f3:319b-touchpad"}, {"name": "usb-mouse"}]})
+                return 0, json.dumps({"mice": [
+                    {"name": "asue120a:00-04f3:319b-touchpad"},
+                    {"name": "asue120a:00-04f3:319b-mouse"},
+                    {"name": "usb-mouse"},
+                ]})
             return 0, "ok"
 
         with patch.object(ds, "_run", side_effect=fake_run):
@@ -392,6 +396,10 @@ class Cases(unittest.TestCase):
             self.assertIn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SINK@", "1"], calls)
             self.assertIn(
                 ["hyprctl", "eval", 'hl.device({name="asue120a:00-04f3:319b-touchpad", enabled=false})'],
+                calls,
+            )
+            self.assertIn(
+                ["hyprctl", "eval", 'hl.device({name="asue120a:00-04f3:319b-mouse", enabled=false})'],
                 calls,
             )
         # Legacy Hyprland fallback when `eval` returns "unknown request".

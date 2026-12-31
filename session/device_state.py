@@ -149,6 +149,7 @@ def discover_touchpads(env=None):
         data = json.loads(out)
     except ValueError:
         return []
+    all_mice = []
     names = []
     for dev in data.get("mice") or ():
         if not isinstance(dev, dict):
@@ -156,10 +157,19 @@ def discover_touchpads(env=None):
         name = dev.get("name")
         if not isinstance(name, str) or not name:
             continue
+        all_mice.append(name)
         low = name.lower()
         if any(hint in low for hint in TOUCHPAD_HINTS):
             if name not in names:
                 names.append(name)
+    # Precision I2C touchpads (e.g. ASCP1200) also expose a paired '-mouse'
+    # sibling node that stays active unless disabled alongside '-touchpad'.
+    for pad in list(names):
+        if pad.lower().endswith("-touchpad"):
+            prefix = pad[:-len("-touchpad")]
+            for candidate in all_mice:
+                if candidate.lower() == (prefix + "-mouse").lower() and candidate not in names:
+                    names.append(candidate)
     return names
 
 
