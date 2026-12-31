@@ -49,7 +49,22 @@ int main() {
       assert(PanelVBlank::prepareAt(0, rate) == 0);
       PanelReadbackSlot left, right;
       assert(left.available(phase, rate));
+      // A new or idle head waits for VBL. Only consecutive frames can
+      // start early, and the two heads do not borrow each other's slots.
+      assert(left.earlyReadAt(phase, due, rate) == due);
       left.take(phase, rate);
+      const auto read = left.earlyReadAt(due, next, rate);
+      assert(read > due && read < next && read - due <= 1000000);
+      assert(right.earlyReadAt(due, next, rate) == next);
+      const auto idle = right.earlyReadAt(next - 1, next, rate);
+      assert(idle > next && idle - (next - 1) <= 3000000);
+      if (rate == 180) {
+        assert(idle - (next - 1) == 2777777);
+        assert(read - due == 694444);
+      }
+      assert(left.earlyReadAt(due, next, changed) >= next);
+      assert(left.earlyReadAt(due + second, next + second, rate) == next + second);
+      assert(left.earlyReadAt(next - 1, next, rate) > next);
       assert(!left.available(phase, rate) && !left.available(due-1, rate));
       assert(right.available(due-1, rate));
       right.take(due-1, rate);

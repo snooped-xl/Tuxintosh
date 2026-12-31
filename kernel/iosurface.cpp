@@ -511,7 +511,7 @@ bool retry_retirement() {
 }
 
 // Tuxintosh: a dead image can own several references to one surface.
-void drop_global(uint32_t id, int count = 1, bool retiring = false) {
+void drop_global(uint32_t id, int count = 1, bool defer_gpu = false) {
   bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
   {
@@ -527,8 +527,8 @@ void drop_global(uint32_t id, int count = 1, bool retiring = false) {
       in_ram = s->in_ram, on_gpu = s->on_gpu, ram_at = s->ram_at, ram_len = s->ram_len;
       if (in_ram) s->dying = true;  // its part of the surface RAM stays its own for now
       else s->used = false;
-      if (in_ram && !(on_gpu && retiring)) begin_scrub(*s);
-      if (in_ram && on_gpu && retiring) {
+      if (in_ram && !(on_gpu && defer_gpu)) begin_scrub(*s);
+      if (in_ram && on_gpu && defer_gpu) {
         g->next_poll = 0;
         s->ack_after = 1;
         g->pending_acks.fetch_add(1, std::memory_order_relaxed);
@@ -561,7 +561,7 @@ void drop_global(uint32_t id, int count = 1, bool retiring = false) {
 
 // Tuxintosh: unlink a claim first. Until drop_global, the backing is pinned
 // independently of both the process table and the lifetime of the local map.
-bool release_client(uint32_t id, bool mapped) {
+bool release_client(uint32_t id, bool mapped, bool defer_gpu = false) {
   Client* last = nullptr;
   {
     shm::Hold h(g->lock);
@@ -577,7 +577,7 @@ bool release_client(uint32_t id, bool mapped) {
     shm::free(last);
   }
   if (mapped) detach(id);
-  drop_global(id);
+  drop_global(id, 1, defer_gpu);
   return true;
 }
 
@@ -1133,13 +1133,22 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
       return static_cast<uint32_t>(kIOReturnNotFound);
     }
     case 2: case 3: {  // lock / unlock (id, options, seed*): writers change the seed
-      Local l;
-      if (!local(id, &l)) return static_cast<uint32_t>(kIOReturnNotFound);
-      bool read_only = p[1] & 1;
-      // A surface the GPU works on in place: its pixels hold what the GPU drew once the lock
-      // is given, and what a CPU writes under it the GPU reads at its next use.
-      if (index == 2 && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, read_only);
-      uint32_t seed = (index == 3 && !read_only) ? word(l, kStSeed)->fetch_add(1) + 1 : word(l, kStSeed)->load();
+      const bool read_only = p[1] & 1;
+      std::unique_lock guard(g_local_lock);
+      const Local* l = find_local(id);
+      if (!l) return static_cast<uint32_t>(kIOReturnNotFound);
+      if (index == 2 && word(*l, kStOnGpu)->load(std::memory_order_relaxed)) {
+        // Other clients must be able to map and release while the GPU waits.
+        // The mapping (or its vector entry) can disappear in the meantime.
+        guard.unlock();
+        if (auto r = gpu::surface_lock(id, read_only)) return static_cast<uint32_t>(r);
+        guard.lock();
+        l = find_local(id);
+        if (!l) return static_cast<uint32_t>(kIOReturnNotFound);
+      }
+      auto* counter = word(*l, kStSeed);
+      uint32_t seed = (index == 3 && !read_only) ? counter->fetch_add(1) + 1 : counter->load();
+      guard.unlock();
       if (p[2]) memcpy(reinterpret_cast<void*>(p[2]), &seed, 4);
       return 0;
     }
@@ -1189,26 +1198,36 @@ void unhold(uint32_t id) {
   release_client(id, true);
 }
 
-bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
-  Local l;
-  if (!local(id, &l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage) return false;
-  {
-    shm::Hold h(g->lock);
-    Surface* s = find(id);
-    if (!s || !s->in_ram) return false;
-    s->on_gpu = true;
-  }
-  word(l, kStOnGpu)->store(1);
-  *at = l.ram_at + kStatePage;
-  *pages_length = l.len - kStatePage;
+bool hold_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length) {
+  std::lock_guard guard(g_local_lock);
+  Local* l = find_local(id);
+  if (!l || !l->in_ram || base != l->addr + kStatePage || length > l->len - kStatePage) return false;
+  shm::Hold h(g->lock);
+  Surface* s = find(id);
+  if (!s || !s->in_ram || !reserve_client(*s)) return false;
+  ++l->refs;
+  s->on_gpu = true;
+  word(*l, kStOnGpu)->store(1);
+  *at = l->ram_at + kStatePage;
+  *pages_length = l->len - kStatePage;
   return true;
+}
+
+void finish_gpu_request(uint32_t id) {
+  // If this was the final reference, the caller may need the reply before
+  // it can release the new block. Use the existing deferred retirement poll.
+  release_client(id, true, /*defer_gpu=*/true);
 }
 
 // Tuxintosh: keep displaying the previous image on a failed GPU readback.
 bool cpu_reads(uint32_t id, unsigned head) {
-  Local l;
-  if (!local(id, &l)) return false;
-  return !word(l, kStOnGpu)->load(std::memory_order_relaxed) || gpu::scanout_read(id, head);
+  {
+    std::lock_guard guard(g_local_lock);
+    const Local* l = find_local(id);
+    if (!l) return false;
+    if (!word(*l, kStOnGpu)->load(std::memory_order_relaxed)) return true;
+  }
+  return gpu::scanout_read(id, head);
 }
 
 }  // namespace idroid::iosurface

@@ -36,7 +36,7 @@ struct Pipe {
   unsigned waiting = 0;
   Transaction pending[2];
   unsigned count = 0;
-  uint64_t publish_at = 0;
+  uint64_t read_at = 0, publish_at = 0;
   bool dispatched = false, presenting = false;
   bool needs_tick() const { return count && !dispatched && !presenting; }
   unsigned logged = 0;
@@ -163,7 +163,7 @@ void* refresh(void*) {
     }
     // Reserve the interval ending at this VBL even if the worker woke
     // slightly late. A late wake should not consume the next interval.
-    const uint64_t target = prepare ? vbl.due : 0;
+    const uint64_t target = bounded ? vbl.due : 0;
     if (vbl.due && (!early || commpage::absolute_time() >= vbl.due)) {
       for (auto& p : pipes) {
         for (unsigned i = 0; i < p.waiting; ++i) {
@@ -179,17 +179,26 @@ void* refresh(void*) {
     // Keep the common clock independent of GPU progress on either display.
     // Dispatch only existing transactions. A close before pickup releases
     // the pending reference just as it would before the refresh deadline.
-    const uint64_t dispatch = target ? target - 1 : (bounded ? commpage::absolute_time() : 0);
+    const uint64_t dispatch = target ? target - 1 : 0;
     // A head's dispatch covers every pipe ready at this instant. Reserving
     // it for the first pipe alone could starve a second registration.
     const int hz = hostlink::panelRefreshHz();
     const bool ready[2] = { !bounded || slots[0].available(dispatch, hz),
                             !bounded || slots[1].available(dispatch, hz) };
+    uint64_t read_at[2]{};
+    if (prepare) {
+      read_at[0] = read_at[1] = hostlink::PanelVBlank::prepareAt(target, hz);
+    } else if (bounded) {
+      const uint64_t start = commpage::absolute_time();
+      for (unsigned head = 0; head < 2; ++head)
+        read_at[head] = slots[head].earlyReadAt(start, target, hz);
+    }
     for (auto& p : pipes) {
       if (!p.needs_tick()) continue;
       if (!ready[p.head]) continue;
       if (bounded) slots[p.head].take(dispatch, hz);
-      p.publish_at = target;
+      p.read_at = read_at[p.head];
+      p.publish_at = prepare ? target : 0;
       p.dispatched = true;
       frames_ready[p.head].notify_one();
     }
@@ -219,7 +228,7 @@ void* read_frames(void* arg) {
         if (deadline > now)
           progress.wait_for(guard, std::chrono::nanoseconds(deadline - now), closed);
       };
-      if (due) wait_until(hostlink::PanelVBlank::prepareAt(due, hostlink::panelRefreshHz()));
+      if (p.read_at) wait_until(p.read_at);
       const bool valid = !closed();
       guard.unlock();
       // This can wait for the command queue. Do not hold the pipe mutex over
@@ -234,8 +243,8 @@ void* read_frames(void* arg) {
           iosurface::cpu_reads(t.surface, head));
       const uint64_t read_end = frames_now_ns();
       guard.lock();
-      // The GPU wait may overlap the refresh interval, but neither a flip
-      // nor a completion is published early. A close invalidates this generation.
+      // Prepared scanout still publishes and completes at VBL. A close
+      // during either wait invalidates this generation.
       if (due) wait_until(due);
       uint32_t old_front = 0;
       if (p.active && p.generation == live && ready) {

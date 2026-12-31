@@ -31,3 +31,5 @@ for test in dual_registry panel_pair; do
   "$out/$test" dual
 done
 "$out/dual_registry" dual high
+"$out/dual_registry" dual early
+"$out/dual_registry" dual prepare

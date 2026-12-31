@@ -225,6 +225,20 @@ struct PanelReadbackSlot {
   bool available(uint64_t now, int hz) const {
     return rate != hz || last != index(now, hz);
   }
+  // A flip can reach the pipe before its GPU writes reach the host.
+  // Allow one eighth of a refresh (up to 1 ms) for submission during
+  // continuous updates. After idle, wait for VBL and allow at least half
+  // a refresh (up to 3 ms) even if the flip arrives just before VBL.
+  // The reader still synchronizes with the GPU before publishing.
+  uint64_t earlyReadAt(uint64_t now, uint64_t due, int hz) const {
+    if (rate == hz && last + 1 == index(due - 1, hz)) {
+      const uint64_t eighth = 1000000000ull / (8 * hz);
+      return now + (eighth < 1000000 ? eighth : 1000000);
+    }
+    const uint64_t half = 1000000000ull / (2 * hz);
+    const uint64_t idle = now + (half < 3000000 ? half : 3000000);
+    return idle > due ? idle : due;
+  }
   void take(uint64_t now, int hz) {
     last = index(now, hz);
     rate = hz;
@@ -265,7 +279,8 @@ struct PanelVBlank {
 void set_scanout(bool (*lock)(Picture*, unsigned), void (*unlock)(), unsigned head = 0);
 // The picture changed. `shown_by_host`: the GPU's host shows this one itself, so only a client
 // that takes those too reads it.
-void changed(bool shown_by_host = false, unsigned head = 0);
+// An early Intel flip has already used this head's readback slot.
+void changed(bool shown_by_host = false, unsigned head = 0, bool early_flip = false);
 
 // Opens the speaker (kAudioDevice in devfs): the descriptor the guest writes to, with
 // O_CLOEXEC if asked. Writes never wait. -1 with errno on failure.

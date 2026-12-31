@@ -68,7 +68,7 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_RAW_MOUSE=1` | Use raw mouse counts during capture instead of Linux pointer speed. Locked Linux windows already receive raw input. |
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
-| `TUXINTOSH_RENDER_NODE` | Choose a DRM render node for the Metal host and Linux app bridge. It must match the selected NVIDIA or AMD driver. |
+| `TUXINTOSH_RENDER_NODE` | Choose a DRM render node for the Metal host and Linux app bridge. It must match the selected NVIDIA, AMD or Intel driver. |
 | `TUX_WINDOW_AUDIO=0` | Use the shared playback route for newly launched Linux apps. |
 | `TUX_MIC_SOURCE` | Leave unset to disable microphone forwarding. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input. Set `@DEFAULT_SOURCE@` to follow the Linux default at recording start and list up to 16 individual Linux inputs available at boot. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
 
@@ -82,7 +82,7 @@ Set `TUX_DESKTOP_SCOPE=0` before launch to skip that request. The Mac still star
 
 When the user service manager supports it, the bridge asks for a separate Linux scope for each eligible native app and its children. Above two thirds of host RAM, Linux can slow allocations and reclaim pages from that scope. This is a soft threshold. It does not reserve RAM for the desktop or prevent a host out-of-memory event. Existing processes, Flatpak apps and launches from file descriptors can run outside these scopes.
 
-Set `TUX_APP_MEMORY_HIGH=0` to opt out. Set `TUX_DEFAULT_HEAP=1` to use the original allocator settings for the GPU host and Metal guest. This is already the default on RADV. Both settings apply at launch.
+Set `TUX_APP_MEMORY_HIGH=0` to opt out. Set `TUX_DEFAULT_HEAP=1` to use the original allocator settings for the GPU host and Metal guest. This is already the default on Mesa RADV and ANV. Both settings apply at launch.
 
 ## Component checks
 

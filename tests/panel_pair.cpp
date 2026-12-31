@@ -55,6 +55,28 @@ static void release_frame() {
 int main(int argc, char**) {
   alarm(5);
   g_started = true; // Never create a TCP listener.
+  {
+    PanelClient client{-1};
+    client.bgrx = client.dual = true;
+    PanelSender left(client, 0), right(client, 1);
+    left.native = right.native = true;
+    assert(left.needsPacing() && right.needsPacing());
+    changed(false, 0, true);
+    assert(!left.needsPacing() && right.needsPacing());
+    client.bgrx = false;
+    assert(left.needsPacing());  // Legacy client, even for an early flip.
+    client.bgrx = true;
+    left.failures = 1;
+    assert(left.needsPacing());
+    left.failures = 0;
+    changed(false, 0);
+    assert(left.needsPacing());
+    g_unpaced = true;
+    assert(!left.needsPacing());
+    left.failures = 1;
+    assert(left.needsPacing());
+    g_unpaced = false;
+  }
   g_refresh_hz = 72;
   g_dual_panel = argc > 1;
   for (unsigned i = 0; i < 2; ++i) set_scanout(get_frame, release_frame, i);

@@ -24,7 +24,7 @@ Tuxintosh is an experimental project to run the full x86-64 macOS Tahoe desktop 
 
 You can open Tuxintosh fullscreen from your application menu or choose **Tuxintosh** at the Linux login screen. Both modes use the same Mac installation. Follow the [standalone DE guide](docs/standalone-de.md) (or technical [login session notes](docs/session.md)) for one-command greeter registration, monitor detection, two-display support and recovery if the Mac desktop exits.
 
-**Experimental · NVIDIA and AMD graphics.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. Mesa RADV support is experimental. Offscreen GPU and buffer-sharing tests passed on AMD integrated graphics. A full AMD desktop session still needs verification. Intel GPUs are unsupported.
+**Experimental · NVIDIA, AMD and Intel graphics.** The development system uses x86-64 Linux, an RTX 2070 and Qt's XCB backend. Mesa RADV and ANV support is experimental. Offscreen GPU and buffer-sharing tests passed on AMD integrated graphics and an Intel Arc A750. Full AMD and Intel desktop sessions still need verification.
 
 The [readiness score](docs/desktop-readiness.md) estimates how usable Tuxintosh is as an everyday desktop across ten equally weighted areas. Working features earn partial credit while broader testing continues. The [verification checklist](docs/desktop-readiness.md#verification-checklist) tracks completed tests separately.
 
@@ -62,7 +62,7 @@ The base build includes the setup assistant. The optional Linux desktop componen
 
 ### 1. Build the base desktop
 
-Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and either NVIDIA's Vulkan driver or Mesa RADV for AMD. The launcher uses Linux process descriptors to supervise shutdown. The optional desktop integration needs Python 3.12 or newer.
+Install CMake, Ninja, a C++20 compiler, Git, Python 3.9 or newer, Go 1.26, Clang and LLVM tools including `ld64.lld`, Rust 1.99.1 via rustup and the Android NDK. Install the development packages for Qt 6 Widgets, Network, OpenGL and OpenGLWidgets, XCB including XInput, Vulkan and PulseAudio. You'll also need `pkg-config`, X11 or XWayland, `xrandr` and a Vulkan driver: NVIDIA's driver, Mesa RADV for AMD or Mesa ANV for Intel. The launcher uses Linux process descriptors to supervise shutdown. The optional desktop integration needs Python 3.12 or newer.
 
 ```sh
 git clone https://github.com/snooped-xl/Tuxintosh.git
@@ -80,7 +80,7 @@ Mobile or Apple Silicon builds are outside this workflow. Keep the checkout beca
 
 The app opens on the monitor under the pointer where possible. If it cannot read the active mode, it requests 1920×1080 at 72 Hz. Override the guest mode for a single launch with `./scripts/tuxintosh-launch --size 1920x1080 --rate 60`. These options leave physical display timings alone.
 
-The launcher prefers the boot GPU among supported render nodes, breaking ties in favor of NVIDIA. Use `./scripts/tuxintosh-launch --gpu amd` or `--gpu nvidia` to choose a driver. Use `TUXINTOSH_RENDER_NODE=/dev/dri/renderD128` to select a specific card after checking its node. The [Linux app bridge](desktop/portal/) needs read and write access to that node. On NVIDIA systems with only `/dev/nvidiactl`, Metal may still work without the bridge.
+The launcher prefers the boot GPU among supported render nodes, breaking ties in favor of NVIDIA. Use `./scripts/tuxintosh-launch --gpu amd`, `--gpu intel` or `--gpu nvidia` to choose a driver. Use `TUXINTOSH_RENDER_NODE=/dev/dri/renderD128` to select a specific card after checking its node. The [Linux app bridge](desktop/portal/) needs read and write access to that node. On NVIDIA systems with only `/dev/nvidiactl`, Metal may still work without the bridge.
 
 ### 2. Add graphics and audio to an existing installation
 
@@ -173,3 +173,14 @@ Sign out when ready and select **Tuxintosh** at the login screen. The controller
 | [scripts](scripts/) and [fwprep](tools/fwprep/) | Build, desktop entry, launcher and system preparation |
 
 The [upstream license](LICENSE) and component-specific licenses apply. The repository excludes macOS, SDKs, personal files, local development tools and generated builds.
+
+## Contributors
+
+This fork builds directly on upstream [snooped-xl/Tuxintosh](https://github.com/snooped-xl/Tuxintosh) and integrates community pull requests with full commit authorship preserved:
+
+- **[@snooped-xl](https://github.com/snooped-xl)** — Upstream Tuxintosh creator and maintainer
+- **[@Online5277](https://github.com/Online5277)** — IOSurface lifetime & GPU socket leak fixes (PR #17), high-refresh NVIDIA pointer latency reduction (PR #18), and merged upstream PRs #8–#12
+- **[@4rhzn](https://github.com/4rhzn)** — Intel ANV GPU support, discrete VRAM inventory, and portal GPU broker support (PR #19)
+- **[@Develiper722](https://github.com/Develiper722)** — AMD RADV support and Tahoe widget previews (merged upstream PRs #6–#7)
+- **[@zeropaulsy](https://github.com/zeropaulsy)** — `wayland-protocols` 1.47 portal build fix (merged upstream PR #13)
+- **[@SilverJagHQ](https://github.com/SilverJagHQ)** — Wayland v3 DND/clipboard/window-state fixes, generalized high-refresh GPU transport, global VRR pacing & hotkey persistence, DMG no-SDK opener, standalone DE installer & tutorial (PRs #1–#5, #20–#24)

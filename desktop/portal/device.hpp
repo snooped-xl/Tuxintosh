@@ -13,6 +13,15 @@ struct PortalDevice {
     VkPhysicalDeviceProperties properties;
 };
 
+inline const char *portalVendorName(uint32_t vendor) {
+    switch (vendor) {
+    case 0x1002: return "amd";
+    case 0x10de: return "nvidia";
+    case 0x8086: return "intel";
+    default: return nullptr;
+    }
+}
+
 // Both ends enumerate the same Vulkan devices. DRM node numbers depend on
 // driver probe order and can change when an integrated GPU is enabled.
 inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
@@ -22,13 +31,12 @@ inline std::optional<PortalDevice> portalDevice(VkPhysicalDevice device) {
     info.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
     info.pNext = &drm;
     vkGetPhysicalDeviceProperties2(device, &info);
-    const auto vendor = info.properties.vendorID;
-    if (!drm.hasRender || (vendor != 0x10de && vendor != 0x1002 && vendor != 0x8086))
+    const char *name = portalVendorName(info.properties.vendorID);
+    if (!drm.hasRender || !name)
         return std::nullopt;
     // Match the Reims host even when multiple ICDs are visible. Both
     // directions of an opaque-fd transfer must use the same adapter.
     const char *selected = std::getenv("TUX_GPU_VENDOR");
-    const char *name = vendor == 0x1002 ? "amd" : (vendor == 0x8086 ? "intel" : "nvidia");
     if (selected && *selected && std::strcmp(selected, name))
         return std::nullopt;
     const dev_t render = makedev(drm.renderMajor, drm.renderMinor);

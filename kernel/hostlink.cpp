@@ -96,6 +96,7 @@ constexpr uint32_t kDeviceMotionMagic = 0x4d444449;  // 'IDDM'
 
 pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 pthread_cond_t g_cond = PTHREAD_COND_INITIALIZER;
+bool g_early_flip[2] = {};  // source of the latest change, under g_lock
 uint32_t g_changes[2] = {};  // changed() calls (under g_lock)
 uint32_t g_host_changes[2] = {};  // those of pictures the GPU's host shows itself (under g_lock)
 std::atomic<bool (*)(Picture*, unsigned)> g_scanout_lock[2]{};
@@ -371,8 +372,17 @@ struct PanelSender {
          (head && epoch != client.right_epoch) || failures);
   }
 
-  // Called under g_lock at the shared refresh deadline. Leave any changes
-  // arriving during readback for the next deadline, even after a failure.
+  // A native client can take a newly paced flip straight away. Retries,
+  // renegotiations and ordinary framebuffer changes still use the sender clock.
+  bool needsPacing() const {
+    if (!pending()) return false;
+    if (!client.bgrx || failures) return true;
+    const bool fresh_flip = seen != g_changes[head] && g_early_flip[head];
+    return !g_unpaced && !fresh_flip;
+  }
+
+  // Called under g_lock. Leave changes arriving during readback for
+  // the next dispatch, even after a failure.
   bool schedule() {
     if (!pending()) return false;
     const uint32_t changes = g_changes[head] - seen;
@@ -536,8 +546,7 @@ void* serve_client(void* arg) {
       pthread_cond_wait(&g_cond, &g_lock);
     const bool gone = client.gone;
     const bool requested = client.bgrx;
-    const bool retry = (senders[0].pending() && senders[0].failures) ||
-                       (senders[1].pending() && senders[1].failures);
+    const bool pace = senders[0].needsPacing() || senders[1].needsPacing();
     bool power_changed = !gone && sent_power != g_power;
     const bool relative_reply = !gone && !power_changed && client.relative_query;
     const int sensor = gone || power_changed || relative_reply ? 0 : sensor_changed();
@@ -560,17 +569,20 @@ void* serve_client(void* arg) {
       hdr[1] = static_cast<uint32_t>(sensor);
       hdr[2] = g_sensor_us[sensor];
     }
-    pthread_mutex_unlock(&g_lock);
-    if (gone) break;
-    if (power_changed || relative_reply || sensor) {
+    if (gone || power_changed || relative_reply || sensor) {
+      pthread_mutex_unlock(&g_lock);
+      if (gone) break;
       std::lock_guard<std::mutex> write(client.wire);
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
     // Share the pacing deadline, never the GPU wait. Even an uncapped
     // benchmark must pace retries when no new frames are arriving.
-    if (!requested || !g_unpaced || retry) pacer.wait(panelSendHz(requested));
-    pthread_mutex_lock(&g_lock);
+    if (pace) {
+      pthread_mutex_unlock(&g_lock);
+      pacer.wait(panelSendHz(requested));
+      pthread_mutex_lock(&g_lock);
+    }
     bool fallback[2]{};
     if (!client.gone) {
       for (auto& s : senders) fallback[s.head] = s.schedule();
@@ -1568,10 +1580,11 @@ void set_scanout(bool (*lock)(Picture*, unsigned), void (*unlock)(), unsigned he
   g_scanout_lock[head].store(lock);
 }
 
-void changed(bool shown_by_host, unsigned head) {
+void changed(bool shown_by_host, unsigned head, bool early_flip) {
   if (g_port <= 0 || head > 1) return;
   start();
   pthread_mutex_lock(&g_lock);
+  g_early_flip[head] = early_flip;
   ++g_changes[head];
   if (shown_by_host) ++g_host_changes[head];
   pthread_cond_broadcast(&g_cond);

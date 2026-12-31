@@ -1605,7 +1605,10 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
   const bool on_host = by_host && gpu::present_surface(surface_id, copied, since_ns, period_ns);
   // Only the original mobile swap queue can present directly to a GPU host.
   if (!head) g_front_on_host.store(on_host);
-  if (!on_host) hostlink::changed(false, head);
+  if (!on_host) {
+    const bool early = deferred_front && hostlink::g_early_readback && !hostlink::g_prepare_scanout;
+    hostlink::changed(false, head, early);
+  }
 }
 
 // A swap names, for each layer, a shared event to wait on and one to signal: the GPU's work

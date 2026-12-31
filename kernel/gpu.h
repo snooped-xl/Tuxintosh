@@ -113,7 +113,7 @@ bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns
 bool surface_ram(int* fd, uint64_t* size);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
-void surface_lock(uint32_t id, bool read_only);
+int32_t surface_lock(uint32_t id, bool read_only);
 // Tuxintosh: do not show an unconfirmed readback.
 bool scanout_read(uint32_t id, unsigned head = 0);
 bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame);

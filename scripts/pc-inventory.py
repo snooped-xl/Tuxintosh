@@ -148,8 +148,55 @@ def panel_identity(monitor, drm=Path('/sys/class/drm')):
     return match[0] if len(match)==1 else None
 
 
+MESA_VENDORS = {'amd': 0x1002, 'intel': 0x8086}
+
+
+def _drm_vram_mib(device):
+    # amdgpu exposes the total in sysfs. Intel's i915 does not, so fall back to
+    # the largest nonzero PCI memory BAR (BAR2 holds local memory on discrete
+    # Arc) or a driver-provided local-memory attribute.
+    for name in ('mem_info_vram_total', 'lmem_total_bytes', 'vram_total_bytes'):
+        path = device / name
+        if not path.is_file():
+            continue
+        try:
+            total = int(path.read_text())
+        except (OSError, ValueError):
+            return None
+        if not 0 < total <= 1 << 42:
+            return None
+        return total >> 20
+    try:
+        lines = (device / 'resource').read_text().splitlines()
+    except OSError:
+        lines = []
+    bars = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3:
+            continue
+        try:
+            start, end = int(fields[0], 16), int(fields[1], 16)
+        except ValueError:
+            continue
+        if end >= start:
+            bars.append(end - start + 1)
+    if bars:
+        total = max(bars)
+        if not 0 < total <= 1 << 42:
+            return None
+        return total >> 20
+    try:
+        total = (device / 'resource2').stat().st_size
+    except OSError:
+        total = 0
+    if not 0 < total <= 1 << 42:
+        return None
+    return total >> 20
+
+
 def _mesa_video_device(env, drm, vendor_id):
-    # The PCI marketing name can omit RADV/ANV's suffix. intel_display.h accepts
+    # The PCI marketing name can omit Mesa's suffix. intel_display.h accepts
     # a VRAM override only for an exact match with the GPU host's Vulkan name.
     node = env.get('TUXINTOSH_RENDER_NODE')
     if node:
@@ -161,17 +208,20 @@ def _mesa_video_device(env, drm, vendor_id):
         if node and node.name != render.name:
             continue
         device = render / 'device'
-        if int((device / 'vendor').read_text(), 16) == vendor_id:
-            devices.append(device)
+        try:
+            if int((device / 'vendor').read_text(), 16) == vendor_id:
+                devices.append(device)
+        except (OSError, ValueError):
+            continue
     if len(devices) != 1:
         return None
     device = devices[0]
-    pci_id = int((device / 'device').read_text(), 16)
-    vram_file = device / 'mem_info_vram_total'
-    if not vram_file.is_file():
+    try:
+        pci_id = int((device / 'device').read_text(), 16)
+    except (OSError, ValueError):
         return None
-    mib = int(vram_file.read_text()) >> 20
-    if not 0 < mib <= 1 << 22:
+    mib = _drm_vram_mib(device)
+    if not mib or mib > 1 << 22:
         return None
 
     probe = dict(env, LC_ALL='C')
@@ -182,14 +232,26 @@ def _mesa_video_device(env, drm, vendor_id):
     matches = []
     for block in re.split(r'(?m)^GPU[0-9]+:', summary)[1:]:
         fields = dict(re.findall(r'(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.+)$', block))
-        # An APU's reserved system memory is not dedicated VRAM.
+        # Integrated GPUs share system RAM and are not dedicated VRAM.
+        try:
+            vendor = int(fields.get('vendorID', '0'), 16)
+            device_id = int(fields.get('deviceID', '0'), 16)
+        except ValueError:
+            continue
         if (fields.get('deviceType') == 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
-                and int(fields.get('vendorID', '0'), 16) == vendor_id
-                and int(fields.get('deviceID', '0'), 16) == pci_id):
+                and vendor == vendor_id and device_id == pci_id):
             matches.append(fields.get('deviceName', ''))
     if len(matches) == 1 and re.fullmatch(r'[ -~]{1,255}', matches[0]):
         return matches[0], mib
     return None
+
+
+def _amd_video_device(env, drm):
+    return _mesa_video_device(env, drm, MESA_VENDORS['amd'])
+
+
+def _intel_video_device(env, drm):
+    return _mesa_video_device(env, drm, MESA_VENDORS['intel'])
 
 
 def video_device(env=None, drm=Path('/sys/class/drm')):
@@ -197,10 +259,9 @@ def video_device(env=None, drm=Path('/sys/class/drm')):
     if env is None:
         env = os.environ
     try:
-        if env.get('TUX_GPU_VENDOR') == 'amd':
-            return _mesa_video_device(env, drm, 0x1002)
-        if env.get('TUX_GPU_VENDOR') == 'intel':
-            return _mesa_video_device(env, drm, 0x8086)
+        vendor = env.get('TUX_GPU_VENDOR')
+        if vendor in MESA_VENDORS:
+            return _mesa_video_device(env, drm, MESA_VENDORS[vendor])
         result=subprocess.check_output(['/usr/bin/nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],
                      text=True,stderr=subprocess.DEVNULL,timeout=2)
         rows=result.splitlines()

@@ -74,8 +74,10 @@ void unhold(uint32_t id);
 // For the GPU (the bundle's ask for a surface's block in place): where the pixels of surface
 // `id`, which this process maps at `base` and asks `length` bytes of, lie in the surface RAM,
 // as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
-// locks go to the GPU's host from here on.
-bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+// locks go to the GPU's host from here on. On success the mapping and backing
+// stay live until finish_gpu_request, including when the exchange fails.
+bool hold_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
+void finish_gpu_request(uint32_t id);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 // Tuxintosh: on failure skip the frame and release the scanout hold.
