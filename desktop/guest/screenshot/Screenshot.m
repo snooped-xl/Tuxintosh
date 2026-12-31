@@ -37,23 +37,6 @@ static void serviceEvents(void) {
         inMode:NSDefaultRunLoopMode dequeue:YES];
     if(event)[NSApp sendEvent:event];
 }
-static void offerSettings(BOOL allowed) {
-    // Only a permission-help request has UI. Never activate on a path
-    // that invokes the screenshot command.
-    [NSApp activateIgnoringOtherApps:YES];
-    NSAlert *alert=[NSAlert new];
-    alert.messageText=allowed ? @"Screenshot access is on" : @"Allow Tuxintosh Screenshot to use Apple’s capture tools";
-    alert.informativeText=allowed ?
-        @"Use Shift–Command–3 for the screen, Shift–Command–4 for a selection or Shift–Command–5 for Apple’s toolbar." :
-        @"In Privacy & Security, open Screen & System Audio Recording. Enable Tuxintosh Screenshot. If it’s missing, click + and select it in Applications. Then press your shortcut again. Shift–Command–5 opens Apple’s toolbar.";
-    [alert addButtonWithTitle:allowed ? @"Done" : @"Open System Settings"];
-    if(!allowed)[alert addButtonWithTitle:@"Cancel"];
-    if([alert runModal]==NSAlertFirstButtonReturn && !allowed){
-        NSWorkspace *workspace=NSWorkspace.sharedWorkspace;
-        if(![workspace openURL:[NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"]])
-            [workspace openURL:[NSURL fileURLWithPath:@"/System/Applications/System Settings.app"]];
-    }
-}
 static int runAppleTool(const char *mode) {
     // Wait for the CLI so this application remains alive for ordinary
     // responsible-parent attribution, also while selecting a rectangle.
@@ -95,18 +78,18 @@ int main(int argc,char **argv) {
         if(![bid isEqualToString:@"org.tuxintosh.Screenshot"])return 78;
         registerApplication();
         // Apple owns the toolbar and checks permission when the user
-        // chooses Capture or Record. Showing controls is always available.
-        if(toolbar)return runAppleTool(argv[1]);
+        // chooses Capture or Record. Showing controls is always available,
+        // both for Shift-Command-5 and when opening Screenshot directly.
+        if(toolbar || !command)return runAppleTool("-uUpi");
         BOOL allowed=CGPreflightScreenCaptureAccess();
         if(!allowed){
+            // CGRequestScreenCaptureAccess() displays macOS's single native
+            // Screen Recording prompt (with Open System Settings). Do not
+            // stack a second duplicate NSAlert window on top of it, and
+            // never capture the permission UI on the same shortcut press.
             allowed=CGRequestScreenCaptureAccess();
-            if(!allowed){
-                offerSettings(NO);
-                return 77;
-            }
-            // Never capture the permission UI on a shortcut; if opened directly, show the toolbar.
-            if(command)return 0;
+            return allowed ? 0 : 77;
         }
-        return runAppleTool(command ? argv[1] : "-uUpi");
+        return runAppleTool(argv[1]);
     }
 }

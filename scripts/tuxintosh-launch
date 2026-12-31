@@ -418,39 +418,57 @@ def ensure_applegva_video(root):
     if not src_bin.is_file():
         return False
 
-    def sync_link(src, dst):
-        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+    def ensure_dir_mode(path, stop):
+        cur = path
+        chain = []
+        while cur != stop and cur != cur.parent:
+            chain.append(cur)
+            cur = cur.parent
+        for d in reversed(chain):
+            d.mkdir(mode=0o755, exist_ok=True)
+            with contextlib.suppress(OSError):
+                d.chmod(0o755)
+
+    def sync_copy(src, dst, file_mode):
+        ensure_dir_mode(dst.parent, root)
         try:
             st_src = src.stat()
             if dst.is_file() and not dst.is_symlink():
                 st_dst = dst.stat()
-                if st_dst.st_dev == st_src.st_dev and st_dst.st_ino == st_src.st_ino:
-                    return
-                if st_dst.st_size == st_src.st_size and dst.read_bytes() == src.read_bytes():
+                # Replace legacy hardlinks so st_nlink on the source bundle stays 1
+                # for kernel/h264_bundle.h verification, while keeping world-readable
+                # permissions (immune to umask 077) for VTDecoderXPCService.
+                same_inode = (st_dst.st_dev == st_src.st_dev and st_dst.st_ino == st_src.st_ino)
+                if not same_inode and st_dst.st_size == st_src.st_size and dst.read_bytes() == src.read_bytes():
+                    if (st_dst.st_mode & 0o777) != file_mode:
+                        dst.chmod(file_mode)
                     return
             tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
             with contextlib.suppress(OSError):
                 tmp.unlink()
-            try:
-                os.link(src, tmp)
-            except OSError:
-                shutil.copy2(src, tmp)
+            shutil.copy2(src, tmp)
+            tmp.chmod(file_mode)
             os.replace(tmp, dst)
         except OSError:
             pass
 
     gpu_bundles = root / "Library/GPUBundles"
     dst_bundle = gpu_bundles / BUNDLE
-    for rel in ("Contents/Info.plist", "Contents/MacOS/reims-graphics",
-                "Contents/Resources/wire-version-3", "Contents/_CodeSignature/CodeResources"):
+    for rel, mode in (
+        ("Contents/Info.plist", 0o644),
+        ("Contents/MacOS/reims-graphics", 0o755),
+        ("Contents/Resources/wire-version-3", 0o644),
+        ("Contents/_CodeSignature/CodeResources", 0o644),
+    ):
         src = src_bundle / rel
         if src.is_file():
-            sync_link(src, dst_bundle / rel)
+            sync_copy(src, dst_bundle / rel, mode)
     # Alias used by AppleGVAHEVCEncoder's expected HEVC driver path.
-    sync_link(src_bin, gpu_bundles /
-              "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver")
+    sync_copy(src_bin, gpu_bundles /
+              "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver",
+              0o755)
     prefs_dir = root / "Library/Preferences"
-    prefs_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
+    ensure_dir_mode(prefs_dir, root)
     for name in ("com.apple.AppleGVA.plist", ".GlobalPreferences.plist"):
         path = prefs_dir / name
         data = {}
@@ -466,6 +484,8 @@ def ensure_applegva_video(root):
             except Exception:
                 continue
         if data.get("gvaForceAMDKE") is True:
+            with contextlib.suppress(OSError):
+                path.chmod(0o644)
             continue
         data["gvaForceAMDKE"] = True
         tmp = path.with_name(f".{path.name}.tmp-{os.getpid()}")

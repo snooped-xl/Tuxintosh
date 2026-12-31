@@ -39,10 +39,15 @@ class TestAppleGVAVideo(unittest.TestCase):
 
             dst_bin = root / "Library/GPUBundles/reims-graphics.bundle/Contents/MacOS/reims-graphics"
             hevc_bin = root / "Library/GPUBundles/AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver"
+            src_bin = src / "Contents/MacOS/reims-graphics"
             self.assertEqual(dst_bin.read_bytes(), b"MACHO-DUMMY")
             self.assertEqual(hevc_bin.read_bytes(), b"MACHO-DUMMY")
-            self.assertEqual(dst_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
-            self.assertEqual(hevc_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
+            # Independent copies keep st_nlink == 1 on the source bundle for kernel/h264_bundle.h.
+            self.assertEqual(src_bin.stat().st_nlink, 1)
+            self.assertNotEqual(dst_bin.stat().st_ino, src_bin.stat().st_ino)
+            self.assertNotEqual(hevc_bin.stat().st_ino, src_bin.stat().st_ino)
+            self.assertEqual((root / "Library/GPUBundles").stat().st_mode & 0o777, 0o755)
+            self.assertEqual(dst_bin.stat().st_mode & 0o777, 0o755)
 
             gva_data = plistlib.loads((prefs / "com.apple.AppleGVA.plist").read_bytes())
             self.assertIs(gva_data.get("gvaForceAMDKE"), True)
