@@ -547,6 +547,9 @@ pub(crate) struct RenderCompiled {
     stages: Vec<Module>,
     /// The fixed-function state every `VkPipeline` of the content takes.
     fixed: Fixed,
+    /// The fixed state reads the complement as a positive constant. The encoder must change
+    /// the dynamic constants when crossing this boundary, even without a new Metal setter.
+    pub(crate) inverse_half_blend: bool,
     /// The content's `VkPipeline`s of [`stages`](Self::stages).
     cells: Cells,
     /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
@@ -2231,6 +2234,85 @@ fn dynamic(state: metal2vulkan::vk::DynamicState) -> vk::DynamicState {
     }
 }
 
+/// The sole FP16 attachment takes S * (1 - c) + D * 0 in both equations. Some devices
+/// quantize c before subtracting it. Use a positive factor with the complement prepared
+/// by the encoder instead. Only the measured fast-math half output uses this mapping.
+/// Vulkan shares the dynamic constants across all targets and both equations.
+fn inverse_half_blend(
+    colors: &[vk::Format],
+    blends: &mut [vk::PipelineColorBlendAttachmentState],
+    notes: &[PrecisionNote],
+) -> bool {
+    use vk::{BlendFactor as F, Format as T};
+    let Some((&first, rest)) = colors.split_first() else {
+        return false;
+    };
+    if !matches!(
+        first,
+        T::R16_SFLOAT | T::R16G16_SFLOAT | T::R16G16B16A16_SFLOAT
+    ) || rest.iter().any(|&format| format != T::UNDEFINED)
+        || !notes.contains(&PrecisionNote::HalfOutputFastMathBlend)
+        || blends.len() != colors.len()
+        || !blends.iter().all(|b| {
+            b.blend_enable == vk::TRUE
+                && b.src_color_blend_factor == F::ONE_MINUS_CONSTANT_COLOR
+                && b.src_alpha_blend_factor == F::ONE_MINUS_CONSTANT_COLOR
+                && b.dst_color_blend_factor == F::ZERO
+                && b.dst_alpha_blend_factor == F::ZERO
+                && b.color_blend_op == vk::BlendOp::ADD
+                && b.alpha_blend_op == vk::BlendOp::ADD
+        })
+    {
+        return false;
+    }
+    // Absent slots copy the first attachment's state, also on devices without independentBlend.
+    for b in blends {
+        b.src_color_blend_factor = F::CONSTANT_COLOR;
+        b.src_alpha_blend_factor = F::CONSTANT_COLOR;
+    }
+    true
+}
+
+#[test]
+fn inverse_half_blend_requires_one_exclusive_target() {
+    use vk::{BlendFactor as F, Format as T};
+    let state = vk::PipelineColorBlendAttachmentState::default()
+        .blend_enable(true)
+        .src_color_blend_factor(F::ONE_MINUS_CONSTANT_COLOR)
+        .src_alpha_blend_factor(F::ONE_MINUS_CONSTANT_COLOR);
+    let notes = [PrecisionNote::HalfOutputFastMathBlend];
+    let fp16 = T::R16G16B16A16_SFLOAT;
+    for format in [T::R16_SFLOAT, T::R16G16_SFLOAT, fp16] {
+        let mut both = [state; 2];
+        assert!(inverse_half_blend(
+            &[format, T::UNDEFINED],
+            &mut both,
+            &notes
+        ));
+        for b in both {
+            assert!(b.src_color_blend_factor == F::CONSTANT_COLOR);
+            assert!(b.src_alpha_blend_factor == F::CONSTANT_COLOR);
+        }
+    }
+    assert!(!inverse_half_blend(&[fp16], &mut [state], &[]));
+    assert!(!inverse_half_blend(&[T::R32_SFLOAT], &mut [state], &notes));
+    assert!(!inverse_half_blend(&[fp16; 2], &mut [state; 2], &notes));
+    for other in [
+        state.blend_enable(false),
+        state.src_alpha_blend_factor(F::CONSTANT_COLOR),
+        state.dst_color_blend_factor(F::ONE),
+        state.alpha_blend_op(vk::BlendOp::MAX),
+    ] {
+        let mut both = [state, other];
+        assert!(!inverse_half_blend(
+            &[fp16, T::UNDEFINED],
+            &mut both,
+            &notes
+        ));
+        assert!(both[0].src_color_blend_factor == F::ONE_MINUS_CONSTANT_COLOR);
+    }
+}
+
 impl Fixed {
     /// Its attachments' formats and samples, which the render pass object its `VkPipeline`s are
     /// made against holds (`crate::render_pass`).
@@ -2810,10 +2892,21 @@ impl RenderCompiled {
             (false, PrimitiveTopologyClass::Point) => Some(vk::PrimitiveTopology::POINT_LIST),
             _ => None,
         };
-        let fixed = Fixed {
+        let mut fixed = Fixed {
             planes: metal2vulkan::metal::format::second_plane_attachments(&content.colors).len(),
             ..Fixed::of(pipeline)
         };
+        // Fixed once per content, before making its pipelines or fragment output libraries.
+        // A bare variant with its own blend equations must never share this transform.
+        let inverse_half_blend = samples == 1
+            && mesh.is_none()
+            && !content.indirect
+            && !draws.inputs
+            && !fixed.discard
+            && !fixed.alpha_to_coverage
+            && !fixed.alpha_to_one
+            && fixed.logic_op.is_none()
+            && inverse_half_blend(&fixed.colors, &mut fixed.blends, &notes);
         let made = (|| {
             if !core.render_pass_inputs {
                 return Ok((None, None));
@@ -2871,6 +2964,7 @@ impl RenderCompiled {
             pass,
             stages,
             fixed,
+            inverse_half_blend,
             cells: Cells::default(),
             parts: Parts::default(),
             named,

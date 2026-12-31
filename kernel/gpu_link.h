@@ -78,12 +78,16 @@ enum Op : uint32_t {
   // A CPU's lock of the surface in[0] (an IOSurface's id), in[1] nonzero for one that only
   // reads: returns once the surface's pages hold what the GPU drew, and has the GPU read them
   // again after a lock that writes. Of no client; at once for a surface with no block.
-  // Apfelkern: optional in[2] == 1 requests strict read-only scanout.
+  // Tuxintosh: optional in[2] == 1 requests strict read-only scanout.
   // A refused download or incomplete write must leave the surface dirty.
   kSurfaceLock = 13,
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+  // Optional Linux panel export. Request: IOSurface, slot (0 or 2).
+  // Reply: dedicated opaque memory fd, allocation size, byte offset and
+  // allocation serial. Does not synchronize or retire the CPU copy.
+  kPanelCopy = 15,
 };
 
 struct Request {

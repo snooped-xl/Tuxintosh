@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #ifdef __x86_64__
-#include "pc_hardware.h"  // Apfelkern
+#include "pc_hardware.h"  // Tuxintosh
 #endif
 #include "mig.h"
 
@@ -19,11 +19,11 @@
 #include <cstring>
 #include <vector>
 
-#include "loader.h"  // Apfelkern: guest_cpu_subtype
-#include "commpage.h"  // Apfelkern: time-constraint defaults in the guest's ticks
+#include "loader.h"  // Tuxintosh: guest_cpu_subtype
+#include "commpage.h"  // Tuxintosh: time-constraint defaults in the guest's ticks
 #include "identity.h"
 #include "log.h"
-#include "maps_io.h"  // Apfelkern
+#include "maps_io.h"  // Tuxintosh
 #include "maps_reader.h"
 #include "vm.h"
 #include "sparse_top.h"
@@ -66,7 +66,7 @@ T arg(const Request& rq, uint32_t off) {  // offset into the inline data (after 
   return v;
 }
 
-// Apfelkern: mincore reports one byte per host page. Count each guest
+// Tuxintosh: mincore reports one byte per host page. Count each guest
 // page once, including on 16 KiB guests with smaller host pages. No guest
 // memory is read or faulted in during this query. A concurrent unmap can
 // make a chunk disappear, so callers needing the whole region check success.
@@ -379,14 +379,14 @@ void read_task_mem(int32_t hpid, uint64_t* vsize_out, uint64_t* rss_out, uint64_
   *rss_peak_out = peak;
 }
 
-// Apfelkern: the processor the host calls name (see hw.cputype in bsd_sysctl.cpp).
+// Tuxintosh: the processor the host calls name (see hw.cputype in bsd_sysctl.cpp).
 #ifdef __x86_64__
 constexpr int32_t kHostCpuType = 7, kPreferredCpuType = 0x01000007;
 #else
 constexpr int32_t kHostCpuType = 0x0100000C, kPreferredCpuType = 0x0100000C;
 #endif
 #define kHostCpuSubtype (loader::guest_cpu_subtype())
-// HOST_VM_INFO64 reports counts in guest pages. Apfelkern: vm::kPage, 4 KiB on x86_64.
+// HOST_VM_INFO64 reports counts in guest pages. Tuxintosh: vm::kPage, 4 KiB on x86_64.
 uint32_t vm_stats(int32_t* out, uint32_t cap) {
   uint32_t v[40] = {};
   FILE* f = fopen("/proc/meminfo", "re");
@@ -419,10 +419,10 @@ uint32_t host_info(int32_t flavor, int32_t* out, uint32_t cap) {
                        kHostCpuType, kHostCpuSubtype, 0, ncpu(), ncpu(), ncpu(), ncpu(), 0, 0};
       uint64_t mm = memsize();
 #ifdef __x86_64__
-      // Apfelkern: host_basic_info reports installed memory. Keep host VM
+      // Tuxintosh: host_basic_info reports installed memory. Keep host VM
       // page statistics and policy accounting tied to usable RAM.
-      mm = apfelkern::pc::memory(mm);
-      v[6] = v[7] = apfelkern::pc::physical(ncpu());
+      mm = tuxintosh::pc::memory(mm);
+      v[6] = v[7] = tuxintosh::pc::physical(ncpu());
 #endif
       memcpy(&v[10], &mm, 8);
       uint32_t n = cap < 12 ? cap : 12;
@@ -577,7 +577,7 @@ uint32_t task_info(int task, int32_t flavor, int32_t* out, uint32_t cap) {
       put64(144, rss);            // phys_footprint
       put64(152, vm::kGuestLo);   // min_address
 #ifdef __x86_64__
-      // Apfelkern: include the sparse, nano and shared regions visible to a task.
+      // Tuxintosh: include the sparse, nano and shared regions visible to a task.
       put64(160, vm::kHighHi);     // max_address
 #else
       put64(160, vm::guest_hi());
@@ -632,7 +632,7 @@ bool parse(Request& rq) {
 
 Kobj kobject(uint32_t name) { return ipc::kobject_of(name); }
 
-// Apfelkern: one main port of IOKit for each process, as in XNU: a task that asks again gets
+// Tuxintosh: one main port of IOKit for each process, as in XNU: a task that asks again gets
 // the name that it has, with one more reference. A new port for each request filled the port
 // table when a program asked many times and released nothing. A forked child that has no name
 // for the port of its parent gets a new name for it (ipc::kobject_port_of).
@@ -756,13 +756,13 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_host_page_size: {
-      uint64_t ps = vm::kPage;  // Apfelkern: 4 KiB on x86_64, iDroid has 16384 here
+      uint64_t ps = vm::kPage;  // Tuxintosh: 4 KiB on x86_64, iDroid has 16384 here
       n = r.simple(KERN_SUCCESS, &ps, 8);
       return 0;
     }
     case gen::MIG_host_get_clock_service: {
 #ifdef __x86_64__
-      // Apfelkern: a new send right for each request (ipc::clock_service_get).
+      // Tuxintosh: a new send right for each request (ipc::clock_service_get).
       uint32_t name = ipc::clock_service_get(), disp = MACH_MSG_TYPE_MOVE_SEND;
 #else
       uint32_t name = ipc::kClockName, disp = MACH_MSG_TYPE_COPY_SEND;
@@ -933,7 +933,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.ports(&name, &disp, 1);
       return 0;
     }
-    // Apfelkern: task exception registrations. See task_exceptions.h for
+    // Tuxintosh: task exception registrations. See task_exceptions.h for
     // the SDK ABI. No fabricated deliveries of Mach exception messages.
     case gen::MIG_task_get_exception_ports_from_user:
     case gen::MIG_task_set_exception_ports:
@@ -1014,7 +1014,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       uint32_t perm = arg<uint32_t>(rq, 16), name = 0;
       int kr = memobj::make_entry(&size, offset, perm, rq.nports ? rq.ports[0] : 0, &name);
       if (kr) {
-        // Apfelkern: correlate failed exports with the audio driver's mappings.
+        // Tuxintosh: correlate failed exports with the audio driver's mappings.
         AUDIO_VM_LOG(true, "make-failed bytes=%llu perm=%#x child=%d kr=%d",
                      (unsigned long long)size, perm, rq.nports && rq.ports[0], kr);
         n = r.simple(kr);
@@ -1094,7 +1094,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t cur = arg<int32_t>(rq, 40);
       int target_task = static_cast<int>(rq.kobj_data);
       if (rq.nports && rq.ports[0]) {
-        memobj::PortPin pin;  // Apfelkern: protect the entry through mmap or remote publication
+        memobj::PortPin pin;  // Tuxintosh: protect the entry through mmap or remote publication
         if (!ipc::pin_memory_entry(rq.ports[0], pin)) {
           AUDIO_VM_LOG(true, "map-failed nonentry bytes=%llu kr=4", (unsigned long long)size);
           ILOG(kMissing, "mach_vm_map of object %#x (not a memory entry)", rq.ports[0]);
@@ -1102,7 +1102,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
           return 0;
         }
         uint64_t idx = pin.data();
-        // Apfelkern: the protection of the named entry, as XNU tests it. VM_PROT_IS_MASK
+        // Tuxintosh: the protection of the named entry, as XNU tests it. VM_PROT_IS_MASK
         // (0x40) in a protection asks for the part that the entry has, with no error.
         if (memobj::entry_no_write(idx)) {
           int32_t max = arg<int32_t>(rq, 44);
@@ -1121,7 +1121,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
                                                 arg<uint64_t>(rq, 28), arg<int32_t>(rq, 36) != 0, cur & 7)
                      : memobj::map_entry(idx, &addr, size, mask, flags, arg<uint64_t>(rq, 28),
                                          arg<int32_t>(rq, 36) != 0, cur & 7);
-        // Apfelkern: successful local maps are logged in memobj, where the
+        // Tuxintosh: successful local maps are logged in memobj, where the
         // effective file mapping and not just the requested mode is known.
         if (log_on(Log::kAudioVm) && (kr || target_task != ipc::current_task()))
           AUDIO_VM_LOG(kr != 0, "map-request id=%llu bytes=%llu fileoff=%llu remote=%d copy=%d prot=%d kr=%d",
@@ -1135,7 +1135,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         uint32_t mport = 0;
         int kr = memobj::make_entry(&msz, 0, static_cast<uint32_t>(cur & 7) | 0x020000u /*NAMED_CREATE*/, 0, &mport);
         if (!kr) {
-          memobj::PortPin pin;  // Apfelkern: protect the temporary object as well
+          memobj::PortPin pin;  // Tuxintosh: protect the temporary object as well
           if (ipc::pin_memory_entry(mport, pin))
             kr = memobj::map_entry_remote(target_task, memobj::entry_index(pin.data()), &addr, size, mask, flags, 0, false, cur & 7);
           else
@@ -1185,7 +1185,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       int32_t flavor = arg<int32_t>(rq, 8);
       uint32_t cnt = arg<uint32_t>(rq, 12);
       bool recurse = rq.id == gen::MIG_mach_vm_region_recurse;
-      constexpr int32_t kTopInfo = 12;  // Apfelkern: VM_REGION_TOP_INFO
+      constexpr int32_t kTopInfo = 12;  // Tuxintosh: VM_REGION_TOP_INFO
       constexpr uint32_t kTopWords = 5;
       if ((recurse && ((kind != Kobj::kTask && kind != Kobj::kTaskInfo) || cnt < 12)) ||
           (!recurse && flavor == kTopInfo && cnt < kTopWords)) {
@@ -1273,7 +1273,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       sp.u64(lo);
       sp.u64(hi - lo);
       if (flavor == kTopInfo) {
-        // Apfelkern: vm_region_top_info_data_t, packed to 4-byte alignment.
+        // Tuxintosh: vm_region_top_info_data_t, packed to 4-byte alignment.
         // Linux exposes residency and the VMA sharing mode. No stable Mach
         // object identity, reference count or shadow chain is available.
         // Leave the first two words zero and classify by the mapping.
@@ -1313,6 +1313,20 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       n = r.spec(sp);
       return 0;
     }
+    case gen::MIG_mach_vm_read_overwrite: {
+      // The caller supplies both buffers. Unlike mach_vm_read the reply
+      // contains only the 64-bit byte count, never an out-of-line mapping.
+      if (kind != Kobj::kTask || rq.kobj_data != static_cast<uint64_t>(ipc::current_task()) ||
+          (rq.bits & MACH_MSGH_BITS_COMPLEX) || rq.nports || rq.size != 56 || rq.data_size != 24) {
+        n = r.simple(KERN_INVALID_ARGUMENT);
+        return 0;
+      }
+      const uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
+      // Reuse the guest copy path for range checks, overlap and protection faults.
+      const int kr = memobj::vm_copy(src, size, dst);
+      n = kr ? r.simple(kr) : r.simple(KERN_SUCCESS, &size, sizeof size);
+      return 0;
+    }
     case gen::MIG_mach_vm_copy: {
       // (source_address, size, dest_address), in the caller's own address space
       uint64_t src = arg<uint64_t>(rq, 0), size = arg<uint64_t>(rq, 8), dst = arg<uint64_t>(rq, 16);
@@ -1329,7 +1343,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_destroy: {
-      // Apfelkern: macOS SDK mach/mach_port.h, MIG 3205. Simple header, NDR, one name.
+      // Tuxintosh: macOS SDK mach/mach_port.h, MIG 3205. Simple header, NDR, one name.
       const uint32_t disposition = rq.bits & 0x1f;
       if (kind != Kobj::kTask || rq.kobj_data != static_cast<uint64_t>(ipc::current_task())) {
         n = r.simple(8 /*KERN_NO_ACCESS*/);
@@ -1342,7 +1356,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_peek: {
-      // Apfelkern: (name, trailer_type, request_seqno, trailer_infoCnt) -> request_seqno,
+      // Tuxintosh: (name, trailer_type, request_seqno, trailer_infoCnt) -> request_seqno,
       // msg_size, msg_id, trailer_info. The routine tells if a receive right has a message,
       // and takes none out. XNU returns KERN_FAILURE for an empty queue. WaitableEvent of
       // Chromium calls it and stops the process on each other error.
@@ -1419,7 +1433,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_set_context: {
-      // Apfelkern: an ordinary context is distinct from a port guard.
+      // Tuxintosh: an ordinary context is distinct from a port guard.
       n = r.simple(ipc::port_set_user_context(arg<uint32_t>(rq, 0), arg<uint64_t>(rq, 4)));
       return 0;
     }
@@ -1436,7 +1450,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     // A garbage collector stopping the world (Boehm GC in Unity's IL2CPP): the thread is the
     // one the message was sent to, named by the port in the sender's space (this process's).
 #ifdef __x86_64__
-    // Apfelkern: the threads of the task of the caller, as a list of send rights. The system
+    // Tuxintosh: the threads of the task of the caller, as a list of send rights. The system
     // library of the iOS simulator asks for it at the start of each daemon and stops the
     // daemon with "task_threads failed" when it gets no list. Another task gets no answer.
     case gen::MIG_task_threads_from_user: {
@@ -1495,7 +1509,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
         case 2: case 10:  // THREAD_TIME_CONSTRAINT(_WITH_PRIORITY)_POLICY: not real-time, the defaults
           cnt = flavor == 2 ? 4 : 5;
           get_default = 1;
-          // Apfelkern: five milliseconds of computation per ten-millisecond
+          // Tuxintosh: five milliseconds of computation per ten-millisecond
           // constraint. Intel ticks are nanoseconds, iPhone ticks are 1/24 us.
           info[1] = commpage::kFrequency / 200;
           info[2] = commpage::kFrequency / 100;
@@ -1532,7 +1546,7 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
     default:
       break;
   }
-  // Apfelkern: also flag unsupported variants of the vm_map and mach_vm protocols.
+  // Tuxintosh: also flag unsupported variants of the vm_map and mach_vm protocols.
   if ((rq.id >= 3800 && rq.id < 3900) || (rq.id >= 4800 && rq.id < 4900))
     AUDIO_VM_LOG(true, "unsupported id=%u method=%s", rq.id, routine_name(rq.id));
   ILOG(kMissing, "MIG %u %s on kobject %d", rq.id, routine_name(rq.id), static_cast<int>(kind));

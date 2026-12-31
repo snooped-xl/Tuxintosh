@@ -139,10 +139,10 @@ static BOOL registerBundles(NSArray *paths,BOOL remove){
         if(result!=SyncFailure)_errors=0;
         int64_t ms;
         switch(result){
-            case SyncMore: ms=2;break;
-            case SyncIndexing: ms=30;break;
+            case SyncMore: ms=10;break;
+            case SyncIndexing: ms=80;break;
             case SyncDisabled: ms=600;break;
-            case SyncIdle: ms=150LL<<MIN(_idle,(NSUInteger)2);if(_idle<2)_idle++;break;
+            case SyncIdle: ms=200LL<<MIN(_idle,(NSUInteger)2);if(_idle<2)_idle++;break;
             default: ms=600LL<<MIN(_errors,(NSUInteger)3);if(_errors<3)_errors++;break;
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW,ms*NSEC_PER_MSEC),self.linuxQueue,^{[self linuxTick];});

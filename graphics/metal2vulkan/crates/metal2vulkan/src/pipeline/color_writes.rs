@@ -368,7 +368,8 @@ pub(crate) fn conversion_notes(
 /// the function's own (`FunctionArtifact::precision`, `StageIo::rounded_colors`),
 /// `PrecisionNote::HalfOutputPrecision` where an attachment of `StageIo::half_blend_colors`
 /// blends ([`blends_output`]), and `PrecisionNote::HalfOutputFastMathBlend` where one of
-/// `StageIo::half_fast_colors` stores some channel ([`stores_output`]), and
+/// `StageIo::half_fast_colors` stores some channel ([`stores_output`]), excluding an unused
+/// secondary half output in an FP16 fixed-function blend, and
 /// `PrecisionNote::CoverageReadsRoundedAlpha` where the pipeline covers by alpha
 /// (`alpha_to_coverage`, `GraphicsState::alpha_to_coverage`) and the function rounds that alpha to
 /// nearest even ([`rounds_coverage_alpha`]), and `PrecisionNote::SrgbTexelDecode` where an
@@ -416,7 +417,29 @@ pub(crate) fn pipeline_writes(
     if a.interface.io.float_blend_colors.iter().any(one_zero) {
         insert(&mut notes, PrecisionNote::HalfOutputPrecision);
     }
-    let stored = |c: &u32| attachment(c).is_some_and(stores_output);
+    let stored = |c: &u32| {
+        use crate::pipeline::stage_io::IoNumeric;
+        use crate::vk::Format;
+        let Some(s) = attachment(c).filter(|s| stores_output(s)) else {
+            return false;
+        };
+        // half_fast_colors names an attachment even when just its index-1 output is half.
+        // For a fixed FP16 blend that reads only index 0, require that output itself to
+        // be half. Its AIR width survives widening to a 32-bit SPIR-V interface. Keep
+        // the existing note for dual-source equations and shader-computed blends.
+        if matches!(
+            s.format,
+            Format::R16_SFLOAT | Format::R16G16_SFLOAT | Format::R16G16B16A16_SFLOAT
+        ) && s.blend.is_some_and(|b| !b.reads_second_output())
+        {
+            return a.interface.io.outputs.iter().any(|v| {
+                matches!(v.role, IoRole::Color { attachment, index: 0 } if attachment == *c)
+                    && v.ty.numeric == IoNumeric::Float
+                    && v.ty.source_bits == 16
+            });
+        }
+        true
+    };
     if a.interface.io.half_fast_colors.iter().any(stored) {
         insert(&mut notes, PrecisionNote::HalfOutputFastMathBlend);
     }

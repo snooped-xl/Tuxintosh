@@ -23,9 +23,9 @@ int main(int argc,char**argv) {
     alarm(10);
     if (argc==2 || strstr(argv[0],"/ikernel")) {
         assert(prctl(PR_SET_NAME, "launchd",0,0,0)==0);
-        assert(!mkdir("state/apfelkern-metal/boot/.ikernel-shm",0700));
+        assert(!mkdir("state/tuxintosh-metal/boot/.ikernel-shm",0700));
         mark("guest");
-        while(access("state/apfelkern-metal/boot/host-halt",F_OK)!=0) usleep(10000);
+        while(access("state/tuxintosh-metal/boot/host-halt",F_OK)!=0) usleep(10000);
         usleep(120000);
         mark("halted");
         return 'H';
@@ -45,10 +45,10 @@ int main(int argc,char**argv) {
     while(!quit) usleep(10000);
     mark("close-window");
     if(getenv("PRE_MARKER")) {
-        int fd=open("state/apfelkern-metal/boot/host-halt",O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);close(fd);
+        int fd=open("state/tuxintosh-metal/boot/host-halt",O_CREAT|O_EXCL|O_WRONLY,0600);assert(fd>=0);close(fd);
         return 9;
     }
-    mark("state/apfelkern-metal/boot/host-halt");
+    mark("state/tuxintosh-metal/boot/host-halt");
     int s=0;
     assert(waitpid(pid,&s,0)==pid && WEXITSTATUS(s)=='H');
     mark("normal");

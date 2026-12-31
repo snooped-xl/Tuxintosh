@@ -12,7 +12,7 @@
 
 namespace idroid::memobj::snapshot {
 
-// Apfelkern: count newly created private snapshots, not mappings, views or
+// Tuxintosh: count newly created private snapshots, not mappings, views or
 // sparsely allocated writable regions. Saturate rather than wrap at large sizes.
 constexpr uint64_t kBudget = 24ull << 20;
 struct Pressure {
@@ -24,7 +24,7 @@ struct Pressure {
   bool due() const { return bytes >= kBudget; }
 };
 
-// Apfelkern: guest exec stays in the same Linux process. O_CLOEXEC alone
+// Tuxintosh: guest exec stays in the same Linux process. O_CLOEXEC alone
 // does not release a copy of another thread's transient backing descriptor.
 // Freeze only opens/closes across fork, not I/O, mapping or the table scan.
 // VMA references survive independently of the descriptor in both processes.

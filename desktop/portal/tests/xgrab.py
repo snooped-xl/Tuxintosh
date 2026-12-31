@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Run a click-to-lock and scroll test on a new, private, software-only display."""
 import json
+import select
+import struct
 import os
 import runpy
 import socket
@@ -23,7 +25,8 @@ def cursor(base, meta):
     if state['mode'] == 'confined':
         assert (state['width'], state['height']) == (meta['logical_width'], meta['logical_height']), state
         assert 0 <= state['x'] < state['width'] and 0 <= state['y'] < state['height'], state
-    return state['mode']
+    # An ordinary visible pointer, drawn with the client's own image.
+    return None if state['mode'] == 'image' else state['mode']
 
 
 def stop(proc, grace=1):
@@ -39,8 +42,10 @@ def stop(proc, grace=1):
 def run(out, fixture, base, host):
     env = dict(PATH='/usr/bin:/bin', HOME=str(base), XDG_RUNTIME_DIR=str(base),
                TUX_SESSION_DIR=str(base), QT_QPA_PLATFORM='offscreen',
-               APFELKERN_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
+               TUXINTOSH_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
                LIBGL_ALWAYS_SOFTWARE='1', MESA_SHADER_CACHE_DISABLE='true')
+    (base / 'guest/Users/Shared').mkdir(parents=True)
+    env['TUX_MAC_ROOT']=str(base / 'guest')
     host.bind(str(base / 'capture.sock'))
     host.settimeout(.35)
     server = client = satellite = None
@@ -61,8 +66,8 @@ def run(out, fixture, base, host):
         raise AssertionError((detail, lines()))
 
     try:
-        server = subprocess.Popen([out / 'apfelkern-wayland', base], env=env)
-        wait(lambda: (base / 'apfelkern-0').is_socket(), 'private Wayland socket')
+        server = subprocess.Popen([out / 'tuxintosh-wayland', base], env=env)
+        wait(lambda: (base / 'tuxintosh-0').is_socket(), 'private Wayland socket')
         satellite = Satellite(out / 'xwayland-satellite', env)
         assert satellite.listener and int(satellite.display[1:]) >= 10000
         with events.open('wb') as log:
@@ -128,11 +133,63 @@ def run(out, fixture, base, host):
                  (3, 1), (3, 0), (4, 1), (4, 0))], lines()
             print('PASS X11 click capture, 5 isolated XI2 deltas, wheel during lock, '
                   'cursor restoration, right click, refocus and stationary wheel')
+            if '--clipboard' in sys.argv:
+                check_clipboard(base,dict(env, DISPLAY=satellite.display),send)
     finally:
         stop(client)
         if satellite:
             satellite.close(stop)
         stop(server)
+
+
+def check_clipboard(base,env,send):
+    # Only use this fixture's isolated Satellite display and synthetic data.
+    from runpy import run_path
+    png=run_path(str(Path(__file__).with_name('clipboard.py')))['png']()
+    local=base/'guest/Users/Shared/Item A'
+    local.touch()
+    files=(local.as_uri()+'\r\n').encode()
+    for kind,target,payload in [(1,'UTF8_STRING','Hello 東京'.encode()),(2,'image/png',png),(3,'text/uri-list',files)]:
+        expected=payload.replace((base/'guest').as_uri().encode(),b'file://') if kind==3 else payload
+        args=['xclip','-selection','clipboard','-target',target]
+        reply=os.open(base/'input/clip-out',os.O_RDWR|os.O_NONBLOCK)
+        send('copy 702','key 29 1','key 46 1','key 46 0','key 29 0')
+        writer=subprocess.Popen(args+['-quiet','-in'],env=env,stdin=subprocess.PIPE,stderr=subprocess.DEVNULL)
+        try:
+            writer.stdin.write(payload)
+            writer.stdin.close()
+            result=bytearray()
+            while len(result)<len(expected):
+                assert select.select([reply],[],[],3)[0], ('X11 copy timeout',target)
+                data=os.read(reply,4096)
+                sid,token,tag=struct.unpack_from('<III',data)
+                assert (sid,token)==(1,702)
+                if tag<=4084:
+                    result.extend(data[12:12+tag])
+                else:
+                    assert tag==0x80000000|(kind<<28)|len(expected)
+                    assert struct.unpack_from('<I',data,12)[0]==len(result)
+                    result.extend(data[16:16+min(4080,len(expected)-len(result))])
+            assert result==expected
+            send(f'menu 839 {kind}')
+            writer.wait(timeout=4)
+            consumer=subprocess.Popen(args+['-out'],env=env,stdout=subprocess.PIPE)
+            try:
+                assert select.select([reply],[],[],3)[0], ('X11 request timeout',target)
+                assert os.read(reply,4096)==struct.pack('<III4084x',1,839,0)
+                with (base/'input/clip-in').open('wb',buffering=0) as fd:
+                    for pos in range(0,len(expected),4080):
+                        assert fd.write(struct.pack('<IIII4080s',1,839,0x80000000|(kind<<28)|len(expected),pos,expected[pos:pos+4080]))==4096
+                send('deliver 839')
+                got,_=consumer.communicate(timeout=5)
+                assert got==payload,(target,len(got),len(payload))
+            finally:
+                stop(consumer)
+            send('revoke 839')
+            print('PASS X11 clipboard',target,'both directions')
+        finally:
+            os.close(reply)
+            stop(writer)
 
 
 if __name__ == '__main__':

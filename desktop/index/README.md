@@ -28,3 +28,9 @@ The SQLite database has a 4 GiB ceiling. At 3.5 GiB, new document bodies wait so
 The scan and export workers each ask SQLite to release unused cache pages after processing at least 1,024 entries and remaining idle for eight seconds. The catalog and pending changes stay on disk. The volume helper defaults to `GOGC=40` to reduce unused heap during large crawls. An existing `GOGC` setting takes precedence.
 
 Run `./check`, `./check-idle` and `../tests/check-space` on an ordinary Linux filesystem. After building the volume helper, `./check-feed`, `./check-changes` and `./check-volume` exercise disposable FUSE mounts with generated files. No guest session is needed.
+
+## Keeping the desktop responsive
+
+When the Mac agent opens its own catalog, Core Spotlight can return records donated by both filesystems. The initial Mac query excludes URLs below `/Volumes/Linux/` so these records stay in the database until a Linux search needs them. The agent gives this query four seconds and retries an empty or failed result once, up to eight seconds from the first request. Overlapping roots skip directly to the broader query. If the retry yields no records, the broader query uses the remaining time under the original 18-second deadline. Domain and version checks still apply.
+
+The Linux crawler checks pressure at most four times a second. Two recent high CPU readings in the desktop scope, or two consecutive intervals of heavy page eviction with memory or I/O stalls, shorten background work slices. With a 4 KiB page the eviction threshold is 32 MiB/s. Recovery, missing counters or resets clear the corresponding signal. Live edits continue during waits and the database writer releases all transactions before sleeping. A full crawl can take longer. Set `TUX_INDEX_CPU=0` to omit both per-scope counters while keeping global memory and I/O checks, or `TUX_INDEX_YIELD=0` to disable adaptive waits.

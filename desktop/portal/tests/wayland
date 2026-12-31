@@ -9,6 +9,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 "${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/cursor-state.c" -lm -o "$tmp/cursor-state"
 "$tmp/cursor-state"
+"${CC:-cc}" -std=c11 -O2 -Wall -Wextra -Werror "$here/window-state.c" -o "$tmp/window-state"
+"$tmp/window-state"
 protocols=$(pkg-config --variable=pkgdatadir wayland-protocols)
 bindings=()
 for feature in relative-pointer pointer-constraints xdg-decoration xdg-activation xdg-shell; do
@@ -24,8 +26,12 @@ done
 read -r -a flags <<<"$(pkg-config --cflags --libs wayland-client)"
 "${CC:-cc}" -O2 -Wall -Wextra -Wno-missing-field-initializers -I"$tmp" \
     "$here/client.c" "${bindings[@]}" -o "$tmp/client" "${flags[@]}"
-timeout 20 python3 -IB "$here/synthetic.py" "$out/apfelkern-wayland" "$tmp/client"
-timeout 20 python3 -IB "$here/confine.py" "$out/apfelkern-wayland" "$tmp/client"
-timeout 40 python3 -IB "$here/clipboard.py" "$out/apfelkern-wayland" "$tmp/client"
-timeout 20 python3 -IB "$here/actions.py" "$out/apfelkern-wayland" "$tmp/client"
-timeout 20 python3 -IB "$here/pointer_lifecycle.py" "$out/apfelkern-wayland" "$tmp/client"
+"${CC:-cc}" -O2 -Wall -Wextra -Wno-missing-field-initializers -I"$tmp" \
+    "$here/dnd-client.c" "$tmp/xdg-shell-client.c" -o "$tmp/dnd-client" "${flags[@]}"
+timeout 20 python3 -IB "$here/synthetic.py" "$out/tuxintosh-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/confine.py" "$out/tuxintosh-wayland" "$tmp/client"
+timeout 40 python3 -IB "$here/clipboard.py" "$out/tuxintosh-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/dnd.py" "$out/tuxintosh-wayland" "$tmp/dnd-client"
+timeout 20 python3 -IB "$here/actions.py" "$out/tuxintosh-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/pointer_lifecycle.py" "$out/tuxintosh-wayland" "$tmp/client"
+timeout 20 python3 -IB "$here/pacing.py" "$out/tuxintosh-wayland" "$tmp/client"

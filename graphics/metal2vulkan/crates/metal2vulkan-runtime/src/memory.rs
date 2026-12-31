@@ -6,6 +6,8 @@
 //! zeroes nothing ahead of need. A buffer reads zero where
 //! [`Device::new_buffer`](crate::Device::new_buffer) zeroes its range.
 
+mod pressure;
+
 use crate::counters::{Counters, Gauge, Metric, Part, Site};
 use crate::device::{lock, Core};
 use crate::error::{Error, Limit};
@@ -66,7 +68,7 @@ const BASE_ALIGN: u64 = 2 << 20;
 /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
 /// submission made during a free for the rest of it:
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
-pub(crate) const IDLE_AGE_NANOS: u64 = 15_000_000_000;
+pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
 
 /// The idle events: what the device keeps idle is passed over, and due, once this many of the
 /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
@@ -99,7 +101,7 @@ pub(crate) const IDLE_EVENTS: u64 = 1024;
 /// one with no block held, make their memory on their own thread. A further staging region goes
 /// once no span of it has been live for this long, whether or not the device is in use
 /// ([`crate::submit::Work::idle_region`]).
-pub(crate) const QUIET_NANOS: u64 = 20_000_000_000;
+pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
 
 /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
 /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
@@ -107,7 +109,7 @@ pub(crate) const QUIET_NANOS: u64 = 20_000_000_000;
 /// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
 /// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
 /// sixteen units.
-pub(crate) const IDLE_LONG_BYTES: u64 = 1024 << 20;
+pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
 
 /// How soon the block-maker thread reads again a sparse bind that an imported block given back
 /// waits for ([`bound`]): a bind completes with no retirement round to wake the thread where no
@@ -3620,6 +3622,44 @@ fn charge_host(core: &Core, bytes: u64) -> Result<(), Error> {
         })
 }
 
+/// Ask on the Vulkan allocation slow path only. A changing budget may bring
+/// forward the existing idle pass, but cannot deny an allocation or cause a
+/// spill to system RAM. Active and in-flight resources are never candidates.
+fn trim_before_allocation(core: &Core, info: &vk::MemoryAllocateInfo<'_>) {
+    let Some(next) = &core.budget_check else { return };
+    if !pressure::due(next, crate::host_time()) {
+        return;
+    }
+    let mut budget = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+    let mut memory = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budget);
+    // SAFETY: Core owns this physical device's instance and the extension
+    // was enumerated at creation. This is a read-only physical-device query.
+    unsafe {
+        core.instance
+            .vk()
+            .get_physical_device_memory_properties2(core.physical, &mut memory)
+    };
+    let props = memory.memory_properties;
+    let Some(ty) = props.memory_types_as_slice().get(info.memory_type_index as usize) else {
+        return;
+    };
+    let index = ty.heap_index as usize;
+    let Some(heap) = props.memory_heaps_as_slice().get(index) else {
+        return;
+    };
+    if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL)
+        && pressure::trim(
+            heap.size,
+            budget.heap_budget[index],
+            budget.heap_usage[index],
+            info.allocation_size,
+            ALLOCATION_LEN,
+        )
+    {
+        free_idle_inline(core);
+    }
+}
+
 /// [`allocate`] of `info` in its own type, the first, and for Private memory, where that type is
 /// out of device memory, of each other type `bits` allows in the device's order until one is not:
 /// the spill the plan decided, on the allocation's own error and never a budget poll. Returns the
@@ -3692,6 +3732,9 @@ pub(crate) unsafe fn allocate_spilling(
         made
     };
     // The frees done before the first call: one that ends after it gives this call its second.
+    if class == MemoryClass::Private {
+        trim_before_allocation(core, info);
+    }
     let done = core.pool.frees_done();
     let mut result = call(info, false);
     if result.as_ref().is_err_and(|error| short(class, error)) {

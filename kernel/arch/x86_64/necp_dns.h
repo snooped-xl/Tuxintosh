@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: describe the real en0 resolver configuration to Network.framework.
+// Tuxintosh: describe the real en0 resolver configuration to Network.framework.
 // Adapted from tiann/iDroid ca2915208c09509a937cadf853dd00339ddb4754 (kernel/bsd_net.cpp).
 // Wire layouts from XNU bsd/net/necp.h and bsd/net/network_agent.h.
 // The Linux host selects resolvers in hostnet.cpp. An empty list stays empty.
@@ -11,7 +11,7 @@
 #include <cstring>
 #include <string>
 
-namespace apfelkern::necp {
+namespace tuxintosh::necp {
 using Servers = std::array<uint32_t, 4>;  // IPv4, network order, zero padded
 Servers host_servers();
 
@@ -74,4 +74,4 @@ inline std::string dns_plist(const Servers& servers) {
   xml += "</array></dict></plist>";
   return xml;
 }
-}  // namespace apfelkern::necp
+}  // namespace tuxintosh::necp

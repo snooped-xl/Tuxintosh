@@ -1,26 +1,28 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 
-# The kernel side of Apfelkern: static x86_64 programs built with the Android NDK, as iDroid
+# The kernel side of Tuxintosh: static x86_64 programs built with the Android NDK, as iDroid
 # builds ikernel (static, bionic, libc++). A static bionic program needs only the Linux
 # kernel, so it runs on a desktop Linux as it is. Configure with scripts/build-kernel.sh.
 cmake_minimum_required(VERSION 3.22)
-project(apfelkern_kernel LANGUAGES C CXX ASM)
+project(tuxintosh_kernel LANGUAGES C CXX ASM)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-stack-protector
-                    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O3 -march=znver4)
+                    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0)
 
 # The entry point that frees the guest's high address range before the C library starts.
 # Every program that maps guest memory links it.
 add_library(start OBJECT arch/x86_64/start.c)
+# Startup runs before libc initialization, so keep loops self-contained.
+target_compile_options(start PRIVATE -ffreestanding -fno-builtin)
 target_include_directories(start PUBLIC arch/x86_64)
-set(APFELKERN_LINK -static -Wl,-e,apfelkern_start)
+set(TUXINTOSH_LINK -static -Wl,-e,tuxintosh_start)
 
 # The host capability probe (PLAN.md, phase 0).
 add_executable(p0probe ../spikes/p0probe.c $<TARGET_OBJECTS:start>)
 target_include_directories(p0probe PRIVATE arch/x86_64)
-target_link_options(p0probe PRIVATE ${APFELKERN_LINK})
+target_link_options(p0probe PRIVATE ${TUXINTOSH_LINK})
 
 # ikernel for x86_64: the sources of iDroid's kernel/ with the processor code of
 # arch/x86_64. Not built: trap.cpp, commpage.cpp (replaced by the files of the same name in
@@ -44,5 +46,5 @@ add_executable(ikernel-dual EXCLUDE_FROM_ALL main.cpp $<TARGET_OBJECTS:start>)
 target_compile_definitions(ikernel-dual PRIVATE TUX_DUAL_LOGIN=1)
 foreach(target ikernel ikernel-dual)
   target_link_libraries(${target} PRIVATE ikernel-common)
-  target_link_options(${target} PRIVATE ${APFELKERN_LINK})
+  target_link_options(${target} PRIVATE ${TUXINTOSH_LINK})
 endforeach()

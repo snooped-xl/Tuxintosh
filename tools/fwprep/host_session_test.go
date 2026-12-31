@@ -9,7 +9,7 @@ import (
 )
 
 func TestHostSessionUpdate(t *testing.T) {
-	binary := "../../build/guest-session/apfelkern-session"
+	binary := "../../build/guest-session/tuxintosh-session"
 	data, err := os.ReadFile(binary)
 	if os.IsNotExist(err) {
 		t.Skip("build the session first with scripts/build-session.sh")

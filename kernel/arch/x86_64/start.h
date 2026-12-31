@@ -5,4 +5,4 @@
 // shared region's base is SHARED_REGION_BASE_X86_64 of XNU's osfmk/mach/shared_region.h.
 #pragma once
 
-#define APFELKERN_HIGH_LO 0x00007FF800000000ull
+#define TUXINTOSH_HIGH_LO 0x00007FF800000000ull

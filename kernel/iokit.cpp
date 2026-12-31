@@ -3,8 +3,9 @@
 #include "identity.h"
 #include "iokit.h"
 #include "mac_context.h"
+#include "registry_search.h"
 #ifdef __x86_64__
-#include "pc_hardware.h"  // Apfelkern: validated physical monitor dimensions.
+#include "pc_hardware.h"  // Tuxintosh: validated physical monitor dimensions.
 #endif
 
 #include <sys/mman.h>
@@ -31,6 +32,8 @@
 #include "battery.h"
 #include "commpage.h"
 #include "gpu.h"
+#include "gl_drawable.h"
+#include "h264_registry.h"
 #include "hostlink.h"
 #include "iosurface.h"
 #include "ipc.h"
@@ -504,7 +507,7 @@ int add_node(const Value& v, int parent) {
 
 void add_virtual_services() {
   int platform = -1;
-  // Apfelkern: the prepared Intel registry uses the PCI display as the provider.
+  // Tuxintosh: the prepared Intel registry uses the PCI display as the provider.
   // Unlike the phone device tree, it has neither AppleARMPE nor a mobile HID root.
   int display = -1;
   uint64_t top = 0;
@@ -548,15 +551,6 @@ void add_virtual_services() {
     v.s = s;
     return v;
   };
-  auto num = [](uint64_t x, uint32_t bits = 64) {
-    Value v;
-    v.t = Value::kNumber;
-    v.num = x;
-    v.bits = bits;
-    return v;
-  };
-  constexpr uint64_t kVideoRendererID = 0x1020004ull;
-  const gpu::VideoCapsSummary vc = intel ? gpu::video_caps() : gpu::VideoCapsSummary{};
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -567,79 +561,18 @@ void add_virtual_services() {
                   {"MetalPluginName", str("reims-graphics")},
                   {"MetalPluginClassName", str("RgfxMetalDevice")}};
   if (intel) {
-    // Apfelkern: intel_display::attach can publish a second display port.
-    n.props.dict.emplace_back("DisplayPortCount", num(1, 32));
+    // Tuxintosh: intel_display::attach can publish a second display port.
+    Value ports;
+    ports.t = Value::kNumber;
+    ports.num = 1;
+    ports.bits = 32;
+    n.props.dict.emplace_back("DisplayPortCount", ports);
+    if (gpu::native_opengl())
+      n.props.dict.emplace_back("IOGLBundleName", str("AppleMetalOpenGLRenderer"));
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
-    if (vc.decodes_video) {
-      // Match reims-vgpu's RgfxAccelerator::publishVideoCodecs() so AppleGVA /
-      // VideoToolbox loads /Library/GPUBundles/reims-graphics.bundle's
-      // AVD_CreateAVDAccelerator for hardware H.264/HEVC decode & encode.
-      n.props.dict.emplace_back("IODVDBundleName", str("reims-graphics"));
-      n.props.dict.emplace_back("IOGVACodec", str("RgfxVideo"));
-      n.props.dict.emplace_back("IOVARendererID", num(kVideoRendererID, 64));
-      if (vc.encodes_h264) {
-        Value h264;
-        h264.t = Value::kDict;
-        h264.dict = {{"VTRating", num(350, 32)}, {"VTQualityRating", num(50, 32)}};
-        n.props.dict.emplace_back("IOGVAH264EncodeCapabilities", std::move(h264));
-      }
-      if (vc.hevc_decode_profile_count > 0) {
-        Value profiles;
-        profiles.t = Value::kArray;
-        Value details;
-        details.t = Value::kDict;
-        Value profile_detail;
-        profile_detail.t = Value::kDict;
-        profile_detail.dict = {{"VTMaxDecodeLevel", num(vc.hevc_decode_max_level, 32)}};
-        for (uint32_t i = 0; i < vc.hevc_decode_profile_count; ++i) {
-          profiles.arr.push_back(num(vc.hevc_decode_profiles[i], 32));
-          details.dict.emplace_back(std::to_string(vc.hevc_decode_profiles[i]), profile_detail);
-        }
-        Value caps;
-        caps.t = Value::kDict;
-        caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
-                     {"VTPerProfileDetails", std::move(details)}};
-        n.props.dict.emplace_back("IOGVAHEVCDecode", str("1"));
-        n.props.dict.emplace_back("IOGVAHEVCDecodeCapabilities", std::move(caps));
-      }
-    }
+    if (gpu::native_h264()) tuxintosh::h264::publish(n.props, str);
   }
-  const int rgfx_index = static_cast<int>(g_nodes.size());
   publish(std::move(n));
-  if (intel && vc.decodes_video && vc.hevc_encode_max_level > 0) {
-    // Match RgfxAccelerator::publishHevcEncoder(): plain IOService child nub
-    // named IntelAccelerator for AppleGVAHEVCEncoder without affecting Metal.
-    Node hevc_nub;
-    hevc_nub.name = "IntelAccelerator";
-    hevc_nub.cls = "IOService";
-    hevc_nub.chain = {"IOService", "IORegistryEntry", "OSObject"};
-    hevc_nub.id = ++top;
-    hevc_nub.planes = 1;
-    hevc_nub.parent = rgfx_index;
-    hevc_nub.props.t = Value::kDict;
-    Value profiles;
-    profiles.t = Value::kArray;
-    profiles.arr.push_back(num(1, 32));
-    profiles.arr.push_back(num(2, 32));
-    Value detail;
-    detail.t = Value::kDict;
-    detail.dict = {{"VTMaxEncodeLevel", num(vc.hevc_encode_max_level, 32)}};
-    Value details;
-    details.t = Value::kDict;
-    details.dict = {{"1", detail}, {"2", detail}};
-    Value caps;
-    caps.t = Value::kDict;
-    caps.dict = {{"VTSupportedProfileArray", std::move(profiles)},
-                 {"VTPerProfileDetails", std::move(details)},
-                 {"VTRating", num(350, 32)},
-                 {"VTQualityRating", num(50, 32)}};
-    hevc_nub.props.dict = {{"IOGVACodec", str("Gen9")},
-                           {"IOGVAHEVCEncode", str("2")},
-                           {"IOVARendererID", num(kVideoRendererID, 64)},
-                           {"IOGVAHEVCEncodeCapabilities", std::move(caps)}};
-    g_nodes[rgfx_index].children.push_back(static_cast<int>(g_nodes.size()));
-    g_nodes.push_back(std::move(hevc_nub));
-  }
 }
 
 bool conforms(const Node& n, const std::string& cls);
@@ -765,7 +698,7 @@ void add_network_stack() {
 // index is out of range, so without the service it never stops. Nothing here models the SMC's
 // keys: the endpoint has none (its client's selector 2). It hangs below IOResources, in the
 // IOService plane: the device tree's "smc" node is in IODeviceTree's alone.
-// Apfelkern: registry entry from tiann/iDroid 0318f3a5ea84.
+// Tuxintosh: registry entry from tiann/iDroid 0318f3a5ea84.
 // fwprep creates a password-backed local Mac account, independently of
 // the phone passcode model. Inspect only the directory service's authority
 // metadata. Do not parse, cache or log credential material.
@@ -823,86 +756,6 @@ void add_credential_manager() {
 }
 
 mac_context::Table* contexts;
-
-void add_battery() {
-  int parent = -1;
-  uint64_t top = 0;
-  for (size_t i = 0; i < g_nodes.size(); ++i) {
-    if (conforms(g_nodes[i], "IOPMPowerSource")) {
-      g_battery = static_cast<int>(i);
-      return;
-    }
-    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
-    if (g_nodes[i].id > top) top = g_nodes[i].id;
-  }
-  if (parent < 0) return;
-  auto str = [](const char* s) {
-    Value v;
-    v.t = Value::kString;
-    v.s = s;
-    return v;
-  };
-  auto flag = [](bool b) {
-    Value v;
-    v.t = Value::kBool;
-    v.b = b;
-    return v;
-  };
-  auto num = [](uint64_t n) {
-    Value v;
-    v.t = Value::kNumber;
-    v.num = n;
-    v.bits = 64;
-    return v;
-  };
-  Value bdata;
-  bdata.t = Value::kDict;
-  bdata.dict = {
-      {"DesignCapacity", num(5000)},
-      {"NominalChargeCapacity", num(5000)},
-      {"FullAvailableCapacity", num(5000)},
-      {"AppleRawMaxCapacity", num(5000)},
-      {"AppleRawCurrentCapacity", num(0)},
-      {"StateOfCharge", num(0)},
-      {"Voltage", num(0)},
-      {"CycleCount", num(0)},
-  };
-  Node n;
-  n.name = n.cls = "AppleSmartBattery";
-  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
-  n.id = top + 1;
-  n.planes = 1;
-  n.props.t = Value::kDict;
-  n.props.dict = {
-      {"IOClass", str("AppleSmartBattery")},
-      {"IOProviderClass", str("IOResources")},
-      {"IOUserClientClass", str("AppleSmartBatteryManagerUserClient")},
-      {"BatteryInstalled", flag(false)},
-      {"ExternalConnected", flag(false)},
-      {"AppleRawExternalConnected", flag(false)},
-      {"ExternalChargeCapable", flag(false)},
-      {"IsCharging", flag(false)},
-      {"FullyCharged", flag(false)},
-      {"AtCriticalLevel", flag(false)},
-      {"CurrentCapacity", num(0)},
-      {"MaxCapacity", num(100)},
-      {"AppleRawCurrentCapacity", num(0)},
-      {"AppleRawMaxCapacity", num(5000)},
-      {"NominalChargeCapacity", num(5000)},
-      {"DesignCapacity", num(5000)},
-      {"Voltage", num(0)},
-      {"Amperage", num(0)},
-      {"InstantAmperage", num(0)},
-      {"Temperature", num(0)},
-      {"CycleCount", num(0)},
-      {"BatteryData", std::move(bdata)},
-      {"Serial", str("TUXBATTERY001")},
-  };
-  n.parent = parent;
-  g_battery = static_cast<int>(g_nodes.size());
-  g_nodes[parent].children.push_back(g_battery);
-  g_nodes.push_back(std::move(n));
-}
 
 void add_smc() {
   int parent = -1;
@@ -981,7 +834,7 @@ void set_prop(Value& dict, const char* key, Value val) {
   dict.dict.emplace_back(key, std::move(val));
 }
 
-// Apfelkern: the optional Intel GPU control service and display pipe registry.
+// Tuxintosh: the optional Intel GPU control service and display pipe registry.
 #include "intel_display.h"
 #include "intel_timing.h"
 
@@ -1054,6 +907,90 @@ void size_disk() {
   }
 }
 
+void add_battery() {
+  if (!g_enable_battery || g_battery >= 0) return;
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (conforms(g_nodes[i], "IOPMPowerSource")) {
+      g_battery = static_cast<int>(i);
+      return;
+    }
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto num = [](uint64_t n) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = n;
+    v.bits = 64;
+    return v;
+  };
+  Value bdata;
+  bdata.t = Value::kDict;
+  bdata.dict = {
+      {"DesignCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"FullAvailableCapacity", num(5000)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"StateOfCharge", num(0)},
+      {"Voltage", num(0)},
+      {"CycleCount", num(0)},
+  };
+  Node n;
+  n.name = n.cls = "AppleSmartBattery";
+  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", str("AppleSmartBattery")},
+      {"IOProviderClass", str("IOResources")},
+      {"IOUserClientClass", str("AppleSmartBatteryManagerUserClient")},
+      {"BatteryInstalled", flag(false)},
+      {"ExternalConnected", flag(false)},
+      {"AppleRawExternalConnected", flag(false)},
+      {"ExternalChargeCapable", flag(false)},
+      {"IsCharging", flag(false)},
+      {"FullyCharged", flag(false)},
+      {"AtCriticalLevel", flag(false)},
+      {"CurrentCapacity", num(0)},
+      {"MaxCapacity", num(100)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"DesignCapacity", num(5000)},
+      {"Voltage", num(0)},
+      {"Amperage", num(0)},
+      {"InstantAmperage", num(0)},
+      {"Temperature", num(0)},
+      {"CycleCount", num(0)},
+      {"DesignCycleCount9C", num(1000)},
+      {"PermanentFailureStatus", num(0)},
+      {"BatteryHealth", str("Good")},
+      {"BatteryData", std::move(bdata)},
+      {"Serial", str("TUXBATTERY001")},
+  };
+  n.parent = parent;
+  g_battery = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_battery);
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -1093,12 +1030,12 @@ void load() {
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
-  if (g_battery < 0 && g_enable_battery && identity::mac()) add_battery();
+  add_battery();
   add_network_stack();
   add_smc();
   add_haptics();
   if (identity::mac()) add_credential_manager();
-  intel_display::attach();  // Apfelkern: after all permanent registry IDs have been assigned.
+  intel_display::attach();  // Tuxintosh: after all permanent registry IDs have been assigned.
   ILOG(kLoad, "IOKit registry: %zu nodes", g_nodes.size());
 }
 
@@ -1146,6 +1083,40 @@ void read_battery(Value& props) {
   number("InstantAmperage", r.current);
   number("Temperature", static_cast<int64_t>(r.temperature) * 10);  // 0.01 degrees Celsius
   if (r.cycles >= 0) number("CycleCount", r.cycles);
+  auto upsert_num = [](Value& dict, const char* key, uint64_t val) {
+    for (auto& kv : dict.dict) {
+      if (kv.first == key) {
+        kv.second.t = Value::kNumber;
+        kv.second.num = val;
+        kv.second.bits = 64;
+        return;
+      }
+    }
+    Value v;
+    v.t = Value::kNumber;
+    v.num = val;
+    v.bits = 64;
+    dict.dict.emplace_back(key, std::move(v));
+  };
+  auto upsert_str = [](Value& dict, const char* key, const char* val) {
+    for (auto& kv : dict.dict) {
+      if (kv.first == key) {
+        kv.second.t = Value::kString;
+        kv.second.s = val;
+        return;
+      }
+    }
+    Value v;
+    v.t = Value::kString;
+    v.s = val;
+    dict.dict.emplace_back(key, std::move(v));
+  };
+  // Ensure macOS Battery Settings never reports "Service Recommended" due to
+  // missing DesignCycleCount9C / PermanentFailureStatus / BatteryHealth keys.
+  upsert_num(props, "MaxCapacity", 100);
+  upsert_num(props, "DesignCycleCount9C", 1000);
+  upsert_num(props, "PermanentFailureStatus", 0);
+  upsert_str(props, "BatteryHealth", "Good");
   // The gauge's own readings, which the battery's readers (powerlog's battery table among
   // them) take from BatteryData, not from the keys above.
   for (const char* key : {"DesignCapacity", "NominalChargeCapacity", "FullAvailableCapacity", "AppleRawMaxCapacity"})
@@ -1158,7 +1129,7 @@ void read_battery(Value& props) {
 
 const Value& node_properties(int node, Value& snapshot) {
   const Value& props = g_nodes[node].props;
-  // Apfelkern: the GPU wrangler's last AGDC initialization request.
+  // Tuxintosh: the GPU wrangler's last AGDC initialization request.
   if (node == intel_display::display.control && intel_display::active()) {
     snapshot = props;
     set_prop(snapshot, "RgfxInitFlags", make_num(intel_display::shared->init_flags.load(), 32));
@@ -1289,10 +1260,7 @@ bool prop_match(const Value& props, const Value& want) {
 bool matches(int i, const Value& m) {
   const Node& n = g_nodes[i];
   // A program kept from the GPU finds no accelerator, and Metal gives it no device.
-  if ((n.cls == "RgfxAccelerator" || (n.name == "IntelAccelerator" && n.parent >= 0 &&
-                                      g_nodes[n.parent].cls == "RgfxAccelerator")) &&
-      gpu::kept_from_here())
-    return false;
+  if (n.cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
   if (const Value* v = m.get("IOProviderClass"))
     if (!conforms(n, v->s)) return false;
   if (const Value* v = m.get("IOClass"))
@@ -1482,10 +1450,60 @@ void ool_reply(ReplySpec& out, const std::vector<uint8_t>& bytes) {
 struct FrontBuffer {
   std::mutex lock;  // its fields
   uint32_t id = 0;
-  bool pre_read = false;  // Intel display pipe already ran iosurface::cpu_reads()
   hostlink::Picture picture{};
 };
 FrontBuffer g_fronts[2];
+#ifdef __x86_64__
+// Only the primary display worker prepares new frames. Other threads may
+// consume, discard or release them, and must never overwrite a leased slot.
+struct PanelExports {
+  std::atomic<bool> enabled{false};
+  std::atomic<bool> busy[2]{};
+  hostlink::GpuFrame pending{};  // primary front lock
+  unsigned next = 0, misses = 0;
+
+  void discard(hostlink::GpuFrame& f) {
+    if (f.fd < 0) return;
+    ::close(f.fd);
+    busy[f.slot / 2].store(false);
+    f = {};
+  }
+  bool prepare(uint32_t id, hostlink::GpuFrame& out) {
+    if (!enabled.load()) return false;
+    if (misses >= 4) {
+      if (++misses < 72) return false;
+      misses = 0;
+    }
+    iosurface::Props lay;
+    void* base = nullptr;
+    if (!iosurface::hold(id, &lay, &base)) return false;
+    const bool matches = lay.width >= 320 && lay.width <= 4095 &&
+        lay.height >= 320 && lay.height <= 4095 && lay.plane_count == 0 &&
+        lay.bytes_per_element == 4 && lay.element_width == 1 && lay.element_height == 1 &&
+        lay.bytes_per_row >= lay.width * 4 && lay.bytes_per_row <= lay.alloc_size / lay.height;
+    iosurface::unhold(id);  // the pipe holds the surface for the entire transaction
+    if (!matches) return false;
+    for (unsigned i = 0; i < 2; ++i) {
+      const unsigned index = (next + i) % 2;
+      if (busy[index].exchange(true)) continue;
+      out.slot = index * 2;
+      out.width = lay.width;
+      out.height = lay.height;
+      if (!gpu::scanout_copy(id, out)) {
+        busy[index].store(false);
+        ++misses;
+        return false;
+      }
+      next = 1 - index;
+      misses = 0;
+      return true;
+    }
+    return false;
+  }
+};
+PanelExports g_exports;
+thread_local hostlink::GpuFrame t_export;
+#endif
 // The surface a thread of the link reads: held for the read, so its pages stay.
 thread_local uint32_t t_front_read = 0;
 
@@ -1496,20 +1514,16 @@ thread_local uint32_t t_front_read = 0;
 bool front_lock(hostlink::Picture* out, unsigned head) {
   auto& front = g_fronts[head];
   uint32_t id;
-  bool pre_read = false;
   {
     std::lock_guard<std::mutex> hold(front.lock);
     id = front.id;
-    pre_read = front.pre_read;
     iosurface::Props lay;
     void* base = nullptr;
     if (!id || !iosurface::hold(id, &lay, &base)) return false;
     *out = front.picture;
   }
-  // Apfelkern: intel_pipe::refresh() already synchronised and downloaded the
-  // scanout surface before calling present(). Skip the redundant gpu-host
-  // round-trip (which could also stall behind the next frame's GPU writes).
-  if (!pre_read && !iosurface::cpu_reads(id)) {
+  // Tuxintosh: the panel skips this frame on failure and will not unlock it.
+  if (!iosurface::cpu_reads(id, head)) {
     iosurface::unhold(id);
     return false;
   }
@@ -1524,7 +1538,7 @@ void front_unlock() {
 // Whether the last swap went to the screen as the GPU's own picture (the host's display link),
 // so the panel link has nothing to read of it.
 std::atomic<bool> g_front_on_host{false};
-// Apfelkern: a committed GPU frame wakes the panel itself. Avoid rereading
+// Tuxintosh: a committed GPU frame wakes the panel itself. Avoid rereading
 // the same 8 MiB IOSurface each tick while the desktop is stationary.
 std::atomic<bool> g_intel_scanout[2]{};
 
@@ -1532,8 +1546,7 @@ std::atomic<bool> g_intel_scanout[2]{};
 // reads the surface no more. `since_ns` (with by_host): when the compositor gave the swap, which
 // the host times its part of the frame from (kernel/gpu_link.h's kPresent).
 void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* copied = nullptr,
-             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0,
-             bool pre_read = false) {
+             uint64_t since_ns = 0, uint32_t* deferred_front = nullptr, unsigned head = 0) {
   auto& front = g_fronts[head];
   if (copied) *copied = false;
   if (surface_id != front.id) {
@@ -1568,17 +1581,23 @@ void present(uint32_t swap_id, uint32_t surface_id, bool by_host = false, bool* 
       std::lock_guard<std::mutex> hold(front.lock);
       old = front.id;
       front.id = surface_id;
-      front.pre_read = pre_read;
       front.picture = {static_cast<const uint8_t*>(base), w, h, lay.bytes_per_row, rgba16f};
     }
-    // Apfelkern: Intel presents under the pipe mutex. The final release can
+    // Tuxintosh: Intel presents under the pipe mutex. The final release can
     // wait on the GPU. Transfer the old front-buffer hold to the worker.
     if (deferred_front) *deferred_front = old;
     else if (old) iosurface::unhold(old);
-  } else {
-    std::lock_guard<std::mutex> hold(front.lock);
-    front.pre_read = pre_read;
   }
+#ifdef __x86_64__
+  if (!head) {
+    std::lock_guard<std::mutex> hold(front.lock);
+    g_exports.discard(g_exports.pending);
+    if (g_exports.enabled.load() && t_export.fd >= 0 && front.id == surface_id) {
+      g_exports.pending = t_export;
+      t_export = {};
+    }
+  }
+#endif
   hostlink::set_scanout(front_lock, front_unlock, head);
   if (gpu::glass()) g_intel_scanout[head].store(true);
   // The GPU's picture, where the host shows those: the surface's pages are not read at all.
@@ -1723,9 +1742,7 @@ uint64_t swap_event_name(uint32_t port) {
   return data & ~gpu::kEventPortTag;
 }
 
-// Apfelkern: display-pipe transactions from Intel macOS.
-extern std::atomic<uint64_t> g_vbl_page[2];
-void intel_vbl(uint64_t page);
+// Tuxintosh: display-pipe transactions from Intel macOS.
 #include "intel_display_pipe.h"
 
 void swap_end(Swap swap) {
@@ -1758,6 +1775,7 @@ void swap_end(Swap swap) {
 void reset_after_fork() {
   g_iters.reset_after_fork();
   g_conns.reset_after_fork();
+  gl_drawable::after_fork();
   if (gpu::glass()) intel_pipe::after_fork();
   new (&g_load_lock) Lock();
   if (!g_loaded.load(std::memory_order_relaxed)) {  // another thread of the parent's was at it, perhaps
@@ -2015,102 +2033,13 @@ struct PointerDelivery {
   }
 };
 
-// Lossless keyboard delivery: never drop a key-down or key-up when WindowServer
-// lags behind or misses a wake notification.
-struct KeyboardDelivery {
-  struct Event {
-    uint32_t size;
-    uint8_t data[128];
-  };
-  static constexpr size_t kLimit = 512;
-  std::deque<Event> pending;
-  std::condition_variable changed;
-  bool armed = false;
-  int node = -1;
-  pid_t worker = 0;
-  bool post(HidService& d, const void* data, uint32_t size) {
-    auto result = HidRing{d.queue}.push(data, size);
-    if (result == HidRing::Result::wake) hid_wake(d);
-    return result != HidRing::Result::full;
-  }
-  void drain(HidService& d) {
-    while (!pending.empty()) {
-      const auto& e = pending.front();
-      if (!post(d, e.data, e.size)) break;
-      pending.pop_front();
-    }
-  }
-  static void* monitor(void* arg) {
-    auto& self = *static_cast<KeyboardDelivery*>(arg);
-    std::unique_lock<std::mutex> lock(g_hid_lock);
-    for (;;) {
-      self.changed.wait(lock, [&] { return self.armed; });
-      unsigned delay = self.pending.empty() ? 15 : 2;
-      unsigned stalled = 0;
-      uint32_t last = UINT32_MAX;
-      while (self.armed) {
-        self.changed.wait_for(lock, std::chrono::milliseconds(delay));
-        HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsageKeyboard);
-        if (!d || d->node != self.node || !d->notify_port || !d->queue) {
-          self.pending.clear();
-          self.armed = false;
-          break;
-        }
-        const HidRing ring{d->queue};
-        uint32_t h = ring.head();
-        if (h == ring.tail() && self.pending.empty()) {
-          self.armed = false;
-          break;
-        }
-        if (h != last) { last = h; stalled = 0; }
-        else ++stalled;
-        if (stalled && h != ring.tail() && !ipc::peek(d->notify_port, nullptr)) hid_wake(*d);
-        self.drain(*d);
-        delay = stalled >= 5 ? 200 : (stalled >= 2 || self.pending.empty()) ? 15 : 2;
-      }
-    }
-  }
-  void enqueue(HidService& d, const void* data, uint32_t size) {
-    if (size > sizeof(Event::data)) return;
-    if (worker != getpid()) {
-      pthread_t thread;
-      if (create_host_thread(&thread, nullptr, monitor, this) != 0) {
-        if (HidRing{d.queue}.push(data, size) != HidRing::Result::posted &&
-            !ipc::peek(d.notify_port, nullptr)) hid_wake(d);
-        return;
-      }
-      pthread_detach(thread);
-      worker = getpid();
-    }
-    if (node != d.node) { pending.clear(); node = d.node; }
-    const bool buffered = !pending.empty();
-    if (buffered) drain(d);
-    if (!pending.empty() || !post(d, data, size)) {
-      if (pending.size() < kLimit) {
-        auto& e = pending.emplace_back();
-        e.size = size;
-        memcpy(e.data, data, size);
-      }
-    }
-    if (!armed || (!buffered && !pending.empty())) {
-      armed = true;
-      changed.notify_one();
-    }
-  }
-};
-
 // The HID client owns its queue and notification port for the life of this
-// process. Do not start workers in clients which never receive pointer/keyboard input.
+// process. Do not start workers in clients which never receive pointer input.
 void hid_enqueue(HidService& d, const void* data, uint32_t size) {
   if (!d.queue || !d.notify_port) return;
   if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsagePointer) {
     static PointerDelivery* const pointer = new PointerDelivery();
     pointer->enqueue(d, data, size);
-    return;
-  }
-  if (d.usage_page == kUsagePageGenericDesktop && d.usage == kUsageKeyboard) {
-    static KeyboardDelivery* const keyboard = new KeyboardDelivery();
-    keyboard->enqueue(d, data, size);
     return;
   }
   auto result = HidRing{d.queue}.push(data, size);
@@ -2445,7 +2374,7 @@ void pointer_from_host(HidService& d, double dx, double dy, uint32_t button_mask
   hid_enqueue(d, &q, sizeof q);
 }
 
-// Apfelkern: absolute positions for normal input, relative counts when the host has
+// Tuxintosh: absolute positions for normal input, relative counts when the host has
 // captured the mouse. Both paths share button history and real HID button children.
 void mouse_from_host(HidService& d, float x, float y, uint32_t button_mask, uint64_t time_ns,
                      bool relative, bool host_scaled = false) {
@@ -2639,7 +2568,7 @@ void input_from_host(const hostlink::Input& in) {
     if (d) enqueue_key(*d, page, usage, in.b != 0);
   } else if (in.kind == hostlink::Input::kWheel) {
 #ifdef __x86_64__
-    // Apfelkern: the wheel of a mouse. On a Mac its scroll events come from the pointer
+    // Tuxintosh: the wheel of a mouse. On a Mac its scroll events come from the pointer
     // service. From the consumer control service (iDroid: a watch's crown) they have no
     // effect on a window.
     HidService* d = hid_service_for(kUsagePageGenericDesktop, kUsagePointer);
@@ -2744,7 +2673,7 @@ uint64_t num_of(const Value& d, const char* key) {
   return v && v->t == Value::kNumber ? v->integer() : 0;
 }
 
-// Apfelkern: the frame buffer of an Intel Mac's graphics card (IOFramebuffer, which Apple
+// Tuxintosh: the frame buffer of an Intel Mac's graphics card (IOFramebuffer, which Apple
 // publishes in IOGraphics: the selectors, the memory types and the layouts below are those of
 // IOFramebufferUserClient.cpp, IOGraphicsTypes.h and IOFramebufferShared.h). The card has no
 // driver for its processor, so the window server draws the screen with the CPU into the
@@ -2768,7 +2697,7 @@ bool fb_lock(hostlink::Picture* out, unsigned head) {
 }
 void fb_unlock() {}
 
-// Apfelkern: the vertical blank fields shared with WindowServer, at the
+// Tuxintosh: the vertical blank fields shared with WindowServer, at the
 // StdFBShmem_t offsets published in IOGraphics/IOFramebufferShared.h.
 // Keep these on the same mach_absolute_time grid as the Intel display pipe.
 // Publish the timestamp last, after period and count are coherent.
@@ -2791,35 +2720,11 @@ void intel_vbl(uint64_t page) {
 
 void* fb_watch(void* opaque) {
   const unsigned head = static_cast<Framebuffer*>(opaque) == &g_framebuffers[1] ? 1u : 0u;
-  // Align wakeups directly to intel_vbl()'s commpage::absolute_time() grid
-  // (+50 us guard) so WindowServer's StdFBShmem_t vblCount advances strictly
-  // monotonically (+1) at exact panelRefreshHz() spacing with zero phase beat.
-  constexpr uint64_t second = 1000000000ull;
-  uint64_t next_abs_tick = 0;
-  int last_hz = 0;
+  hostlink::PanelPacer pacer;
   for (;;) {
-    const int hz = hostlink::panelRefreshHz();
-    const uint64_t now_abs = commpage::absolute_time();
-    const uint64_t cur_abs_tick = (now_abs / second) * static_cast<uint64_t>(hz) +
-                                  ((now_abs % second) * static_cast<uint64_t>(hz)) / second;
-    if (hz != last_hz || next_abs_tick <= cur_abs_tick || next_abs_tick > cur_abs_tick + 2) {
-      last_hz = hz;
-      next_abs_tick = cur_abs_tick + 1;
-    }
-    const uint64_t sec = next_abs_tick / static_cast<uint64_t>(hz);
-    const uint64_t sub = next_abs_tick % static_cast<uint64_t>(hz);
-    const uint64_t due_abs = sec * second + (sub * second + static_cast<uint64_t>(hz) - 1) / static_cast<uint64_t>(hz) + 50000ull;
-    if (due_abs > now_abs) {
-      timespec mono{};
-      clock_gettime(CLOCK_MONOTONIC, &mono);
-      const uint64_t target_mono = static_cast<uint64_t>(mono.tv_sec) * second +
-                                   static_cast<uint64_t>(mono.tv_nsec) + (due_abs - now_abs);
-      timespec due_ts{static_cast<time_t>(target_mono / second), static_cast<long>(target_mono % second)};
-      while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &due_ts, nullptr) == EINTR) {}
-    }
-    ++next_abs_tick;
-    intel_vbl(g_vbl_page[head].load(std::memory_order_relaxed));
-    if (!g_intel_scanout[head].load(std::memory_order_relaxed)) hostlink::changed(false, head);
+    pacer.wait(hostlink::panelRefreshHz());
+    intel_vbl(g_vbl_page[head].load());
+    if (!g_intel_scanout[head].load()) hostlink::changed(false, head);
   }
   return nullptr;
 }
@@ -2839,7 +2744,7 @@ bool fb_ready(const Node& n) {
   return true;
 }
 
-// Apfelkern: only the server (type 0) maps a display for scanout. A shared
+// Tuxintosh: only the server (type 0) maps a display for scanout. A shared
 // client (type 1) can query modes or map memory first, even in this process.
 // A rejected map or a property query must not claim the panel or a VBL thread.
 int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
@@ -2850,7 +2755,7 @@ int32_t fb_map(const Node& n, uint32_t client_type, uint32_t mtype) {
   if ((mtype == kFbCursorMemory && !fb.cursor) || !fb_ready(n)) return kIOReturnNoMemory;
   if (client_type != 0 || fb.watched.exchange(true)) return 0;
 
-  // Apfelkern: a pipe may already have installed the first IOSurface. Keep the
+  // Tuxintosh: a pipe may already have installed the first IOSurface. Keep the
   // same unlock callback across transitions so an outstanding read is released.
   if (intel_display::active()) {
     std::lock_guard<std::mutex> hold(front.lock);
@@ -2933,12 +2838,12 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       put(8, static_cast<uint32_t>(hostlink::panelRefreshHz()) << 16, 4);  // Hz, 16.16
       put(16, 0x7, 4);      // valid, safe, default
 #ifdef __x86_64__
-      // Apfelkern: IOGraphicsTypes.h, IODisplayModeInformation.imageWidth
+      // Tuxintosh: IOGraphicsTypes.h, IODisplayModeInformation.imageWidth
       // and imageHeight are UInt16 millimeters, independent of resolution.
       if (gpu::glass() && n.cls == "IONDRVFramebuffer" && obytes.size() >= 24 &&
-          apfelkern::pc::width_mm && apfelkern::pc::height_mm) {
-        put(20, apfelkern::pc::width_mm, 2);
-        put(22, apfelkern::pc::height_mm, 2);
+          tuxintosh::pc::width_mm && tuxintosh::pc::height_mm) {
+        put(20, tuxintosh::pc::width_mm, 2);
+        put(22, tuxintosh::pc::height_mm, 2);
       }
 #endif
       return 0;
@@ -2955,13 +2860,13 @@ int32_t fb_method(const Node& n, uint32_t selector, const std::vector<uint64_t>&
       if (oscal.empty()) return kIOReturnBadArgument;
       oscal[0] = 0;
       return 0;
-    case 18:  // Apfelkern: IOFramebuffer::extGetAttribute, the last state set by WindowServer.
+    case 18:  // Tuxintosh: IOFramebuffer::extGetAttribute, the last state set by WindowServer.
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return kIOReturnUnsupported;
       if (oscal.empty()) return kIOReturnBadArgument;
       oscal[0] = intel_display::shared->wsaa[head].load();
       return 0;
-    case 19: {  // Apfelkern: IOFramebuffer::extSetAttribute, including CPU/GPU transitions.
+    case 19: {  // Tuxintosh: IOFramebuffer::extSetAttribute, including CPU/GPU transitions.
       if (!intel_display::active() || in.empty() || in[0] != intel_display::kWindowServerActive)
         return 0;
       if (in.size() < 2) return kIOReturnBadArgument;
@@ -3081,7 +2986,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (kind == Kobj::kIoIterator) { out.cstr("IOUserIterator", 15); return true; }
       if (kind == Kobj::kIoConnect) { out.cstr("IOUserClient", 13); return true; }
       if (!need_node()) return true;
-      // Apfelkern: CoreDisplay reads the Reims framebuffer class via this call.
+      // Tuxintosh: CoreDisplay reads the Reims framebuffer class via this call.
       const Value* override_name = intel_display::is_framebuffer(node) && intel_display::active()
           ? g_nodes[node].props.get("IOClassNameOverride") : nullptr;
       const std::string& c = override_name ? override_name->s : g_nodes[node].cls;
@@ -3219,7 +3124,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       out.cstr(p.c_str(), p.size() + 1);
       return true;
     }
-    case 2885: {  // Apfelkern: io_registry_entry_get_path_ool(plane) -> path, path_ool, path_oolCnt
+    case 2885: {  // Tuxintosh: io_registry_entry_get_path_ool(plane) -> path, path_ool, path_oolCnt
       // The path comes in the message. The out-of-line copy is for a path of 4096 bytes or more.
       if (!need_node()) return true;
       std::string p = path_of(node, rd.cstr());
@@ -3246,7 +3151,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2833 || rq.id == 2806) {
         uint32_t options = rd.u32();
         int start = rq.id == 2806 ? (bit == 2 ? g_dt_root : 0) : node;
-        // Apfelkern: option 2 (kIORegistryIterateParents, IOKitKeys.h) walks up. iDroid walks
+        // Tuxintosh: option 2 (kIORegistryIterateParents, IOKitKeys.h) walks up. iDroid walks
         // the children for it, and diskarbitrationd then finds no drive above a medium.
         if (start >= 0 && rq.id == 2833 && (options & 2)) {
           for (int up = g_nodes[start].parent; up >= 0; up = g_nodes[up].parent) {
@@ -3296,8 +3201,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       }
       const Value* v = nullptr;
       Value snapshot;
-      for (int c = node; c >= 0 && !v; c = (options & 2) ? g_nodes[c].parent : -1)
+      tuxintosh::registry::search(g_nodes, node, g_dt_root, plane, options, [&](int c) {
+        if (g_nodes[c].cls == "RgfxAccelerator" && gpu::kept_from_here()) return false;
         v = node_properties(c, snapshot).get(nm.c_str());
+        return v != nullptr;
+      });
       // Once a process for each: the compositor asks its display for two of them (underrun,
       // IdleState) every few frames.
       if (log_on(Log::kMissing) &&
@@ -3400,7 +3308,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       if (conforms(n, "IOFramebuffer")) {
-        // Apfelkern: the cursor's shared memory, the card's memory, or an aperture of it.
+        // Tuxintosh: the cursor's shared memory, the card's memory, or an aperture of it.
         if (int32_t r = fb_map(n, c.type, mtype)) { out.ret = r; return true; }
         ILOG(kMissing, "IOConnectMapMemory %s type %u", n.cls.c_str(), mtype);
         const auto& fb = g_framebuffers[intel_display::index_of(n)];
@@ -3465,6 +3373,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       if (rq.id == 2816 && conn) {
         if (conforms(g_nodes[conn->node], gpu::kServiceClass)) {
           if (gpu::glass() && conn->type == 4) intel_pipe::close(rq.kobj_data);
+          else if (gl_drawable::client(conn->type)) gl_drawable::close(rq.kobj_data);
           else gpu::close(conn->type);
         }
         release_fast_path(*conn);
@@ -3496,10 +3405,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         out.u32(0);  // result
         return true;
       }
-      if (conforms(g_nodes[node], gpu::kServiceClass) && !(gpu::compositor() && type == 4)) {
+      const bool gl = conforms(g_nodes[node], gpu::kServiceClass) && gl_drawable::client(type);
+      if (gl && !gpu::native_opengl()) { out.ret = kIOReturnUnsupported; return true; }
+      if (!gl && conforms(g_nodes[node], gpu::kServiceClass) && !(gpu::compositor() && type == 4)) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
       const uint64_t opened = g_conns.add(node, type);
+      if (gl && !gl_drawable::open(opened, type)) { out.ret = kIOReturnNoMemory; return true; }
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
         if (!m || m->sensor != hostlink::kDeviceMotion) { out.ret = kIOReturnUnsupported; return true; }
@@ -3527,7 +3439,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       uint64_t data = 0;
       const bool ours = conn && conn->type == gpu::kBundleClient &&
                         conforms(g_nodes[conn->node], gpu::kServiceClass);
-      // Apfelkern: the window server gives the HID system each frame buffer's connection (in
+      // Tuxintosh: the window server gives the HID system each frame buffer's connection (in
       // XNU, IOHIDSystem then knows the screen: its bounds, where the cursor is drawn).
       // The screen's bounds come here with the frame buffer's own calls.
       uint64_t peer = 0;
@@ -3557,7 +3469,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         return true;
       }
       bool async = rq.id == 2866;
-      // Apfelkern: preserve the reference words of the WindowServer callback.
+      // Tuxintosh: preserve the reference words of the WindowServer callback.
       std::vector<uint64_t> async_refs;
       if (async) {
         const uint32_t nref = rd.u32();
@@ -3612,7 +3524,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       std::vector<uint8_t> obytes(inband_out);
       std::vector<uint64_t> oscal(scalar_out);
       if (cls == "AppleCredentialManager") {
-#ifdef APFELKERN_CONTEXT_LAB
+#ifdef TUXINTOSH_CONTEXT_LAB
         // Test guest only. Identify the length prefix, never log context data.
         if (selector == 0 && inband.size() >= 33 && uint8_t(inband[4]) == 0x28) {
           uint32_t n=0,count=0;
@@ -3638,7 +3550,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         }
         out.ret = mac_context::method(*contexts, proc::cred().euid, proc::self_pid(), now_ns(),
                                       selector, inband, obytes, oscal);
-#ifdef APFELKERN_CONTEXT_LAB
+#ifdef TUXINTOSH_CONTEXT_LAB
         logf("ctx-lab pid=%d sel=%u cmd=%x ver=%d length=%zu room=%u sc=%u result=%x",
              proc::self_pid(), selector, inband.size() >= 8 ? uint8_t(inband[4]) : 0,
              inband.size() >= 8 ? uint8_t(inband[7]) : 0, inband.size(), inband_out, scalar_out, out.ret);
@@ -3650,7 +3562,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (out.ret) return true;
       } else if (cls == "AppleAPFSContainer" && selector == 9 && inband.size() >= 4 && inband_out >= 2) {
         // volume role (APFS_VOL_ROLE_*, u16) by 0-based volume index, in the volumes' order.
-        // Apfelkern: the RoleValue of the container's volumes in the registry, so that a
+        // Tuxintosh: the RoleValue of the container's volumes in the registry, so that a
         // container with other volumes (the Intel root's) answers its own.
         uint32_t idx;
         memcpy(&idx, inband.data(), 4);
@@ -3662,7 +3574,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         const uint16_t r = static_cast<uint16_t>(role->num);
         memcpy(obytes.data(), &r, 2);
       } else if (cls == "com_apple_filesystems_lifs") {
-        // Apfelkern: the driver of the file system modules (LiveFS). fskitd makes call 1 at
+        // Tuxintosh: the driver of the file system modules (LiveFS). fskitd makes call 1 at
         // its start and ends when the call fails. No module mounts a volume here, so each
         // call succeeds with zeroes.
       } else if (cn.type == kHidFastPathClientType && conforms(g_nodes[cn.node], "IOHIDEventService")) {
@@ -3684,6 +3596,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
                                      ool_addr, ool_out, ool_written, async && rq.nports ? rq.ports[0] : 0, async_refs);
         if (out.ret) return true;
         inband_out = static_cast<uint32_t>(obytes.size());
+      } else if (gl_drawable::client(cn.type) && conforms(g_nodes[cn.node], gpu::kServiceClass)) {
+        if (async || ool_out) { out.ret = kIOReturnUnsupported; return true; }
+        out.ret = gl_drawable::method(rq.kobj_data, selector, scalars, inband, oscal, obytes);
+        if (out.ret) {
+          ILOG(kMissing, "GL drawable type %u method %u -> %#x", cn.type, selector, out.ret);
+          return true;
+        }
       } else if (conforms(g_nodes[cn.node], gpu::kServiceClass)) {
         std::vector<uint8_t> so;
         int32_t r = gpu::method(cn.type, selector, scalars, inband, ool_addr && ool_out ? ool_out : inband_out,
@@ -3942,7 +3861,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (r) { out.ret = r; return true; }
         inband_out = static_cast<uint32_t>(obytes.size());
       } else if (cn.node == intel_display::display.control && intel_display::active()) {
-        // Apfelkern: AGDC's 0x711 capability table travels out of line.
+        // Tuxintosh: AGDC's 0x711 capability table travels out of line.
         const bool indirect = ool_addr && ool_out;
         std::vector<uint8_t> answer;
         int32_t r = intel_display::attribute(selector, inband, indirect ? ool_out : inband_out, answer);
@@ -3963,7 +3882,7 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
           inband_out = static_cast<uint32_t>(obytes.size());
         }
       } else if (cls == "AppleGPUWrangler") {
-        // Apfelkern: the service of an Intel Mac that tells the window server which graphics
+        // Tuxintosh: the service of an Intel Mac that tells the window server which graphics
         // cards there are. The interface is what GPUWrangler.framework asks for: the
         // selectors and the sizes are those of its calls, the fields those its accessors read.
         //   0xa0000001 (u32 version) -> u32: the client says which version it speaks.
@@ -4039,8 +3958,29 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
 void init() {
   g_latest_motion = shm::make<LatestMotion>();
   contexts = new (shm::alloc(sizeof(mac_context::Table))) mac_context::Table{};
-  // Apfelkern: allocate once before forking, before the optional GPU attaches.
+  // Tuxintosh: allocate once before forking, before the optional GPU attaches.
   intel_display::shared = new (shm::alloc(sizeof(intel_display::Shared))) intel_display::Shared{};
 }
 
 }  // namespace idroid::iokit
+
+#ifdef __x86_64__
+namespace idroid::hostlink {
+void set_gpu_panel(bool enabled) {
+  std::lock_guard<std::mutex> hold(iokit::g_fronts[0].lock);
+  iokit::g_exports.enabled.store(enabled);
+  if (!enabled) iokit::g_exports.discard(iokit::g_exports.pending);
+}
+bool take_gpu_frame(GpuFrame* out) {
+  std::lock_guard<std::mutex> hold(iokit::g_fronts[0].lock);
+  auto& ready = iokit::g_exports.pending;
+  if (ready.fd < 0) return false;
+  *out = ready;
+  ready = {};
+  return true;
+}
+void release_gpu_slot(uint32_t slot) {
+  if (slot == 0 || slot == 2) iokit::g_exports.busy[slot / 2].store(false);
+}
+}  // namespace idroid::hostlink
+#endif

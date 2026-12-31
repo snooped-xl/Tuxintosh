@@ -12,10 +12,10 @@ static id<MTLRenderPipelineState> buildPipeline(BOOL opaque) {
     "}\n"
     "fragment float4 app_pixel(V in [[stage_in]], texture2d<float> src [[texture(0)]]) {\n"
     "  constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);\n"
-    "  return src.sample(linearSampler, in.uv, level(0));\n"
+    "  return src.sample(linearSampler, in.uv);\n"
     "}\n";
     if(opaque)
-        source=[source stringByReplacingOccurrencesOfString:@"return src.sample(linearSampler, in.uv, level(0));" withString:@"return float4(src.sample(linearSampler, in.uv, level(0)).rgb, 1.0);"];
+        source=[source stringByReplacingOccurrencesOfString:@"return src.sample(linearSampler, in.uv);" withString:@"return float4(src.sample(linearSampler, in.uv).rgb, 1.0);"];
     NSError *err=nil;
     id<MTLLibrary> lib=[gpu newLibraryWithSource:source options:nil error:&err];
     if(lib) {

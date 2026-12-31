@@ -79,34 +79,21 @@ int main(int argc,char **argv) {
         BOOL command=toolbar || (argc==2 && (!strcmp(argv[1],"-c") || !strcmp(argv[1],"-ic") ||
                                             !strcmp(argv[1],"-up") || !strcmp(argv[1],"-upi")));
         if(argc>1 && (!command || !fromBridge()))return 64;
-        NSString *bid=NSBundle.mainBundle.bundleIdentifier;
-        if([bid isEqualToString:@"com.apple.screenshot.launcher"]) {
-            // Official Screenshot.app redirected here because SystemUIServer is absent:
-            // re-launch via Tuxintosh Screenshot.app so TCC attributes capture cleanly.
-            char *const openArgs[]={"/usr/bin/open","-a","/Applications/Tuxintosh Screenshot.app",NULL};
-            pid_t child;
-            if(posix_spawn(&child,openArgs[0],NULL,NULL,openArgs,environ)==0) {
-                int st=0;
-                waitpid(child,&st,0);
-                return 0;
-            }
-            return runAppleTool("-uUpi");
-        }
-        if(![bid isEqualToString:@"org.tuxintosh.Screenshot"])return 78;
+        if(![NSBundle.mainBundle.bundleIdentifier isEqualToString:@"org.tuxintosh.Screenshot"])return 78;
         registerApplication();
         // Apple owns the toolbar and checks permission when the user
         // chooses Capture or Record. Showing controls is always available.
         if(toolbar)return runAppleTool(argv[1]);
         BOOL allowed=CGPreflightScreenCaptureAccess();
-        if(!allowed){
-            allowed=CGRequestScreenCaptureAccess();
-            if(!allowed){
-                offerSettings(NO);
-                return 77;
+        if(!allowed || !command){
+            if(!allowed)allowed=CGRequestScreenCaptureAccess();
+            if(!allowed || !command){
+                offerSettings(allowed);
+                return allowed ? 0 : 77;
             }
-            // Never capture the permission UI on a shortcut; if opened directly, show the toolbar.
-            if(command)return 0;
+            // Never capture the permission UI. Let the user try again.
+            return 0;
         }
-        return runAppleTool(command ? argv[1] : "-uUpi");
+        return runAppleTool(argv[1]);
     }
 }

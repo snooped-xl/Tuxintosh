@@ -53,7 +53,7 @@ struct Desc {
   uint8_t* rights;
   uint64_t guard_ctx;
   uint16_t guard_flags;
-  uint32_t port_gen;  // Apfelkern: generation of a queued task exception right, zero otherwise
+  uint32_t port_gen;  // Tuxintosh: generation of a queued task exception right, zero otherwise
 };
 
 struct Msg {
@@ -61,7 +61,7 @@ struct Msg {
   uint32_t bits;
   uint32_t id;
   uint32_t dest_right;
-  // Apfelkern: the message holds one send right of its destination port (copyin counted it).
+  // Tuxintosh: the message holds one send right of its destination port (copyin counted it).
   bool dest_counted;
   // Set by kernel constructors only. Neither msgh_id nor the supplied message
   // bits or payload can confer the kernel's identity on a user message.
@@ -160,7 +160,7 @@ struct Entry {
   bool used;
   bool recv;
   bool pset;
-  uint8_t guard_flags;  // Apfelkern: receiver's guard state, separate from a plain context
+  uint8_t guard_flags;  // Tuxintosh: receiver's guard state, separate from a plain context
   uint32_t port;
   uint32_t port_gen;
   uint32_t send_urefs;
@@ -180,7 +180,7 @@ struct Task {
   uint32_t task_port;           // port id of its task port
   uint32_t special[16];         // special ports (port ids, a send right each)
   uint32_t registered[3];       // mach_ports_register / PSPA_REGISTERED_PORTS
-  exceptions::Action handlers[exceptions::kTypes];  // Apfelkern: an owned send right per type
+  exceptions::Action handlers[exceptions::kTypes];  // Tuxintosh: an owned send right per type
   uint32_t name_next;
   uint32_t name_hi;             // one past highest name index ever allocated in this task
   std::atomic<uint32_t> events; // kevent notifications for this task (shared futex)
@@ -247,7 +247,7 @@ struct WakeBatch {
 };
 thread_local WakeBatch* g_wakes = nullptr;
 
-// Apfelkern: release GPU surfaces and queued file descriptions outside
+// Tuxintosh: release GPU surfaces and queued file descriptions outside
 // the IPC lock. The channel tag is above the range of all surface IDs.
 struct GoneHandles {
   static constexpr int kInline = 16;
@@ -259,7 +259,7 @@ struct GoneHandles {
     else extra.push_back(id);
   }
   static void release(uint64_t id) {
-    if (apfelkern::channels::tagged(id)) apfelkern::channels::drop(id);
+    if (tuxintosh::channels::tagged(id)) tuxintosh::channels::drop(id);
     else iosurface::port_gone(static_cast<uint32_t>(id));
   }
   void flush() {
@@ -664,7 +664,7 @@ void eventlink_end(Port& p) {
   wake(static_cast<uint32_t>(&p - g->ports));
 }
 
-// Apfelkern: a whole name can own many sends. Run the last-right action only once.
+// Tuxintosh: a whole name can own many sends. Run the last-right action only once.
 void drop_send(uint32_t id, uint32_t count = 1) {
   if (!count || !id || id == kDead) return;
   Port& p = g->ports[id];
@@ -679,9 +679,9 @@ void drop_send(uint32_t id, uint32_t count = 1) {
     }
     if (p.used && p.kind == Kind::kKobj && handle_object(p.kobj)) {
       if (p.kobj == mig::Kobj::kMemEntry && p.alive) memobj::port_gone(p.kobj_data);
-      if (p.kobj == mig::Kobj::kFileport && p.alive && apfelkern::channels::tagged(p.kobj_data)) {
+      if (p.kobj == mig::Kobj::kFileport && p.alive && tuxintosh::channels::tagged(p.kobj_data)) {
         if (g_gone_handles) g_gone_handles->push(p.kobj_data);
-        else apfelkern::channels::drop(p.kobj_data);
+        else tuxintosh::channels::drop(p.kobj_data);
       }
       if (p.kobj == mig::Kobj::kIoSurface && p.alive) {
         uint32_t sid = static_cast<uint32_t>(p.kobj_data);
@@ -733,7 +733,7 @@ void destroy_msg(Msg* m) {
   release_right(m->reply_port, m->reply_right);
   for (uint32_t i = 0; i < m->ndesc; ++i) {
     Desc& d = m->descs[i];
-    // Apfelkern: a handler may have died and its port slot been reused in transit.
+    // Tuxintosh: a handler may have died and its port slot been reused in transit.
     if ((d.type == 0 || d.type == 4) && (!d.port_gen || port_alive(d.port, d.port_gen)))
       release_right(d.port, d.right);
     shm::free(d.data);
@@ -947,7 +947,7 @@ uint32_t insert_in(int t, uint32_t id, uint8_t right) {
   if (right == R_SEND) e->send_urefs++;
   else if (right == R_RECEIVE) {
     e->recv = true;
-    e->guard_flags = 0;  // Apfelkern: a newly received right has no local guard
+    e->guard_flags = 0;  // Tuxintosh: a newly received right has no local guard
     p.recv_task = t;
     if (p.kind == Kind::kTimer && t == g_task) {
       if (g_ntimers < kTimerList) g_timers[g_ntimers++] = id;
@@ -1000,7 +1000,7 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
       break;
     case 17:  // MOVE_SEND
       if (!e->send_urefs) return false;
-      // Apfelkern: the name of the task's own port keeps its last reference, as
+      // Tuxintosh: the name of the task's own port keeps its last reference, as
       // port_deallocate and port_mod_refs keep it. On XNU this name is pinned. Chromium
       // sends its task port with MOVE_SEND. Without the name, each later call to the
       // kernel through mach_task_self fails with MACH_SEND_INVALID_DEST.
@@ -1044,7 +1044,7 @@ bool copyin(uint32_t name, uint32_t disposition, uint32_t* id_out, uint8_t* righ
   return true;
 }
 
-// Apfelkern: check both ordinary message header rights under IpcHold before
+// Tuxintosh: check both ordinary message header rights under IpcHold before
 // taking either. A reply disappearing must not consume the sender's last
 // destination reference, change the make-send count or trigger notifications.
 // The body still uses the normal sequential copyin and destruction rules.
@@ -1263,7 +1263,7 @@ void activate_io_interest(uint64_t key) {
   }
 }
 
-// Apfelkern: A live queue owns one counted destination right per send.
+// Tuxintosh: A live queue owns one counted destination right per send.
 // Both successful delivery and irrevocable discard consume it. A LARGE retry
 // keeps it queued. Kernel notifications can carry R_SEND without owning it.
 void consume_destination_send(Msg* m, uint32_t dest_id) {
@@ -1291,7 +1291,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
   }
   meta.reply_name = insert(m->reply_port, m->reply_right);
   m->reply_port = 0;
-  // Apfelkern: release the destination even if the sender already left (MACH_NOTIFY_NO_SENDERS).
+  // Tuxintosh: release the destination even if the sender already left (MACH_NOTIFY_NO_SENDERS).
   consume_destination_send(m, dest_id);
   Port& dp = g->ports[dest_id];
   uint32_t idx = rev(g_task)[dest_id];
@@ -1304,7 +1304,7 @@ CopyoutMeta prepare_copyout_msg(Msg* m, uint32_t dest_id) {
       if (d.type == 0 || d.type == 4) {
         const uint32_t id = d.port;
         if (m->starts_io_interest) meta.io_interest = port_key(id);
-        // Apfelkern: never return another port in place of a dead handler.
+        // Tuxintosh: never return another port in place of a dead handler.
         d.port = d.port_gen && !port_alive(id, d.port_gen) ? kDead : insert(id, d.right);
       } else if (d.type == 2) {
         for (uint32_t k = 0; k < d.count; ++k) d.ports[k] = insert(d.ports[k], d.rights[k]);
@@ -1743,7 +1743,7 @@ int new_task(int32_t pid) {
     tk.used = true;
     tk.ever_used = true;
     tk.pid = pid;
-    iosurface::task_owner(t, pid);  // Apfelkern
+    iosurface::task_owner(t, pid);  // Tuxintosh
     tk.name_next = 0x10;
     tk.name_hi = 0x10;
     if (static_cast<uint32_t>(t + 1) > g->task_hi) g->task_hi = static_cast<uint32_t>(t + 1);
@@ -1810,7 +1810,7 @@ int task_create_for_spawn(int32_t pid, int parent) {
       g->ports[id].srights++;
     }
   }
-  // Apfelkern: inherit the action value, keeping independent rights in the child.
+  // Tuxintosh: inherit the action value, keeping independent rights in the child.
   for (unsigned i = 1; i < exceptions::kTypes; ++i) {
     const auto& action = g->tasks[parent].handlers[i];
     if (const uint32_t id = port_for_key(action.key)) {
@@ -1835,7 +1835,7 @@ void become_task(int t) {
 }
 
 void task_destroy(int t, int32_t pid) {
-  // Apfelkern: fence new claims before recycling the task slot. A parent
+  // Tuxintosh: fence new claims before recycling the task slot. A parent
   // releases the claims after it has observed that the host process died.
   struct SurfaceCleanup {
     int task;
@@ -1888,7 +1888,7 @@ void task_destroy(int t, int32_t pid) {
   }
   for (int i = 0; i < 16; ++i) drop_send(tk.special[i]);
   for (int i = 0; i < 3; ++i) drop_send(tk.registered[i]);
-  // Apfelkern: another task can still own a receive right, including one
+  // Tuxintosh: another task can still own a receive right, including one
   // transferred through MACH_NOTIFY_PORT_DESTROYED during this teardown.
   for (auto& action : tk.handlers) {
     drop_send(port_for_key(action.key));
@@ -1944,7 +1944,7 @@ uint32_t task_port_name(int t, int32_t pid) {
   return insert(id, R_SEND);
 }
 
-// Apfelkern: SET, GET and SWAP of task exception actions. The task-name
+// Tuxintosh: SET, GET and SWAP of task exception actions. The task-name
 // and task-control traps currently return indistinguishable ports. Until
 // that is resolved, allow only the caller's own task to read or change
 // handlers. Inherited registrations are copied when the child is created.
@@ -2032,7 +2032,7 @@ int host_special_get(int which, uint32_t* name) {
   return 0;
 }
 
-// Apfelkern: a send right of the clock port in the space of the caller, for
+// Tuxintosh: a send right of the clock port in the space of the caller, for
 // host_get_clock_service. The Java machine releases the right after each use, so the fixed
 // name of the task start does not stay valid.
 uint32_t clock_service_get() {
@@ -2087,7 +2087,7 @@ int registered_set(int t, int which, uint32_t name) {
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   IpcHold h;
-  // Apfelkern: a retiring task must never install a surface in the next owner.
+  // Tuxintosh: a retiring task must never install a surface in the next owner.
   if (kind == mig::Kobj::kIoSurface &&
       (!g->tasks[g_task].used || g->tasks[g_task].pid != proc::self_pid())) return 0;
   uint32_t id = alloc_port(Kind::kKobj);
@@ -2099,7 +2099,7 @@ uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
   return insert(id, R_SEND);
 }
 
-// Apfelkern: a kernel object has one port, as in XNU (the IOKit main port; a registry entry
+// Tuxintosh: a kernel object has one port, as in XNU (the IOKit main port; a registry entry
 // uses io_object_port): a task that holds a right to the object and is given another gets the name it has. (Programs keep tables keyed by that name:
 // CoreDisplay finds a frame buffer by its service's.) `*port` is the caller's note of the
 // object's port, 0 at first.
@@ -2163,7 +2163,7 @@ mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
   return p.kobj;
 }
 
-// Apfelkern: direct MIG dispatch skips message copyin. A concurrent last
+// Tuxintosh: direct MIG dispatch skips message copyin. A concurrent last
 // deallocation may destroy the right as soon as the IPC lock is dropped.
 static bool pin_memory_entry_locked(const Entry* e, memobj::PortPin& pin) {
   if (!e || !e->send_urefs || e->dead_urefs || e->port >= kMaxPorts || !port_alive(e->port, e->port_gen))
@@ -2481,7 +2481,7 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
   uint32_t n = insert(id, R_RECEIVE);
   Entry* e = entry(n);
   g->ports[id].context = context;
-  // Apfelkern: MPO_CONTEXT_AS_GUARD and MPO_STRICT from the macOS SDK mach/port.h.
+  // Tuxintosh: MPO_CONTEXT_AS_GUARD and MPO_STRICT from the macOS SDK mach/port.h.
   if (flags & 0x01) e->guard_flags = static_cast<uint8_t>(flags & 0x21);
   if (flags & 0x10 /*MPO_INSERT_SEND_RIGHT*/) {
     e->send_urefs = 1;
@@ -2514,7 +2514,7 @@ bool fixed_kobj(const Port& p) {
          !handle_object(p.kobj);
 }
 
-// Apfelkern: mach_port_destroy removes the name itself, including any local
+// Tuxintosh: mach_port_destroy removes the name itself, including any local
 // sends on a receive right. Do not turn those sends into a local dead name.
 int port_destroy(uint32_t target, uint32_t name) {
   IpcHold h;
@@ -2883,7 +2883,7 @@ int port_get_context(uint32_t name, uint64_t* context) {
   return 0;
 }
 
-// Apfelkern: mach.cpp uses this entry for guard and unguard only. A plain
+// Tuxintosh: mach.cpp uses this entry for guard and unguard only. A plain
 // mach_port_set_context request must not accidentally guard its receive right.
 int port_set_context(uint32_t name, uint64_t context) {
   IpcHold h;
@@ -2969,7 +2969,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
                      uint64_t reply_notifier, const exceptions::Reply* actions) {
   IpcHold h;
   const uint32_t notifier = port_for_key(reply_notifier);
-  // Apfelkern: abandon any returned send rights if the reply cannot be delivered.
+  // Tuxintosh: abandon any returned send rights if the reply cannot be delivered.
   auto abandon = [&] {
     drop_send(notifier);
     if (actions) for (unsigned i = 0; i < actions->count; ++i)
@@ -2987,11 +2987,11 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   Msg* m;
   uint64_t r = copyin_msg(msg, size, bits & ~0x1F1Fu, 0, id, &m);
   if (r) {
-    release_right(dest_id, right);  // Apfelkern: undelivered kernel reply
+    release_right(dest_id, right);  // Tuxintosh: undelivered kernel reply
     abandon();
     return r;
   }
-  // Apfelkern: take the pinned handler references directly into the
+  // Tuxintosh: take the pinned handler references directly into the
   // kernel-built reply. There is no intermediate user-space right to race.
   if (actions && actions->count) {
     if (m->ndesc != exceptions::kDescriptors || actions->count > m->ndesc) {
@@ -3015,7 +3015,7 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
   m->sender_auid = -1;
   m->sender_asid = 100000;
   m->dest_right = right;
-  m->dest_counted = right == R_SEND;  // Apfelkern
+  m->dest_counted = right == R_SEND;  // Tuxintosh
   if (notifier) {
     m->descs[0].port = notifier;
     m->starts_io_interest = true;
@@ -3027,12 +3027,12 @@ uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_
 uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
   if (a.options & 1) {
     uint8_t* buf = reinterpret_cast<uint8_t*>(a.buf);
-    uint32_t header_bits = a.bits;  // Apfelkern: private copy of header dispositions
+    uint32_t header_bits = a.bits;  // Tuxintosh: private copy of header dispositions
     mig::Kobj kind = mig::Kobj::kNone;
     uint64_t kdata = 0;
     uint64_t send_err = MACH_MSG_SUCCESS;
     DeallocList deallocs;
-    memobj::PortPin destination;  // Apfelkern: mach_memory_entry_ownership
+    memobj::PortPin destination;  // Tuxintosh: mach_memory_entry_ownership
     {
       IpcHold h;
       Entry* re = entry(a.remote);
@@ -3044,7 +3044,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       } else {
         uint32_t dest_id;
         uint8_t right;
-        // Apfelkern: header validation and commit share this IPC lock.
+        // Tuxintosh: header validation and commit share this IPC lock.
         send_err = message_header(re, a.remote, a.local, header_bits);
         if (send_err == MACH_SEND_INVALID_REPLY) return send_err;
         if (send_err || !copyin(a.remote, header_bits & 31, &dest_id, &right) || !dest_id || dest_id == kDead) {
@@ -3057,11 +3057,11 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
         } else {
           Msg* m;
           send_err = copyin_msg(buf, a.send_size, header_bits, a.local, a.id, &m, &deallocs);
-          // Apfelkern: on a body error there is no queue to consume the destination.
+          // Tuxintosh: on a body error there is no queue to consume the destination.
           if (send_err) release_right(dest_id, right);
           if (!send_err) {
             m->dest_right = right == R_RECEIVE ? R_SEND : right;
-            m->dest_counted = right == R_SEND;  // Apfelkern
+            m->dest_counted = right == R_SEND;  // Tuxintosh
             enqueue(dest_id, m);
           }
         }
@@ -3072,7 +3072,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
     if (kind != mig::Kobj::kNone) {
       mig::Request rq{a.bits, a.send_size, a.remote, a.local, a.voucher, a.id, buf + 24};
       rq.kobj_data = kdata;
-      exceptions::Reply actions;  // Apfelkern: no rights unless a GET/SWAP succeeded
+      exceptions::Reply actions;  // Tuxintosh: no rights unless a GET/SWAP succeeded
       rq.exception_reply = &actions;
       if (!mig::parse(rq)) return MACH_SEND_INVALID_DATA;
       uint8_t reply[4096 + 512];  // an io_connect_method reply carries up to 4096 bytes inband
@@ -3083,10 +3083,10 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& a) {
       uint32_t local_disp = (a.bits >> 8) & 0x1F;
       if ((a.local && rsize) || reply_notifier || actions.count) {
         uint64_t r = kernel_send(rsize ? a.local : 0, local_disp, reply, rsize, reply_notifier,
-                                 actions.count ? &actions : nullptr);  // Apfelkern
+                                 actions.count ? &actions : nullptr);  // Tuxintosh
         if (r && a.local && rsize) {
           logf("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, (unsigned long long)r);
-          return MACH_SEND_INVALID_REPLY;  // Apfelkern
+          return MACH_SEND_INVALID_REPLY;  // Tuxintosh
         }
       }
     }
@@ -3112,7 +3112,7 @@ bool peek(uint32_t name, uint32_t* size, uint32_t* member_name) {
   return true;
 }
 
-// Apfelkern: see ipc.h.
+// Tuxintosh: see ipc.h.
 int peek_message(uint32_t name, uint32_t* seqno, uint32_t* size, uint32_t* id) {
   IpcHold h;
   bool bad;
@@ -3156,7 +3156,7 @@ void set_ready_hook(uint32_t name, ReadyHook hook, uint64_t cookie) {
 void clear_ready_hook(uint32_t name, uint64_t cookie) {
   IpcHold h;
   Entry* e = entry(name);
-  // Apfelkern: the closing knote lost the kevent lock on the way here.
+  // Tuxintosh: the closing knote lost the kevent lock on the way here.
   // A newer registration can already own this port or its recycled name.
   if (!e || e->port == kDead) return;
   Port& p = g->ports[e->port];

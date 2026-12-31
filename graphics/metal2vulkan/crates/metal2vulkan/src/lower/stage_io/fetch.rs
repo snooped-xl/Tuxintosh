@@ -427,14 +427,19 @@ impl PulledRead {
     /// and the decode of four lanes at the cost of the bound on a half's decode (the dearest one)
     /// plus the conversion to the parameter's form.
     pub fn words(&self) -> u32 {
-        let lane =
-            64 + narrow::bits_words(Form {
+        let lane = 64
+            + narrow::bits_words(Form {
                 held: Held::Float(FloatFmt::Half),
                 lanes: 1,
-            }) + narrow::round_words(Form {
+            });
+        let rounding = if self.form.float_fmt() == Some(FloatFmt::Half) {
+            HALF_ATTRIBUTE_WORDS
+        } else {
+            4 * narrow::round_words(Form {
                 lanes: 1,
                 ..self.form
-            });
+            })
+        };
         // A kernel step derives the thread position in the grid (the region arithmetic), divides
         // it by the step rate, clamps it to the stage-in region, reads its index the way it reads
         // the attribute, and adds the region's origin. Every step with an element checks its
@@ -448,7 +453,7 @@ impl PulledRead {
             Step::PerVertex { .. } | Step::PerInstance { .. } | Step::CapturedVertex => REACH_WORDS,
             Step::Constant => 0,
         };
-        self.encoding.leaf().cost() + 4 * lane + 160 + element
+        self.encoding.leaf().cost() + 4 * lane + rounding + 160 + element
     }
 }
 
@@ -861,6 +866,68 @@ fn product_differs(encoding: Encoding, form: Form) -> bool {
     }
 }
 
+/// A single vector conversion in [`half_attribute`]. Fewer than 24 operations (at most
+/// seven words each), twelve scalar constants and their splats (at most eleven words
+/// each) and space for types. This also bounds the shorter [`narrow::round_integer`].
+const HALF_ATTRIBUTE_WORDS: u32 = 320;
+
+/// A fetched vertex attribute narrowed to `half` and held as `f32`. Some NVIDIA drivers
+/// eliminate an `OpFConvert` pair even with float controls, so round the bits directly.
+/// A single vector sequence handles normals, subnormals and both signs without branches.
+pub(super) fn half_attribute(
+    fb: &mut FunctionBuilder<'_>,
+    form: Form,
+    value: SValue,
+) -> BResult<SValue> {
+    let u = narrow::u32_form(form);
+    let k = |fb: &mut FunctionBuilder<'_>, bits| ops::splat(fb, u, bits);
+    let ut = ops::ty(fb, u)?;
+    let bits = fb.convert(ConvOp::Bitcast, value, ut)?;
+    let abs = k(fb, 0x7FFF_FFFF)?;
+    let mag = fb.binary(BinOp::BitwiseAnd, bits, abs)?;
+    let sign = fb.binary(BinOp::BitwiseXor, bits, mag)?;
+
+    // Raise magnitudes below 2^-24 to the first positive half. The final select
+    // restores every value at or below the midpoint 2^-25 to signed zero.
+    let first = k(fb, 0x3380_0000)?;
+    let a = fb.glsl(GlslOp::UMax, &[mag, first])?;
+    let k23 = k(fb, 23)?;
+    let exponent = fb.binary(BinOp::ShiftRightLogical, a, k23)?;
+    // Drop 13 fraction bits for a normal half. For an f32 exponent E below
+    // 113 the grid is 2^-24, so drop 126-E bits. The shift is always 13..=23.
+    // At E=103 the lowest retained bit is the low bit of the exponent, one,
+    // exactly the implicit leading one needed for a tie between 2^-24 and 2^-23.
+    let normal = k(fb, 113)?;
+    let exponent = fb.glsl(GlslOp::UMin, &[exponent, normal])?;
+    let base = k(fb, 126)?;
+    let shift = fb.binary(BinOp::ISub, base, exponent)?;
+    // Round to nearest even by adding half a step minus one and the kept low bit.
+    // An addition carrying into the exponent produces the next power of two.
+    let one = k(fb, 1)?;
+    let kept = fb.binary(BinOp::ShiftRightLogical, a, shift)?;
+    let odd = fb.binary(BinOp::BitwiseAnd, kept, one)?;
+    let below = fb.binary(BinOp::ISub, shift, one)?;
+    let half = fb.binary(BinOp::ShiftLeftLogical, one, below)?;
+    let bias = fb.binary(BinOp::ISub, half, one)?;
+    let biased = fb.binary(BinOp::IAdd, a, bias)?;
+    let biased = fb.binary(BinOp::IAdd, biased, odd)?;
+    let rounded = fb.binary(BinOp::ShiftRightLogical, biased, shift)?;
+    let rounded = fb.binary(BinOp::ShiftLeftLogical, rounded, shift)?;
+    // 65520 is the first overflow tie. Keep infinities and NaN payloads intact.
+    let limit = k(fb, 0x477F_F000)?;
+    let past = fb.binary(BinOp::UGreaterThanEqual, mag, limit)?;
+    let infinity = k(fb, 0x7F80_0000)?;
+    let special = fb.glsl(GlslOp::UMax, &[mag, infinity])?;
+    let rounded = fb.select(past, special, rounded)?;
+    let midpoint = k(fb, 0x3300_0000)?;
+    let nonzero = fb.binary(BinOp::UGreaterThan, mag, midpoint)?;
+    let zero = k(fb, 0)?;
+    let rounded = fb.select(nonzero, rounded, zero)?;
+    let signed = fb.binary(BinOp::BitwiseOr, rounded, sign)?;
+    let ft = ops::ty(fb, form)?;
+    fb.convert(ConvOp::Bitcast, signed, ft)
+}
+
 /// The value of form `form` of the raw bytes `raw` of `encoding` (see the module docs).
 pub fn decode(
     fb: &mut FunctionBuilder<'_>,
@@ -885,8 +952,7 @@ pub fn decode(
         }
     }
     let scalar = Form { lanes: 1, ..form };
-    let exact_half =
-        matches!(encoding, Encoding::Half { .. }) && form.float_fmt() == Some(FloatFmt::Half);
+    let half = form.float_fmt() == Some(FloatFmt::Half);
     let mut lanes = Vec::with_capacity(usize::from(form.lanes));
     for i in 0..usize::from(form.lanes) {
         let v = if form.is_float() {
@@ -894,8 +960,8 @@ pub fn decode(
                 Some(v) => *v,
                 None => ops::fsplat(fb, f32_scalar(), if i == 3 { 1.0 } else { 0.0 })?,
             };
-            // A half component read into a half parameter is already a half value.
-            if exact_half {
+            // Round half attributes together after constructing the vector.
+            if half {
                 v
             } else {
                 narrow::round(fb, scalar, v)?
@@ -909,14 +975,34 @@ pub fn decode(
         };
         lanes.push(v);
     }
-    if form.lanes == 1 {
-        return lanes
+    let value = if form.lanes == 1 {
+        lanes
             .first()
             .copied()
-            .ok_or(BuildError::Dangling(Dangling::Value(raw)));
+            .ok_or(BuildError::Dangling(Dangling::Value(raw)))?
+    } else {
+        let t = ops::ty(fb, form)?;
+        fb.composite_construct(t, &lanes)?
+    };
+    if !half {
+        return Ok(value);
     }
-    let t = ops::ty(fb, form)?;
-    fb.composite_construct(t, &lanes)
+    match encoding {
+        // A widened half, either packed floating-point format and every byte
+        // integer are already exactly representable. Missing lanes are 0 or 1.
+        Encoding::Half { .. }
+        | Encoding::Rg11B10Float
+        | Encoding::Rgb9E5Float
+        | Encoding::Int {
+            bits: 8,
+            normalized: false,
+            ..
+        } => Ok(value),
+        Encoding::Int {
+            normalized: false, ..
+        } => narrow::round_integer(fb, form, value),
+        _ => half_attribute(fb, form, value),
+    }
 }
 
 /// Load the `u32` builtin of stage-IO object `index`.

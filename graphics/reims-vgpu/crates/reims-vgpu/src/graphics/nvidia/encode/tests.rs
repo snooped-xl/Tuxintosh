@@ -1584,3 +1584,215 @@ fn a_frame_whose_copy_fails_fails_and_its_filler_is_kept<P: Platform>(
     drop(fills_now);
     drop(session);
 }
+
+fn opening_frame(index: u64, qp: u32) -> EncodeFrame {
+    let mut s = settings(RGFX_VIDEO_CODEC_H264, RGFX_VIDEO_H264_HIGH, 1920, 1080);
+    s.qp_i = qp;
+    s.qp_p = qp;
+    s.qp_b = qp;
+    s.quality = 50;
+    s.key_frame_interval = u32::MAX;
+    EncodeFrame {
+        settings: Some(s),
+        force_keyframe: index == 0,
+        frame_index: index,
+        in_place: false,
+    }
+}
+
+#[test]
+fn apple_opening_has_a_finite_window_and_restores_the_guest_request() {
+    let mut opening = startup::Opening::default();
+    let mut frame = opening_frame(0, 51);
+    let mut apply = |f: &EncodeFrame| {
+        opening
+            .settings(RGFX_VIDEO_CODEC_H264, f, f.force_keyframe, None)
+            .unwrap()
+            .qp_p
+    };
+    assert_eq!(apply(&frame), 51);
+    assert_eq!(apply(&opening_frame(1, 12)), 28);
+    frame.settings = None;
+    frame.force_keyframe = false;
+    for i in 2..=7 {
+        frame.frame_index = i;
+        assert_eq!(apply(&frame), if i == 7 { 12 } else { 29 - i as u32 });
+    }
+    assert_eq!(apply(&opening_frame(8, 12)), 12);
+}
+
+#[test]
+fn apple_opening_excludes_other_rate_controls_and_reordered_pictures() {
+    for i in 0..10 {
+        let mut opening = startup::Opening::default();
+        let mut first = opening_frame(0, 51);
+        let mut second = opening_frame(1, 12);
+        let mut codec = RGFX_VIDEO_CODEC_H264;
+        let s = second.settings.as_mut().unwrap();
+        match i {
+            0 => codec = RGFX_VIDEO_CODEC_HEVC,
+            1 => s.rate_control = RGFX_VIDEO_RATE_CBR,
+            2 => s.flags |= RGFX_VIDEO_ENCODE_REORDERED,
+            3 => s.qp_i = 8,
+            4 => second.in_place = true,
+            5 => second.force_keyframe = true,
+            6 => s.key_frame_interval = 60,
+            7 => first.force_keyframe = false,
+            8 => second.frame_index = 2,
+            _ => first = opening_frame(0, 50),
+        }
+        opening.settings(codec, &first, first.force_keyframe, None);
+        assert_eq!(
+            opening
+                .settings(codec, &second, second.force_keyframe, None)
+                .unwrap()
+                .qp_p,
+            12
+        );
+    }
+    let mut opening = startup::Opening::default();
+    for (i, value) in [51, 12, 33, 12].into_iter().enumerate() {
+        let f = opening_frame(i as u64, value);
+        let s = opening
+            .settings(RGFX_VIDEO_CODEC_H264, &f, f.force_keyframe, None)
+            .unwrap();
+        assert_eq!(s.qp_p, if i == 1 { 28 } else { value });
+    }
+}
+
+#[test]
+fn apple_opening_does_not_leak_after_a_failed_picture() {
+    let mut opening = startup::Opening::default();
+    let h264 = RGFX_VIDEO_CODEC_H264;
+    opening.settings(h264, &opening_frame(0, 51), true, None);
+    let frame = opening_frame(1, 12);
+    assert_eq!(
+        opening.settings(h264, &frame, false, None).unwrap().qp_p,
+        28
+    );
+    opening.abort();
+    let mut next = opening_frame(2, 12);
+    next.settings = None;
+    assert_eq!(opening.settings(h264, &next, false, None).unwrap().qp_p, 12);
+    assert!(opening.settings(h264, &next, false, None).is_none());
+}
+
+#[test]
+fn apple_opening_refresh_preserves_the_original_request() {
+    let mut controller = startup::Opening::default();
+    let codec = RGFX_VIDEO_CODEC_H264;
+    controller.settings(codec, &opening_frame(0, 51), true, None);
+    controller.settings(codec, &opening_frame(1, 12), false, None);
+    controller.settings(codec, &opening_frame(2, 31), false, None);
+    let requested = opening_frame(7199, 12).settings;
+    let mut f = opening_frame(7200, 12);
+    f.force_keyframe = true;
+    f.settings = None;
+    for i in 0..=64 {
+        let qp = 28 - i as u32 / 4;
+        f.frame_index = 7200 + i as u64;
+        f.force_keyframe = i == 0;
+        let v = controller
+            .settings(codec, &f, f.force_keyframe, requested.as_ref())
+            .unwrap();
+        assert_eq!((v.qp_i, v.qp_p, v.qp_b), (qp, qp, qp));
+    }
+    f.frame_index += 1;
+    assert!(
+        controller
+            .settings(codec, &f, false, requested.as_ref())
+            .is_none()
+    );
+}
+
+#[test]
+fn apple_opening_refresh_is_scoped_and_skips_recovery() {
+    let codec = RGFX_VIDEO_CODEC_H264;
+    for i in 0..9 {
+        let mut controller = startup::Opening::default();
+        controller.settings(codec, &opening_frame(0, 51), true, None);
+        controller.settings(
+            codec,
+            &opening_frame(1, if i == 0 { 13 } else { 12 }),
+            false,
+            None,
+        );
+        if i != 3 {
+            controller.settings(codec, &opening_frame(2, 31), false, None);
+        }
+        let mut f = opening_frame(7200, 12);
+        f.force_keyframe = true;
+        match i {
+            1 => controller.abort(),
+            2 => f.force_keyframe = false,
+            3 => f.frame_index = 6,
+            4 => f.settings = opening_frame(7200, 29).settings,
+            5 => f.in_place = true,
+            6 => f.settings.as_mut().unwrap().flags |= RGFX_VIDEO_ENCODE_REORDERED,
+            7 => f.settings = opening_frame(7200, 11).settings,
+            8 => f.settings.as_mut().unwrap().min_qp = 12,
+            _ => {}
+        }
+        let unchanged = controller.settings(codec, &f, true, None).unwrap();
+        assert_eq!(unchanged.qp_i, f.settings.as_ref().unwrap().qp_i);
+        let following = opening_frame(f.frame_index + 1, 12);
+        assert_eq!(
+            controller
+                .settings(codec, &following, false, None)
+                .unwrap()
+                .qp_p,
+            12
+        );
+    }
+}
+
+#[test]
+fn apple_opening_preserves_restore_across_a_failed_reconfiguration() {
+    let mut controller = startup::Opening::default();
+    let codec = RGFX_VIDEO_CODEC_H264;
+    controller.settings(codec, &opening_frame(0, 51), true, None);
+    controller.settings(codec, &opening_frame(1, 12), false, None);
+    let restore = controller.restore;
+    let mut next = opening_frame(2, 12);
+    next.settings = None;
+    assert_eq!(
+        controller.settings(codec, &next, false, None).unwrap().qp_p,
+        27
+    );
+    controller.retry(restore);
+    assert_eq!(
+        controller.settings(codec, &next, false, None).unwrap().qp_p,
+        12
+    );
+    assert!(controller.settings(codec, &next, false, None).is_none());
+}
+
+#[test]
+fn apple_opening_refresh_continues_when_a_predicted_picture_inherits_a_normal_qp() {
+    let codec = RGFX_VIDEO_CODEC_H264;
+    let mut controller = startup::Opening::default();
+    controller.settings(codec, &opening_frame(0, 51), true, None);
+    controller.settings(codec, &opening_frame(1, 12), false, None);
+    controller.settings(codec, &opening_frame(2, 31), false, None);
+
+    let mut key = opening_frame(7200, 12);
+    key.force_keyframe = true;
+    controller.settings(codec, &key, true, None);
+    let normal = opening_frame(7201, 31);
+    controller.settings(codec, &normal, false, None);
+    let mut same = opening_frame(7202, 31);
+    same.settings = None;
+    assert!(
+        controller
+            .settings(codec, &same, false, normal.settings.as_ref())
+            .is_none()
+    );
+    let following = opening_frame(7203, 12);
+    assert_eq!(
+        controller
+            .settings(codec, &following, false, None)
+            .unwrap()
+            .qp_p,
+        28
+    );
+}

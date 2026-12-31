@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 IDROID=${IDROID:-../idroid-host}
-APFELKERN=${APFELKERN:-../..}
+TUXINTOSH=${TUXINTOSH:-../..}
 RVG=${RVG:-../reims-vgpu}
 CXX=${CXX:-g++}
 mkdir -p build bin lib
@@ -13,8 +13,8 @@ case ${1:-} in
 esac
 if [[ ${1:-} != --link-only ]]; then
     python3 prepare.py "$IDROID/gpu-host.cpp" build/gpu-host.cpp
-    "$CXX" -std=c++20 -pthread -O3 -march=native -fPIE -Wall -Wextra -Wno-unused-parameter \
-        -I. -I"$APFELKERN/kernel" -I"$IDROID" \
+    "$CXX" -std=c++20 -pthread -O2 -g -fPIE -Wall -Wextra -Wno-unused-parameter \
+        -I. -I"$TUXINTOSH/kernel" -I"$IDROID" \
         -I"$RVG/crates/reims-vgpu-graphics/include" -I"$RVG/crates/reims-vgpu-c/include" \
         -I"$RVG/guest/kext/src" -c build/gpu-host.cpp -o build/gpu-host.o
 fi

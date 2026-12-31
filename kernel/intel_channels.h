@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: a connected socket or a pipe cannot be reopened through /proc.
+// Tuxintosh: a connected socket or a pipe cannot be reopened through /proc.
 // Preserve its open file description across a Mach fileport transfer using
 // private queues inherited before the first fork. Inspired by iDroid's
 // kernel/fileport.cpp, 0318f3a5ea842a37cb8cc779f2373659717581d6.
@@ -16,7 +16,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace apfelkern::channels {
+namespace tuxintosh::channels {
 constexpr unsigned count = 48;
 constexpr uint64_t tag = 1ull << 61;
 constexpr int first = 1280;
@@ -139,4 +139,4 @@ inline void drop(uint64_t key) {
   do n = recv(pairs[i].rx, &data, sizeof data, MSG_DONTWAIT); while (n < 0 && errno == EINTR);
   if (n == sizeof data || (n < 0 && errno == EAGAIN)) state->key[i].store(0);
 }
-}  // namespace apfelkern::channels
+}  // namespace tuxintosh::channels

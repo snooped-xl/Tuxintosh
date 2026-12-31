@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: parts of an Intel root for hardware that the guest does not have. fwprep takes
+// Tuxintosh: parts of an Intel root for hardware that the guest does not have. fwprep takes
 // them out of the place where the system loads them, as pruneMacLaunchd does for the jobs
 // of such hardware.
 package main

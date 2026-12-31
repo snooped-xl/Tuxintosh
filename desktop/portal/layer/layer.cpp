@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Per-process explicit Vulkan layer for the isolated Apfelkern portal.
+// Per-process explicit Vulkan layer for the isolated Tuxintosh portal.
 // All other operations are passed down the loader chain without modification.
 #include "portal_layer.h"
 #include <vulkan/vk_layer.h>
@@ -98,7 +98,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createInstance(const VkInstanceCreateInfo* info,
     auto status=next(info,alloc,out);
     if (status!=VK_SUCCESS) return status;
     Instance data{*out,gip,phys,reinterpret_cast<PFN_vkDestroyInstance>(gip(*out,"vkDestroyInstance")),
-                  flag("APFELKERN_PORTAL_LAYER"),flag("APFELKERN_PORTAL_TRACE"),
+                  flag("TUXINTOSH_PORTAL_LAYER"),flag("TUXINTOSH_PORTAL_TRACE"),
                   info->pApplicationInfo?info->pApplicationInfo->apiVersion:VK_API_VERSION_1_0};
     if (data.trace) std::fprintf(stderr,"portal-layer: instance enabled=%u\n",unsigned(data.enabled));
     { std::lock_guard hold(lock); instances[key(*out)]=data; }
@@ -125,7 +125,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createDevice(VkPhysicalDevice physical,
     // Never require optional extensions on unrelated Vulkan devices.
     VkDeviceCreateInfo adjusted=*info;
     std::vector<const char*> extensions;
-    bool direct=parent.enabled && flag("APFELKERN_PORTAL_DIRECT") && parent.api>=VK_API_VERSION_1_1;
+    bool direct=parent.enabled && flag("TUXINTOSH_PORTAL_DIRECT") && parent.api>=VK_API_VERSION_1_1;
     if(direct){
         auto enumerate=reinterpret_cast<PFN_vkEnumerateDeviceExtensionProperties>(gip(parent.handle,"vkEnumerateDeviceExtensionProperties"));
         uint32_t n=0;
@@ -248,8 +248,7 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice dev,const VkImageCreateInfo*
     auto d=device(dev);
     auto status=d->create_image(dev,info,alloc,out);
     if (status==VK_SUCCESS && d->parent.enabled && info->imageType==VK_IMAGE_TYPE_2D &&
-        info->extent.width>=16 && info->extent.depth==1 &&
-        (info->mipLevels==1 || info->mipLevels==2) &&
+        info->extent.width>=16 && info->extent.depth==1 && info->mipLevels==1 &&
         info->arrayLayers==1 && info->samples==VK_SAMPLE_COUNT_1_BIT &&
         (info->usage&VK_IMAGE_USAGE_TRANSFER_DST_BIT)) {
         std::lock_guard hold(d->mutex);
@@ -345,32 +344,22 @@ VKAPI_ATTR VkResult VKAPI_CALL beginCommand(VkCommandBuffer cmd,const VkCommandB
     auto d=device(cmd);
     auto next=reinterpret_cast<PFN_vkBeginCommandBuffer>(d->gdp(d->handle,"vkBeginCommandBuffer"));
     VkResult status=next(cmd,info);
-    if(status==VK_SUCCESS && d->parent.enabled)portal_submitted(d->handle,VK_NULL_HANDLE,cmd,false);
+    if(status==VK_SUCCESS && d->parent.enabled)portal_discard(d->handle,cmd);
     return status;
 }
 VKAPI_ATTR VkResult VKAPI_CALL submit(VkQueue queue,uint32_t n,const VkSubmitInfo* submits,VkFence fence){
     auto d=device(queue);
     auto next=reinterpret_cast<PFN_vkQueueSubmit>(d->gdp(d->handle,"vkQueueSubmit"));
-    VkResult status=next(queue,n,submits,fence);
-    if(d->parent.enabled && status==VK_SUCCESS){
-        for(uint32_t i=0;i<n;++i)
-            for(uint32_t j=0;j<submits[i].commandBufferCount;++j)
-                portal_submitted(d->handle,queue,submits[i].pCommandBuffers[j],true);
-    }
-    return status;
+    if(!d->parent.enabled)return next(queue,n,submits,fence);
+    return portal_submit(d->handle,queue,n,submits,fence,next);
 }
 template<bool khr>
 VKAPI_ATTR VkResult VKAPI_CALL submit2(VkQueue queue,uint32_t n,const VkSubmitInfo2* submits,VkFence fence){
     auto d=device(queue);
     auto next=reinterpret_cast<PFN_vkQueueSubmit2>(d->gdp(d->handle,khr?"vkQueueSubmit2KHR":"vkQueueSubmit2"));
     if(!next)return VK_ERROR_EXTENSION_NOT_PRESENT;
-    VkResult status=next(queue,n,submits,fence);
-    if(d->parent.enabled && status==VK_SUCCESS){
-        for(uint32_t i=0;i<n;++i)
-            for(uint32_t j=0;j<submits[i].commandBufferInfoCount;++j)
-                portal_submitted(d->handle,queue,submits[i].pCommandBufferInfos[j].commandBuffer,true);
-    }
-    return status;
+    if(!d->parent.enabled)return next(queue,n,submits,fence);
+    return portal_submit2(d->handle,queue,n,submits,fence,next);
 }
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getInstanceProcAddr(VkInstance,const char*);
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL getDeviceProcAddr(VkDevice,const char*);

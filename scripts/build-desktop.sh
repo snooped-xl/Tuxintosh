@@ -17,9 +17,9 @@ desktop/portal/build "$PWD/build/metal/bin/linux-portal"
 desktop/guest/build "$PWD/build/metal/driver"
 SDKROOT="$sdk" guest/disk-opener/build.sh
 driver="$PWD/build/metal/driver"
-opener="Apfelkern Disk Image Opener.app/Contents"
+opener="Tuxintosh Disk Image Opener.app/Contents"
 install -D -m755 guest/disk-opener/build/apfelkern-disk "$driver/apfelkern-disk"
 install -D -m644 "guest/disk-opener/$opener/Info.plist" "$driver/$opener/Info.plist"
-install -D -m755 "guest/disk-opener/$opener/MacOS/ApfelkernDiskImageOpener" \
-    "$driver/$opener/MacOS/ApfelkernDiskImageOpener"
+install -D -m755 "guest/disk-opener/$opener/MacOS/TuxintoshDiskImageOpener" \
+    "$driver/$opener/MacOS/TuxintoshDiskImageOpener"
 echo "Built desktop components. See README.md to install them with macOS closed."

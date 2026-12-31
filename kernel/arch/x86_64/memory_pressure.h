@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: notification only. No resource limits, eviction or shutdown decisions.
+// Tuxintosh: notification only. No resource limits, eviction or shutdown decisions.
 // The three EVFILT_MEMORYSTATUS note values follow XNU bsd/sys/event_private.h.
 // Host inputs use Linux proc_meminfo and the cgroup v2 memory controller.
-#include "swap_pressure.h"  // Apfelkern
+#include "swap_pressure.h"  // Tuxintosh
 #include <sys/stat.h>
 #include <cstdint>
 #include <cstdio>
@@ -13,7 +13,7 @@
 namespace idroid::pressure {
 constexpr uint32_t kNormal = 1, kWarn = 2, kCritical = 4;
 
-// Apfelkern: a controller burst is advisory and must never mask a more
+// Tuxintosh: a controller burst is advisory and must never mask a more
 // severe host signal. The values here are notes, not internal VM levels.
 inline uint32_t effective(bool advisory, uint32_t native) {
   return advisory && native == kNormal ? kWarn : native;
@@ -39,7 +39,7 @@ struct Headroom {
     recovering &= ram >= 20 && (ram >= 30 || swap >= 5);
   }
 
-  // Apfelkern: keep the historical host query boundaries for both clients.
+  // Tuxintosh: keep the historical host query boundaries for both clients.
   // Derive them from this sample, even before PID 1 updates its separate
   // process-selection statistics. Controller pressure is never critical.
   bool critical = false, host_valid = false;
@@ -58,7 +58,7 @@ struct Headroom {
     add(used < limit ? limit - used : 0, limit);
   }
 
-  // Apfelkern: a successful controller read alone cannot prove that
+  // Tuxintosh: a successful controller read alone cannot prove that
   // host pressure subsided. Retain the higher level across a transient
   // host read failure. A valid host recovery takes effect immediately.
   uint32_t observed_state(SwapHistory& h, uint64_t now) const {
@@ -89,7 +89,7 @@ inline void host(Headroom& h, const char* path, SwapSample* history = nullptr) {
   }
   fclose(f);
   if (avail != UINT64_MAX) h.add_host(avail, total, left, swap);
-  if (history) history->global(total, avail, swap, left);  // Apfelkern: also support unlimited desktops
+  if (history) history->global(total, avail, swap, left);  // Tuxintosh: also support unlimited desktops
 }
 
 inline uint64_t read_value(const char* dir, const char* filename, bool stat = false, bool* unlimited = nullptr) {
@@ -130,7 +130,7 @@ inline void groups(Headroom& h, const char* membership, const char* root,
   const size_t base = strlen(root);
   // Parent scopes can constrain an otherwise unlimited child.
   for (int depth = 0; depth < 16; ++depth) {
-    // Apfelkern: compare like scopes only. Unlimited and disabled swap
+    // Tuxintosh: compare like scopes only. Unlimited and disabled swap
     // retain the native host and memory-controller policy. Never read
     // outside this process's hierarchy or retain cgroup paths.
     if (swap) {
@@ -158,7 +158,7 @@ inline void groups(Headroom& h, const char* membership, const char* root,
   }
 }
 
-// Apfelkern: read slow controller files before taking the publication lock.
+// Tuxintosh: read slow controller files before taking the publication lock.
 inline Headroom observe(SwapSample* swap) {
   Headroom h;
   host(h, "/proc/meminfo", swap);

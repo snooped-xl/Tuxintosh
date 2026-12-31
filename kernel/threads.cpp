@@ -2,12 +2,12 @@
 
 #include "threads.h"
 #ifdef __x86_64__
-#include "regs.h"  // Apfelkern
+#include "regs.h"  // Tuxintosh
 #endif
 
 #include <linux/futex.h>
 #include <pthread.h>
-#include <semaphore.h>  // Apfelkern: publish each new pthread before returning its port
+#include <semaphore.h>  // Tuxintosh: publish each new pthread before returning its port
 #include <sys/syscall.h>
 #include <unistd.h>
 
@@ -44,7 +44,7 @@ std::atomic<unsigned> g_starting_workers{0};
 bool g_exec_closing = false;  // g_wq_lock
 thread_local Worker* t_worker = nullptr;
 
-// Apfelkern: Darwin sys/signal.h workq_threadmask. A new workqueue
+// Tuxintosh: Darwin sys/signal.h workq_threadmask. A new workqueue
 // thread blocks asynchronous process signals. Keep synchronous exceptions,
 // SIGPIPE, SIGPROF and unmaskable signals outside that default. These are
 // Darwin numbers, independent of the host's signal numbering.
@@ -63,8 +63,8 @@ struct Start {
   uint64_t port_key = 0;
   uint32_t kevent_flags = 0;  // workqueue start: registers are built on the new thread
   Worker* worker = nullptr;
-  uint32_t sigmask = 0;       // Apfelkern: ordinary threads inherit, dispatch workers use kWorkerMask
-  sem_t* ready = nullptr;     // Apfelkern: no handshake for workqueue workers
+  uint32_t sigmask = 0;       // Tuxintosh: ordinary threads inherit, dispatch workers use kWorkerMask
+  sem_t* ready = nullptr;     // Tuxintosh: no handshake for workqueue workers
 };
 void park_until_request(Worker* w);
 bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r);
@@ -96,7 +96,7 @@ void* host_thread_main(void* arg) {
   th->tsd = s.regs.x18;
   // XNU writes the thread's port into its TSD slot along with the TSD base.
   *reinterpret_cast<uint32_t*>(s.regs.x18 + g_reg.mach_thread_self_offset) = th->thread_port;
-  // Apfelkern: thread_info and pthread_join can run as soon as creation returns.
+  // Tuxintosh: thread_info and pthread_join can run as soon as creation returns.
   if (s.ready) sem_post(s.ready);
   check_exec_retirement();
   idroid_enter_guest_regs(&s.regs.x[0]);
@@ -281,7 +281,7 @@ void start_worker(const Request& rq) {
   auto* s = new Start{{}, init_port, w->port_key};
   s->kevent_flags = rq.upcall_flags;
   s->worker = w;
-  s->sigmask = kWorkerMask;  // Apfelkern: set before guest upcall
+  s->sigmask = kWorkerMask;  // Tuxintosh: set before guest upcall
   w->constrained = constrained;
   w->req = rq;
   pthread_attr_t attr;
@@ -361,7 +361,7 @@ bool wq_start_regs(Worker* w, uint32_t flags, GuestRegs* r) {
 
 void restart(trap::Ctx& c, const GuestRegs& r) {
 #ifdef __x86_64__
-  // Apfelkern: GuestRegs keeps its arm64 names here. x[0..5] are the six arguments of the
+  // Tuxintosh: GuestRegs keeps its arm64 names here. x[0..5] are the six arguments of the
   // function the thread starts in (rdi, rsi, rdx, rcx, r8, r9) and x18 is the thread
   // pointer (the gs base). rax and rdx get the call's results after this (Sys::ok(r0, r1)).
   auto* g = c.uc->uc_mcontext.gregs;
@@ -390,7 +390,7 @@ void restart(trap::Ctx& c, const GuestRegs& r) {
 bool park_worker(trap::Ctx& c, uint64_t changes, int nchanges, bool kevent_thread, bool workloop = false) {
   Worker* w = t_worker;
   if (!w || !c.th) return false;
-  // Apfelkern: a returning dispatch job must not leave its worker open
+  // Tuxintosh: a returning dispatch job must not leave its worker open
   // to signals during a later unrelated job. Skip syscalls on the hot path.
   const uint32_t mask = c.th->guest_sigmask |
       (kWorkerMask & ~g_preserved_signals.load(std::memory_order_acquire));
@@ -446,7 +446,7 @@ void workloop_request(uint64_t id, int32_t qos) {
   start_worker(rq);
 }
 
-// Apfelkern: BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK in Darwin
+// Tuxintosh: BSDTHREAD_CTL_WORKQ_ALLOW_SIGMASK in Darwin
 // pthread/bsdthread_private.h permits preservation across worker reuse.
 // The guest still explicitly unmasks the desired signals on each worker.
 trap::Sys preserve_worker_signals(uint32_t mask) {
@@ -457,7 +457,7 @@ trap::Sys preserve_worker_signals(uint32_t mask) {
 
 void reset_after_fork(bool forked) {
   t_worker = nullptr;
-  g_preserved_signals.store(0, std::memory_order_relaxed);  // Apfelkern
+  g_preserved_signals.store(0, std::memory_order_relaxed);  // Tuxintosh
   if (forked) new (&g_wq_lock) Lock();
   Hold h(g_wq_lock);
   g_starting_workers.store(0);
@@ -492,7 +492,7 @@ void kevent_request(bool manager) {
                                : (0x00040000 | 0x00004000 | 4 | kFlagKevent)});
 }
 
-// Apfelkern: adapt the iDroid 0318f3a startup barrier. A successful host
+// Tuxintosh: adapt the iDroid 0318f3a startup barrier. A successful host
 // pthread_create alone does not put this thread's port into the live table.
 int spawn(const GuestRegs& r, uint32_t port) {
   sem_t ready;
@@ -536,7 +536,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
   r.x18 = a[3] + g_reg.tsd_offset;
   ILOG(kTrap, "  bsdthread_create: port %#x pthread %#llx sig %#llx flags %#x", port,
        (unsigned long long)a[3], (unsigned long long)*reinterpret_cast<uint64_t*>(a[3]), flags);
-  // Apfelkern: the child publishes both its thread port and its TSD.
+  // Tuxintosh: the child publishes both its thread port and its TSD.
   if (const int err = spawn(r, port)) {
     ipc::kobject_destroy(port);
     ipc::port_deallocate(port);
@@ -547,7 +547,7 @@ trap::Sys bsdthread_create(trap::Ctx& c, const uint64_t* a) {
 
 // bsdthread_terminate(stackaddr, size, kthport, sem)
 trap::Sys bsdthread_terminate(trap::Ctx& c, const uint64_t* a) {
-  // Apfelkern: direct callers may have skipped __disable_threadsignal.
+  // Tuxintosh: direct callers may have skipped __disable_threadsignal.
   // Stop accepting process signals before releasing the port or parking.
   disable_thread_signal(c.th);
   if (c.th) __atomic_store_n(&c.th->thread_port, 0, __ATOMIC_RELEASE);
@@ -583,7 +583,7 @@ trap::Sys workq_kernreturn(trap::Ctx& c, const uint64_t* a) {
     }
     case 0x004:  // WQOPS_THREAD_RETURN: park; never returns to the caller
       if (!park_worker(c, 0, 0, false)) return trap::Sys::fail(darwin::EINVAL_);
-      return trap::Sys::ok(c.r0(), c.r1());  // keeps the new x0/x1 (Apfelkern: was c.x()[0], c.x()[1])
+      return trap::Sys::ok(c.r0(), c.r1());  // keeps the new x0/x1 (Tuxintosh: was c.x()[0], c.x()[1])
     case 0x100:  // WQOPS_THREAD_WORKLOOP_RETURN(eventlist, nevents)
       if (!park_worker(c, a[1], static_cast<int>(a[2]), false, true))
         return trap::Sys::fail(darwin::EINVAL_);

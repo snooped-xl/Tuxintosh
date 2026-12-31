@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: the files of a cryptex of the Intel installer (intel.go), which is not an image
+// Tuxintosh: the files of a cryptex of the Intel installer (intel.go), which is not an image
 // there but a patch that makes one: payloadv2/image_patches/cryptex-*, magic RIDIFF10.
 //
 // No description of the format is public, and the one open reader (blacktop/ipsw, MIT)

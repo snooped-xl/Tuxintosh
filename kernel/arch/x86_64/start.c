@@ -8,7 +8,7 @@
 // some kernels, the vDSO beside it). ikernel on arm64 has no such start: the iOS range
 // (4 to 96 GiB) is free there, and vm::reserve_all (iDroid kernel/vm.cpp) only reserves it.
 //
-// apfelkern_start is the ELF entry point (-Wl,-e,apfelkern_start). It
+// tuxintosh_start is the ELF entry point (-Wl,-e,tuxintosh_start). It
 //   1. maps a new stack below 4 GiB and copies the kernel's start block to it (argc, argv,
 //      envp, the auxiliary vector and their strings), with every pointer moved;
 //   2. hides the vDSO from the C library if it is in the high range (system calls then);
@@ -68,7 +68,7 @@ static uint64_t str_end(uint64_t s) {
 
 // On the old stack. `sp` is the kernel's start block: argc, argv[], 0, envp[], 0, auxv.
 // Returns the new stack pointer, where the same block is.
-__attribute__((used)) uint64_t apfelkern_move_stack(uint64_t* sp) {
+__attribute__((used)) uint64_t tuxintosh_move_stack(uint64_t* sp) {
   // Where the block ends: after the last string (or the 16 random bytes) it points to.
   uint64_t hi = (uint64_t)sp;
   uint64_t* p = sp + 1;
@@ -100,7 +100,7 @@ __attribute__((used)) uint64_t apfelkern_move_stack(uint64_t* sp) {
   for (++q; q[0] != AT_NULL; q += 2) {
     if (q[0] == AT_PLATFORM || q[0] == AT_BASE_PLATFORM || q[0] == AT_EXECFN || q[0] == AT_RANDOM)
       q[1] += delta;
-    else if (q[0] == AT_SYSINFO_EHDR && q[1] >= APFELKERN_HIGH_LO)
+    else if (q[0] == AT_SYSINFO_EHDR && q[1] >= TUXINTOSH_HIGH_LO)
       q[0] = AT_IGNORE;  // the vDSO goes with the range: the C library makes system calls
   }
   (void)auxv;
@@ -108,28 +108,28 @@ __attribute__((used)) uint64_t apfelkern_move_stack(uint64_t* sp) {
 }
 
 // On the new stack: the old one, and whatever else the kernel put in the high range, goes.
-__attribute__((used)) void apfelkern_free_high(void) {
-  sys6(SYS_munmap, (long)APFELKERN_HIGH_LO, (long)(HOST_TOP - APFELKERN_HIGH_LO), 0, 0, 0, 0);
-  long m = sys6(SYS_mmap, (long)APFELKERN_HIGH_LO, (long)(HOST_TOP - APFELKERN_HIGH_LO), PROT_NONE,
+__attribute__((used)) void tuxintosh_free_high(void) {
+  sys6(SYS_munmap, (long)TUXINTOSH_HIGH_LO, (long)(HOST_TOP - TUXINTOSH_HIGH_LO), 0, 0, 0, 0);
+  long m = sys6(SYS_mmap, (long)TUXINTOSH_HIGH_LO, (long)(HOST_TOP - TUXINTOSH_HIGH_LO), PROT_NONE,
                 MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
   if (m < 0) die(124);
 }
 
 __asm__(
     ".text\n"
-    ".globl apfelkern_start\n"
-    ".type apfelkern_start, @function\n"
-    "apfelkern_start:\n"
+    ".globl tuxintosh_start\n"
+    ".type tuxintosh_start, @function\n"
+    "tuxintosh_start:\n"
     "  xorl %ebp, %ebp\n"
     "  movq %rsp, %rdi\n"
     "  andq $-16, %rsp\n"
-    "  call apfelkern_move_stack\n"
+    "  call tuxintosh_move_stack\n"
     "  movq %rax, %rsp\n"          // the new stack, at the copied start block
     "  movq %rax, %rbx\n"
     "  andq $-16, %rsp\n"
-    "  call apfelkern_free_high\n"
+    "  call tuxintosh_free_high\n"
     "  movq %rbx, %rsp\n"
     "  xorl %edx, %edx\n"          // no function for atexit
     "  xorl %ebx, %ebx\n"
     "  jmp _start\n"
-    ".size apfelkern_start, .-apfelkern_start\n");
+    ".size tuxintosh_start, .-tuxintosh_start\n");

@@ -1,0 +1,166 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Persist and restore hardware hotkey toggle states (mic mute, touchpad) across restarts."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+TOUCHPAD_HINTS = ("touchpad", "trackpad", "synaptics", "elan", "alps", "bcm5974", "asue", "asup", "ftcs", "gxtp")
+
+
+def state_path():
+    base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    if not base.is_absolute():
+        base = Path.home() / ".local/state"
+    return base / "tuxintosh-session" / "device-state.json"
+
+
+def load_state(path=None):
+    path = Path(path or state_path())
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return {}
+        out = {}
+        if isinstance(raw.get("mic_muted"), bool):
+            out["mic_muted"] = raw["mic_muted"]
+        if isinstance(raw.get("touchpad_disabled"), bool):
+            out["touchpad_disabled"] = raw["touchpad_disabled"]
+        return out
+    except (OSError, ValueError):
+        return {}
+
+
+def save_state(state, path=None):
+    path = Path(path or state_path())
+    clean = {}
+    if isinstance(state.get("mic_muted"), bool):
+        clean["mic_muted"] = state["mic_muted"]
+    if isinstance(state.get("touchpad_disabled"), bool):
+        clean["touchpad_disabled"] = state["touchpad_disabled"]
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".device-state-", dir=path.parent)
+    tmp = Path(tmp)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(clean, handle, indent=2, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fchmod(handle.fileno(), 0o600)
+        os.replace(tmp, path)
+    finally:
+        try:
+            tmp.unlink()
+        except FileNotFoundError:
+            pass
+    return clean
+
+
+def _run(argv, env=None, timeout=2.0):
+    try:
+        res = subprocess.run(
+            argv,
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return res.returncode, res.stdout or ""
+    except (OSError, subprocess.SubprocessError):
+        return -1, ""
+
+
+def read_mic_muted(env=None):
+    rc, out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SOURCE@"], env=env)
+    if rc != 0 or not out.strip():
+        return None
+    return "[MUTED]" in out
+
+
+def apply_mic_muted(muted, env=None):
+    rc, _ = _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1" if muted else "0"], env=env)
+    return rc == 0
+
+
+def toggle_mic_mute(path=None, env=None):
+    state = load_state(path)
+    rc, _ = _run(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"], env=env)
+    muted = read_mic_muted(env=env) if rc == 0 else None
+    if muted is None:
+        muted = not state.get("mic_muted", False)
+        apply_mic_muted(muted, env=env)
+    state["mic_muted"] = bool(muted)
+    save_state(state, path)
+    return state["mic_muted"]
+
+
+def discover_touchpads(env=None):
+    rc, out = _run(["hyprctl", "-j", "devices"], env=env)
+    if rc != 0 or not out.strip():
+        return []
+    try:
+        data = json.loads(out)
+    except ValueError:
+        return []
+    names = []
+    for dev in data.get("mice") or ():
+        if not isinstance(dev, dict):
+            continue
+        name = dev.get("name")
+        if not isinstance(name, str) or not name:
+            continue
+        low = name.lower()
+        if any(hint in low for hint in TOUCHPAD_HINTS):
+            if name not in names:
+                names.append(name)
+    return names
+
+
+def apply_touchpad_disabled(disabled, env=None):
+    devices = discover_touchpads(env=env)
+    if not devices:
+        return False
+    val = "false" if disabled else "true"
+    applied = False
+    for name in devices:
+        rc, _ = _run(["hyprctl", "keyword", f"device[{name}]:enabled", val], env=env)
+        if rc == 0:
+            applied = True
+    return applied
+
+
+def set_touchpad_disabled(disabled, path=None, env=None):
+    state = load_state(path)
+    state["touchpad_disabled"] = bool(disabled)
+    apply_touchpad_disabled(state["touchpad_disabled"], env=env)
+    save_state(state, path)
+    return state["touchpad_disabled"]
+
+
+def toggle_touchpad(path=None, env=None):
+    state = load_state(path)
+    return set_touchpad_disabled(not state.get("touchpad_disabled", False), path=path, env=env)
+
+
+def restore_state(path=None, env=None, retries=5, delay=0.5):
+    """Restore persisted hardware toggle states on session login/ready."""
+    state = load_state(path)
+    if not state:
+        return state
+    need_mic = "mic_muted" in state
+    need_tp = "touchpad_disabled" in state
+    for attempt in range(max(1, retries)):
+        if need_mic and apply_mic_muted(state["mic_muted"], env=env):
+            need_mic = False
+        if need_tp and apply_touchpad_disabled(state["touchpad_disabled"], env=env):
+            need_tp = False
+        if not need_mic and not need_tp:
+            break
+        if attempt + 1 < retries:
+            time.sleep(delay)
+    return state

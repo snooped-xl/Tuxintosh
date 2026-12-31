@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: host-only TTY, accounting identity and revocation checks.
+// Tuxintosh: host-only TTY, accounting identity and revocation checks.
 // c++ -std=c++20 -O2 -Ikernel tests/intel_session_accounting.cpp -o build/host/test-accounting
 #include "../kernel/darwin.cpp"
 #include "../kernel/path.cpp"
@@ -17,7 +17,7 @@ void logf(const char*, ...) {}
 bool is_log_file(int, const char*) { return false; }
 }
 namespace fs = std::filesystem;
-namespace a = apfelkern::accounting;
+namespace a = tuxintosh::accounting;
 
 static void fixture(const fs::path& path, bool valid) {
   int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);

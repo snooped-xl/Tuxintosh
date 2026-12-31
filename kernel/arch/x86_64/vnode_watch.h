@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: EVFILT_VNODE. The Darwin note values are the public interface in
+// Tuxintosh: EVFILT_VNODE. The Darwin note values are the public interface in
 // sys/event.h. Linux watches inodes, so aliases and independent kqueues can
 // share a watch descriptor. The kevent lock serializes this table and reads.
 #pragma once
@@ -15,7 +15,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace apfelkern::vnode {
+namespace tuxintosh::vnode {
 
 constexpr uint32_t kDelete = 1, kWrite = 2, kExtend = 4, kAttrib = 8,
                    kLink = 16, kRename = 32, kRevoke = 64;
@@ -223,4 +223,4 @@ class Watches {
   }
 };
 
-}  // namespace apfelkern::vnode
+}  // namespace tuxintosh::vnode

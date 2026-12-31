@@ -25,7 +25,7 @@ def der(tag, body):
     return bytes([tag]) + der_len(len(body)) + body
 
 def der_value(value):
-    # Apfelkern: nested dictionaries use the same container as the root.
+    # Tuxintosh: nested dictionaries use the same container as the root.
     # The session's console-store permission is a dictionary of string lists.
     if value is True:
         return der(0x01, b"\xff")

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: only the prepared Mac's /Applications needs a supplementary
+// Tuxintosh: only the prepared Mac's /Applications needs a supplementary
 // group check. The local directory record is authoritative, not /etc/group.
 // Read just the four string arrays in the binary plist written by fwprep.
 // Unknown layouts, missing records and malformed references fail closed.
@@ -16,7 +16,7 @@
 #include "darwin.h"
 #include "path.h"
 
-namespace apfelkern::applications {
+namespace tuxintosh::applications {
 
 class AdminRecord {
   const uint8_t* data;
@@ -108,4 +108,4 @@ inline bool session_member() {
   return valid && AdminRecord(data).contains_session_user(st.st_size);
 }
 
-}  // namespace apfelkern::applications
+}  // namespace tuxintosh::applications

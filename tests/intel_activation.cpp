@@ -10,7 +10,7 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 
-namespace a = apfelkern::activation;
+namespace a = tuxintosh::activation;
 
 namespace {
 uint64_t cookie(int fd) {
@@ -87,7 +87,7 @@ int main() {
   }
   close(pipe[1]);
   // Only test-local Unix endpoints, in a new 0700 directory.
-  char temp[] = "/tmp/apfelkern-activation-XXXXXX";
+  char temp[] = "/tmp/tuxintosh-activation-XXXXXX";
   assert(mkdtemp(temp));
   sockaddr_un address{};
   address.sun_family = AF_UNIX;

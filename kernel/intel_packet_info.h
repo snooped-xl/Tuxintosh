@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: Darwin's IPv4 destination and arrival interface are separate
+// Tuxintosh: Darwin's IPv4 destination and arrival interface are separate
 // control messages, both supplied by Linux IP_PKTINFO. macOS mDNSResponder
 // uses them to decide which DNS reply belongs to which interface. Names,
 // option numbers and wire layouts from XNU bsd/netinet/{in.h,ip.h},

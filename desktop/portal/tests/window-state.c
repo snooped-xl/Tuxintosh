@@ -95,6 +95,23 @@ static void transitions(void) {
     assert(!txEndFull(&w.mode,true));
     assert(step(&w)==TXNothing);
     puts("PASS revision guard, native change, reversal mid-transition and refused enter/exit");
+
+    // Mac-initiated fullscreen with an unrelated Linux maximize/metadata revision
+    // bump mid-transition must commit fullscreen instead of bouncing back to desktop.
+    FakeAppKit b={0};
+    txReadMode(&b.mode,1,false,false,0,0);
+    txBeginWindowAction(&b.mode,TXEnter,true);
+    txReadMode(&b.mode,2,false,true,0,0); // maximize changed, fullscreen did not
+    b.full=true;
+    assert(txEndFull(&b.mode,true));
+    assert(b.mode.full);
+    assert(step(&b)==TXNothing); // no bounce-back TXLeave!
+    // Late or unprompted AppKit Space notification when idle must reconcile.
+    b.full=false;
+    assert(txSyncFull(&b.mode,false));
+    assert(!b.mode.full);
+    assert(!txSyncFull(&b.mode,false));
+    puts("PASS mid-transition metadata bump does not bounce fullscreen and idle Space sync reconciles");
 }
 
 int main(void){

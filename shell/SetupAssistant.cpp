@@ -3,7 +3,7 @@
 
 #include <filesystem>
 #include <system_error>
-#include <thread>
+#include <QThreadPool>
 
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -25,6 +25,7 @@
 #include <QRadioButton>
 #include <QStorageInfo>
 #include <QTimer>
+#include <QTemporaryDir>
 #include <QVBoxLayout>
 
 namespace {
@@ -139,16 +140,16 @@ SetupAssistant::SetupAssistant(const SetupSource& source, QWidget* parent) : QWi
   setMinimumSize(640, 480);
 
   auto* intro = new QWizardPage(this);
-  intro->setTitle(tr("A system for Apfelkern"));
+  intro->setTitle(tr("A system for Tuxintosh"));
   auto* introText = new QLabel(
-      tr("<p>Apfelkern runs the programs of macOS, and it needs the files of macOS for that. This assistant "
+      tr("<p>Tuxintosh runs the programs of macOS, and it needs the files of macOS for that. This assistant "
          "makes a system from the installer of macOS 26 for Intel Macs.</p>"
-         "<p>The assistant does two steps:</p>"
+         "<p>The assistant prepares your system in three steps.</p>"
          "<ol><li>It downloads the installer package from the servers of Apple (%1). You can also give "
          "a package that you have.</li>"
-         "<li>It unpacks the system into a folder (%2). This takes some minutes.</li></ol>"
+         "<li>It unpacks the system into a folder (%2). This takes some minutes.</li><li>It installs the components you select on the next page.</li></ol>"
          "<p>The license of macOS permits its use on Apple-branded computers only. You decide if and where "
-         "you use the software. Apfelkern contains no file of Apple.</p>")
+         "you use the software. Tuxintosh contains no file of Apple.</p>")
           .arg(amount(source_.size), amount(kRootBytes)),
       intro);
   introText->setWordWrap(true);
@@ -184,6 +185,22 @@ SetupAssistant::SetupAssistant(const SetupSource& source, QWidget* parent) : QWi
   sourceLayout->addLayout(fileRow);
   sourceLayout->addSpacing(12);
   sourceLayout->addLayout(folderForm);
+  drivers_ = new QCheckBox(tr("Install accelerated graphics and audio (downloads a verified graphics bundle if needed)"), sourcePage);
+  const QDir project(source_.project);
+  drivers_->setEnabled(project.exists("graphics/guest/extract_guest.py") &&
+                       project.exists("build/guest-audio-mac/ApfelkernAudio.driver"));
+  drivers_->setChecked(drivers_->isEnabled());
+  integration_ = new QCheckBox(tr("Enable Linux apps and Finder access to live Linux files (including edits)"), sourcePage);
+  const bool built = project.exists("build/metal/driver/TuxMetadata") && project.exists("build/metal/bin/linux-apps") &&
+                     project.exists("build/metal/bin/linux-portal/SurfaceHost");
+  connect(drivers_, &QCheckBox::toggled, integration_, [this, built](bool enabled) {
+    integration_->setEnabled(enabled && built);
+    if (!enabled) integration_->setChecked(false);
+  });
+  integration_->setEnabled(built && drivers_->isChecked());
+  sourceLayout->addWidget(drivers_);
+  sourceLayout->addWidget(integration_);
+  if (!built) sourceLayout->addWidget(new QLabel(tr("Linux integration needs scripts/build-desktop.sh with MACSDK set."), sourcePage));
   sourceLayout->addWidget(sourceState_);
   sourceLayout->addStretch(1);
   setPage(kSource, sourcePage);
@@ -231,7 +248,7 @@ SetupAssistant::SetupAssistant(const SetupSource& source, QWidget* parent) : QWi
   done->setTitle(tr("The system is ready"));
   auto* doneLayout = new QVBoxLayout(done);
   auto* doneText = new QLabel(tr("The root folder is set in the configuration. The installer package stays in the folder "
-                                 "of the system. Apfelkern does not need it any more, so you can delete it."),
+                                 "of the system. Tuxintosh does not need it any more, so you can delete it."),
                               done);
   doneText->setWordWrap(true);
   startNow_ = new QCheckBox(tr("Start the system now"), done);
@@ -249,6 +266,7 @@ SetupAssistant::~SetupAssistant() { stopWork(); }
 // A test: the assistant goes through its pages with these values, as a user does with Next.
 void SetupAssistant::runTest(const QString& folder, const QString& package) {
   folder_->setText(folder);
+  if (integration_->isEnabled()) integration_->setChecked(true);
   startNow_->setChecked(false);  // the test makes the system and does not run it
   if (!package.isEmpty()) {
     fromFile_->setChecked(true);
@@ -312,10 +330,16 @@ void SetupAssistant::stopWork() {
     tool->kill();
     tool->waitForFinished(5000);
     tool->deleteLater();
-    // The part of the root is of no use. It goes in a thread: it can be many files.
-    const QString partRoot = folder() + QStringLiteral("/root.part");
-    std::thread([partRoot] { removeTree(partRoot); }).detach();
   }
+  discardStage();
+}
+
+void SetupAssistant::discardStage() {
+  tasks_.clear();
+  if (stage_.isEmpty()) return;
+  // Never race a retry or remove a pre-existing folder chosen by the user.
+  QThreadPool::globalInstance()->start([path = stage_] { removeTree(path); });
+  stage_.clear();
 }
 
 void SetupAssistant::fail(const QString& text) {
@@ -453,14 +477,42 @@ void SetupAssistant::downloadEnded() {
 // fwprep makes the root under a second name, so that a root with the final name is always
 // complete. The assistant made a folder with the second name itself, so it can remove it.
 void SetupAssistant::prepare() {
-  const QString partRoot = folder() + QStringLiteral("/root.part");
+  QTemporaryDir temp(folder() + "/.tuxintosh-XXXXXX");
+  if (!temp.isValid()) { fail(temp.errorString()); return; }
+  temp.setAutoRemove(false);
+  stage_ = temp.path();
+  const QString part = stage_ + "/root.part";
+  const QDir project(source_.project);
+  const QString python = QStringLiteral("/usr/bin/python3");
+  const QString bundle = project.filePath("graphics/guest/reims-graphics.bundle");
+  if (drivers_->isChecked() && !QFileInfo::exists(bundle + "/Contents/MacOS/reims-graphics"))
+    tasks_.append({tr("Downloading and verifying graphics"), python, {"-IB", project.filePath("graphics/guest/extract_guest.py")}});
+  tasks_.append({tr("Preparing macOS"), source_.fwprep, {"intel", "-root", part, "-session", source_.session, package()}});
+  if (drivers_->isChecked()) {
+    tasks_.append({tr("Installing graphics"), source_.fwprep, {"metal", "-root", part, "-bundle", bundle}});
+    tasks_.append({tr("Installing audio"), source_.fwprep, {"audio", "-root", part, "-driver",
+                   project.filePath("build/guest-audio-mac/ApfelkernAudio.driver")}});
+  }
+  if (integration_->isChecked())
+    tasks_.append({tr("Installing Linux integration"), python, {"-IB", project.filePath("desktop/guest/install.py"),
+                   "--root", part, "--driver", project.filePath("build/metal/driver")}});
+  nextTool();
+}
+
+void SetupAssistant::nextTool() {
+  const auto& task = tasks_.first();
   bar_->setRange(0, 0);
-  say(tr("Preparing"), QString());
-  removeTree(partRoot);
+  say(task.title, QString());
+  output_->appendPlainText(task.title);
   toolStep_.clear();
   toolLine_.clear();
   toolErrors_.clear();
   tool_ = new QProcess(this);
+  // The launcher already owns the live boot lock. This unique, unpublished
+  // root has its own state directory and installer lock until the rename.
+  auto env = QProcessEnvironment::systemEnvironment();
+  env.insert("XDG_STATE_HOME", stage_);
+  tool_->setProcessEnvironment(env);
   connect(tool_, &QProcess::readyReadStandardOutput, this, &SetupAssistant::toolOutput);
   connect(tool_, &QProcess::readyReadStandardError, this, [this] {
     const QString text = QString::fromLocal8Bit(tool_->readAllStandardError());
@@ -472,10 +524,11 @@ void SetupAssistant::prepare() {
     if (error != QProcess::FailedToStart) return;
     tool_->deleteLater();
     tool_ = nullptr;
-    fail(tr("Cannot start %1.").arg(source_.fwprep));
+    const QString message = tr("Cannot start %1.").arg(tasks_.first().program);
+    discardStage();
+    fail(message);
   });
-  tool_->start(source_.fwprep, {QStringLiteral("intel"), QStringLiteral("-root"), partRoot, QStringLiteral("-session"),
-                                source_.session, package()});
+  tool_->start(task.program, task.args);
 }
 
 // fwprep writes "step NAME" at the start of a step and "progress A B" in it: bytes and
@@ -508,18 +561,21 @@ void SetupAssistant::toolOutput() {
 void SetupAssistant::toolEnded(int status, QProcess::ExitStatus how) {
   tool_->deleteLater();
   tool_ = nullptr;
-  const QString partRoot = folder() + QStringLiteral("/root.part");
+  const Task task = tasks_.takeFirst();
   if (how != QProcess::NormalExit || status != 0) {
-    std::thread([partRoot] { removeTree(partRoot); }).detach();
-    const QString reason = toolErrors_.trimmed().isEmpty() ? tr("fwprep failed.") : toolErrors_.trimmed();
-    fail(fromApple_->isChecked() ? reason : tr("%1 Make sure that the file is the installer package of macOS 26.").arg(reason));
+    const QString reason = toolErrors_.trimmed().isEmpty() ? tr("Process failed.") : toolErrors_.trimmed();
+    discardStage();
+    fail(tr("%1 failed. %2").arg(task.title, reason));
     return;
   }
+  if (!tasks_.isEmpty()) { nextTool(); return; }
   const QString root = folder() + QStringLiteral("/root");
-  if (!QFile::rename(partRoot, root)) {
-    fail(tr("Cannot rename %1.").arg(QDir::toNativeSeparators(partRoot)));
+  if (!QDir().rename(stage_ + "/root.part", root)) {
+    discardStage();
+    fail(tr("Cannot publish %1.").arg(QDir::toNativeSeparators(root)));
     return;
   }
+  discardStage();
   root_ = root;
   working_ = false;
   done_ = true;

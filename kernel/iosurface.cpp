@@ -13,7 +13,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
-#include <chrono>  // Apfelkern: retry deadlines
+#include <chrono>  // Tuxintosh: retry deadlines
 #include <cstdio>
 #include <cstring>
 #include <utility>
@@ -23,7 +23,7 @@
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
-#include "proc.h"  // Apfelkern: distinguish recycled task slots
+#include "proc.h"  // Tuxintosh: distinguish recycled task slots
 #include "shm.h"
 #include "vm.h"
 
@@ -39,7 +39,7 @@ constexpr int32_t kIOReturnUnsupported = static_cast<int32_t>(0xe00002c7);
 
 constexpr int kMaxSurfaces = 4096;
 constexpr uint64_t kStatePage = vm::kPage;  // the shared state before the pixels
-// Apfelkern: reply + 0x10 points to five 64-bit timestamps and a detach mode.
+// Tuxintosh: reply + 0x10 points to five 64-bit timestamps and a detach mode.
 // The 16 KiB layout's literal 0x2000 would put them in the pixels or past
 // the mapping on x86_64. Keep the block in the second half of the state page.
 constexpr uint64_t kState2 = kStatePage / 2;
@@ -63,20 +63,20 @@ struct Surface {
   // again until the GPU's host uses it no more.
   bool dying;
   bool on_gpu;  // the GPU was asked to work on it in place
-  bool scrub_later;  // Apfelkern: GPU finished, clearing the range needs another try
+  bool scrub_later;  // Tuxintosh: GPU finished, clearing the range needs another try
   uint64_t ram_at, ram_len;
-  // Apfelkern: a short-lived failure to map the metadata page at a remote
+  // Tuxintosh: a short-lived failure to map the metadata page at a remote
   // release must not lose the debit or pin the pixel storage indefinitely.
   uint32_t pending_debits;
-  // Apfelkern: quarantined GPU storage, retried on subsequent allocations.
+  // Tuxintosh: quarantined GPU storage, retried on subsequent allocations.
   uint64_t ack_after;
-  // Apfelkern: reclaim a scrub interrupted by the verified death of its owner.
+  // Tuxintosh: reclaim a scrub interrupted by the verified death of its owner.
   int32_t scrub_pid;
   uint8_t* values;
   uint32_t values_size, value_generation;
 };
 
-// Apfelkern: a reaping process cannot see the former client's local mappings.
+// Tuxintosh: a reaping process cannot see the former client's local mappings.
 // Hold references to its surfaces in the common arena until the task leaves.
 // A fork does not give the child the parent's claims. Mach ports have separate
 // references which survive exec and disappear with their last send right.
@@ -97,15 +97,15 @@ struct Table {
   shm::Lock lock;
   uint32_t next_id;
   std::atomic<uint32_t> pending_clears;
-  std::atomic<uint32_t> debit_retries;  // Apfelkern: avoid a table scan on the normal path
+  std::atomic<uint32_t> debit_retries;  // Tuxintosh: avoid a table scan on the normal path
   std::atomic<uint32_t> pending_acks;
   unsigned ack_cursor;
   uint32_t value_bytes;
-  // Apfelkern: earliest pending retry after a full unsuccessful scan.
+  // Tuxintosh: earliest pending retry after a full unsuccessful scan.
   uint64_t next_poll;
-  // Apfelkern: scan 512 bytes on task exit, touching just the current scrubs.
+  // Tuxintosh: scan 512 bytes on task exit, touching just the current scrubs.
   uint64_t scrubbing[(kMaxSurfaces + 63) / 64];
-  Owner owners[ipc::kMaxTasks];  // Apfelkern
+  Owner owners[ipc::kMaxTasks];  // Tuxintosh
   // Hints only. Index zero is both a valid slot and the initial guess.
   // The caller holds the same lock for publication, validation and use.
   uint16_t by_id[kMaxSurfaces];
@@ -125,7 +125,7 @@ struct Local {
 };
 std::mutex g_local_lock;
 std::vector<Local> g_local;
-// Apfelkern: keep system failure diagnostics bounded even for a retry loop.
+// Tuxintosh: keep system failure diagnostics bounded even for a retry loop.
 std::atomic<uint32_t> g_map_diagnostics{0};
 
 void file_of(uint32_t id, char* out, size_t cap) {
@@ -151,7 +151,7 @@ Surface* find(uint32_t id) {
   return nullptr;
 }
 
-// Apfelkern: under the table lock. A task may already have a new occupant
+// Tuxintosh: under the table lock. A task may already have a new occupant
 // when the previous owner finishes draining its holds outside the IPC lock.
 Client** client_slot(uint32_t id) {
   const auto pid = proc::self_pid();
@@ -253,7 +253,7 @@ bool layout_rows(uint64_t width, uint64_t height, uint64_t ew, uint64_t eh, uint
   return min_extent <= size;
 }
 
-// Apfelkern: IOSurfaceIsInUse reads the common state word in all clients.
+// Tuxintosh: IOSurfaceIsInUse reads the common state word in all clients.
 void adjust_uses(uint64_t addr, bool add, uint32_t amount = 1) {
   auto& n = *reinterpret_cast<std::atomic<uint64_t>*>(addr + kStUseCount);
   if (add) {
@@ -264,7 +264,7 @@ void adjust_uses(uint64_t addr, bool add, uint32_t amount = 1) {
   while (v && !n.compare_exchange_weak(v, v > amount ? v - amount : 0)) {}
 }
 
-// Apfelkern: the local mutex stays held through each access to the mapping.
+// Tuxintosh: the local mutex stays held through each access to the mapping.
 // The table lock is never held while opening a file or talking to the GPU.
 void retry_debits(const Local& l) {
   if (!g->debit_retries.load(std::memory_order_relaxed)) return;
@@ -370,7 +370,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                         static_cast<off_t>(in_ram ? ram_at : 0))
                  : MAP_FAILED;
-  // Apfelkern: the surface RAM descriptor is a pinned copy, not the cache slot.
+  // Tuxintosh: the surface RAM descriptor is a pinned copy, not the cache slot.
   const int map_error = r == MAP_FAILED && addr ? errno : 0;
   close(fd);
   if (r == MAP_FAILED) {
@@ -381,9 +381,6 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
     if (addr) vm::release(addr, len);
     return false;
   }
-#ifdef MADV_HUGEPAGE
-  if (len >= (2u << 20)) madvise(r, len, MADV_HUGEPAGE);
-#endif
   g_local.push_back({id, addr, len, 1, in_ram, ram_at});
   *out = g_local.back();
   if (!create) retry_debits(*out);
@@ -398,7 +395,7 @@ void detach(uint32_t id) {
   g_local.erase(g_local.begin() + (l - g_local.data()));
 }
 
-// Apfelkern: both transitions hold the table lock. A reaper may inherit
+// Tuxintosh: both transitions hold the table lock. A reaper may inherit
 // the lock of a killed thread. Publish the index before starting a scrub,
 // and the next disposition before releasing the owner. An extra bit after
 // interruption is harmless. A stale reaper cannot act on a new occupant.
@@ -415,7 +412,7 @@ void finish_scrub(Surface& s) {
   g->scrubbing[i / 64] &= ~(uint64_t{1} << (i % 64));
 }
 
-// Apfelkern: the GPU has let go. A temporary fd shortage must not either
+// Tuxintosh: the GPU has let go. A temporary fd shortage must not either
 // return old pixels to another client or permanently strand the allocation.
 void clear_released(uint32_t id, uint64_t ram_at, uint64_t ram_len) {
   int fd = -1;
@@ -466,7 +463,7 @@ void retry_clear() {
   if (id) clear_released(id, at, len);
 }
 
-// Apfelkern: an exiting app can still own the GPU connection that holds
+// Tuxintosh: an exiting app can still own the GPU connection that holds
 // its last surfaces. Waiting here for the same process to exit deadlocks
 // until the transport timeout. Leave such pages in the existing dying set.
 // A later allocator must receive the GPU acknowledgement before scrubbing.
@@ -513,7 +510,7 @@ bool retry_retirement() {
   return true;
 }
 
-// Apfelkern: a dead image can own several references to one surface.
+// Tuxintosh: a dead image can own several references to one surface.
 void drop_global(uint32_t id, int count = 1, bool retiring = false) {
   bool gone = false, in_ram = false, on_gpu = false;
   uint64_t ram_at = 0, ram_len = 0;
@@ -562,7 +559,7 @@ void drop_global(uint32_t id, int count = 1, bool retiring = false) {
   clear_released(id, ram_at, ram_len);
 }
 
-// Apfelkern: unlink a claim first. Until drop_global, the backing is pinned
+// Tuxintosh: unlink a claim first. Until drop_global, the backing is pinned
 // independently of both the process table and the lifetime of the local map.
 bool release_client(uint32_t id, bool mapped) {
   Client* last = nullptr;
@@ -584,7 +581,7 @@ bool release_client(uint32_t id, bool mapped) {
   return true;
 }
 
-// Apfelkern: remove one client at a time. The rest stay reachable in
+// Tuxintosh: remove one client at a time. The rest stay reachable in
 // shared memory if a reaper itself exits during the release.
 void release_image(int task, int32_t pid) {
   if (!g || task < 0 || task >= ipc::kMaxTasks) return;
@@ -712,7 +709,7 @@ bool layout_at(Props& p, uint64_t row_align) {
       needed = std::max(needed, pl.offset + std::min(pl.size, extent));
     }
     if (!p.alloc_size) p.alloc_size = at;
-    // Apfelkern: a size that the creator gave must hold the rows of each plane, not the size
+    // Tuxintosh: a size that the creator gave must hold the rows of each plane, not the size
     // that it gave the plane. VideoToolbox of macOS 26 asks for a 10-bit 4K surface
     // ('x420') whose plane sizes end after its total size, and tries again without end
     // when it is refused. iDroid has `at` here.
@@ -774,16 +771,16 @@ bool layout(Props& p) {
   return layout_at(p, kRowAlign);
 }
 
-// Apfelkern: the last send right ends this port's single implicit use.
+// Tuxintosh: the last send right ends this port's single implicit use.
 void port_gone(uint32_t id) {
   change_shared_use(id, false);
   drop_global(id);
 }
 
-// Apfelkern: called on verified task destruction, including by a reaper.
+// Tuxintosh: called on verified task destruction, including by a reaper.
 void task_gone(int task, int32_t pid) { release_image(task, pid); }
 
-// Apfelkern: only an actual host wait proves that no thread can still
+// Tuxintosh: only an actual host wait proves that no thread can still
 // punch a hole in a range. Never reclaim based on an elapsed deadline.
 // The holder may have died before asking the GPU, so require a fresh ack.
 void after_wait(int32_t pid) {
@@ -834,7 +831,7 @@ void after_wait(int32_t pid) {
     if (!retry_retirement()) break;
 }
 
-// Apfelkern: IPC owns task slot allocation. Never acquire IPC under this lock.
+// Tuxintosh: IPC owns task slot allocation. Never acquire IPC under this lock.
 void task_owner(int task, int32_t pid) {
   if (!g) return;  // task zero precedes IOSurface initialization
   shm::Hold h(g->lock);
@@ -902,7 +899,7 @@ static std::atomic<uint32_t> g_fallbacks_logged{0};
 
 void reset() {
   new (&g_local_lock) std::mutex();
-  // Apfelkern: the old mappings and GPU connection still exist before VM reset.
+  // Tuxintosh: the old mappings and GPU connection still exist before VM reset.
   if (g) release_image(ipc::current_task(), proc::self_pid());
   g_local.clear();
   g_map_diagnostics = 0;
@@ -911,7 +908,7 @@ void reset() {
 }
 
 void reset_after_fork(bool child) {
-  // Apfelkern: the child inherits the VM, not the parent's client claims.
+  // Tuxintosh: the child inherits the VM, not the parent's client claims.
   // In-place exec uses the old mappings to drain its own uses in reset().
   if (child) {
     for (const auto& l : g_local) vm::release(l.addr, l.len);
@@ -942,7 +939,7 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
        p.pixel_format, fmt, p.plane_count, (unsigned long long)p.bytes_per_row, p.bytes_per_element,
        (unsigned long long)p.alloc_size, static_cast<uint32_t>(ret),
        n == limit ? " (no more of these from this process)" : "");
-  // Apfelkern: the planes as the creator gave them. The reason of a refusal is often there.
+  // Tuxintosh: the planes as the creator gave them. The reason of a refusal is often there.
   for (uint32_t i = 0; i < p.plane_count && i < 4; ++i) {
     const Plane& pl = p.planes[i];
     logf("ikernel:   plane %u: %llux%llu offset %#llx bpr %llu size %#llx bpe %u element %ux%u", i,
@@ -952,70 +949,77 @@ void create_failed(const char* why, const Props& p, int32_t ret, bool fallback =
   }
 }
 
+int32_t create(const Props& props, uint32_t& created, std::vector<uint8_t>* result) {
+  created = 0;
+  // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
+  // cannot get one retries with a linear surface, and an allocation that succeeded would leave
+  // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
+  // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
+  // float RGBA surface that SBRendererService asks for, is the same family.
+  if ((props.pixel_format >> 24) == '&') {
+    create_failed("compressed format, retried linear", props, kIOReturnUnsupported, true);
+    return kIOReturnUnsupported;
+  }
+  Props p = props;
+  if (!layout(p)) {
+    create_failed("no layout", p, kIOReturnBadArgument);
+    return kIOReturnBadArgument;
+  }
+  uint32_t id = 0;
+  // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
+  uint64_t ram_size = 0, ram_at = 0;
+  const uint64_t ram_len = kStatePage + p.alloc_size;
+  bool in_ram = gpu::surface_ram(nullptr, &ram_size);  // Tuxintosh: size only
+  if (in_ram) {
+    retry_clear();
+    // At most two short probes per allocation, outside the table lock.
+    retry_retirement();
+    retry_retirement();
+  }
+  {
+    shm::Hold h(g->lock);
+    in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
+    for (auto& s : g->s)
+      if (!s.used) {
+        id = g->next_id++;
+        g->by_id[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
+        s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0, nullptr, 0, 0};
+        if (!reserve_client(s)) {
+          s.used = false;
+          return kIOReturnNoMemory;
+        }
+        break;
+      }
+  }
+  if (!id) {
+    create_failed("surface table full", p, kIOReturnNoMemory);
+    return kIOReturnNoMemory;
+  }
+  Local l;
+  if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
+    release_client(id, false);
+    create_failed("cannot map its memory", p, kIOReturnNoMemory);
+    return kIOReturnNoMemory;
+  }
+  uint64_t rid = 0x100001000ull + id;
+  memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
+  *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
+  word(l, kStSeed)->store(1);
+  created = id;
+  if (result) reply(p, id, l, *result);
+  ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
+       (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
+       (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
+  return 0;
+}
+
 int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::string& struct_in,
                const Props* props, std::vector<uint64_t>& out, std::vector<uint8_t>& struct_out) {
   switch (selector) {
     case 0: {  // create(parent id; serialized properties) -> lock result
       if (!props) return kIOReturnBadArgument;
-      // Apple's lossless formats, whose name starts with '&' (the compressed ones): a caller that
-      // cannot get one retries with a linear surface, and an allocation that succeeded would leave
-      // its tiles blank, since nothing here compresses or decompresses them. Any of them answers
-      // Unsupported, not only the two WebKit asks for today ('&w3r', '&b38'): '&RhA', a 16-bit
-      // float RGBA surface that SBRendererService asks for, is the same family.
-      if ((props->pixel_format >> 24) == '&') {
-        create_failed("compressed format, retried linear", *props, kIOReturnUnsupported, true);
-        return kIOReturnUnsupported;
-      }
-      Props p = *props;
-      if (!layout(p)) {
-        create_failed("no layout", p, kIOReturnBadArgument);
-        return kIOReturnBadArgument;
-      }
-      uint32_t id = 0;
-      // In the surface RAM where the GPU's host has one with room; a file of its own otherwise.
-      uint64_t ram_size = 0, ram_at = 0;
-      const uint64_t ram_len = kStatePage + p.alloc_size;
-      bool in_ram = gpu::surface_ram(nullptr, &ram_size);  // Apfelkern: size only
-      if (in_ram) {
-        retry_clear();
-        // At most two short probes per allocation, outside the table lock.
-        retry_retirement();
-        retry_retirement();
-      }
-      {
-        shm::Hold h(g->lock);
-        in_ram = in_ram && ram_room(ram_len, ram_size, &ram_at);
-        for (auto& s : g->s)
-          if (!s.used) {
-            id = g->next_id++;
-            g->by_id[id % kMaxSurfaces] = static_cast<uint16_t>(&s - g->s);
-            s = {true, id, 0, p, in_ram, false, false, false, ram_at, ram_len, 0, 0, 0, nullptr, 0, 0};
-            if (!reserve_client(s)) {
-              s.used = false;
-              return kIOReturnNoMemory;
-            }
-            break;
-          }
-      }
-      if (!id) {
-        create_failed("surface table full", p, kIOReturnNoMemory);
-        return kIOReturnNoMemory;
-      }
-      Local l;
-      if (!attach(id, p.alloc_size, true, &l, in_ram, ram_at)) {
-        release_client(id, false);
-        create_failed("cannot map its memory", p, kIOReturnNoMemory);
-        return kIOReturnNoMemory;
-      }
-      uint64_t rid = 0x100001000ull + id;
-      memcpy(reinterpret_cast<void*>(l.addr + kStRegistryId), &rid, 8);
-      *reinterpret_cast<uint8_t*>(l.addr + kStDisplayable) = 1;
-      word(l, kStSeed)->store(1);
-      reply(p, id, l, struct_out);
-      ILOG(kMissing, "IOSurface create id %u %llux%llu fmt %#x planes %u size %#llx at %#llx", id,
-           (unsigned long long)p.width, (unsigned long long)p.height, p.pixel_format, p.plane_count,
-           (unsigned long long)p.alloc_size, (unsigned long long)l.addr);
-      return 0;
+      uint32_t id;
+      return create(*props, id, &struct_out);
     }
     case 4:  // lookup(id) -> lock result
       if (in.empty()) return kIOReturnBadArgument;
@@ -1034,8 +1038,8 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       memcpy(struct_out.data() + 0x22, &one, 2);
       return 0;
     }
-    case 33:  // Apfelkern: set an indexed timestamp (id, index, value)
-    case 45: {  // Apfelkern: masked detach mode update (id, mask, value, time)
+    case 33:  // Tuxintosh: set an indexed timestamp (id, index, value)
+    case 45: {  // Tuxintosh: masked detach mode update (id, mask, value, time)
       if (in.size() != (selector == 33 ? 3u : 4u) || in[0] > UINT32_MAX ||
           (selector == 33 && in[1] >= 5)) return kIOReturnBadArgument;
       // Keep the mapping alive while writing the same shared block the
@@ -1070,7 +1074,7 @@ int32_t method(uint32_t selector, const std::vector<uint64_t>& in, const std::st
       return rc;
     }
     case 35: {  // create a mach port(id, options) -> name
-      // Apfelkern: a port keeps its own use, separate from local use counts.
+      // Tuxintosh: a port keeps its own use, separate from local use counts.
       // Reserve the backing first and publish the right only after the debit
       // on its eventual final release has a matching increment.
       if (in.empty() || in[0] > UINT32_MAX || out.empty()) return kIOReturnBadArgument;
@@ -1107,12 +1111,12 @@ uint64_t trap(uint32_t index, const uint64_t* p) {
   uint32_t id = static_cast<uint32_t>(p[0]);
   switch (index) {
     case 0: case 1: {  // increment / decrement the global use count (id, category)
-      // Apfelkern: an unmapping cannot race the use-count update.
+      // Tuxintosh: an unmapping cannot race the use-count update.
       std::lock_guard<std::mutex> hold(g_local_lock);
       if (const auto* entry = find_local(id)) {
         const Local& l = *entry;
         retry_debits(l);
-        // Apfelkern: one global use per using process. An unbalanced
+        // Tuxintosh: one global use per using process. An unbalanced
         // decrement must not borrow another client's or a live port's use.
         shm::Hold h(g->lock);
         Client** slot = client_slot(id);
@@ -1200,11 +1204,11 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   return true;
 }
 
-// Apfelkern: keep displaying the previous image on a failed GPU readback.
-bool cpu_reads(uint32_t id) {
+// Tuxintosh: keep displaying the previous image on a failed GPU readback.
+bool cpu_reads(uint32_t id, unsigned head) {
   Local l;
   if (!local(id, &l)) return false;
-  return !word(l, kStOnGpu)->load(std::memory_order_relaxed) || gpu::scanout_read(id);
+  return !word(l, kStOnGpu)->load(std::memory_order_relaxed) || gpu::scanout_read(id, head);
 }
 
 }  // namespace idroid::iosurface

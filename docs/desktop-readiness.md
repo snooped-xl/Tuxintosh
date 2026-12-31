@@ -16,7 +16,7 @@ The score estimates how well Tuxintosh works as a daily Linux desktop environmen
 | Application compatibility | 70% | Opening native Mac apps, browsing, editing documents and launching games | More installers, sustained gameplay, Apple Account sign-in and iCloud sync |
 | [Graphics and visual accuracy](../graphics/) | 65% | Metal rendering through Vulkan and GPU desktop compositing | Missing shaders, transparency and consistent Liquid Glass effects |
 | [Stability and recovery](session.md#recovery) | 70% | Supervised restarts, a recovery menu and single-display safe mode | Full workdays, sleep and resume, and recovery with unsaved documents |
-| Multimedia and streaming | 65% | Audio playback, microphone input, screen capture and local previews | Smooth remote playback, shared app audio, cameras and device switching |
+| Multimedia and streaming | 65% | Audio playback, microphone input, Apple toolbar and QuickTime screen recording, [local H.264 playback and isolated window audio tests](../desktop/guest/README.md#capture-checks) | Consistent frame pacing, real remote playback, shared app audio in a live session, cameras and device switching |
 | [Installation and portability](../README.md#build-and-install) | 60% | A source build, setup assistant and optional session installer | Independent clean installs, upgrades, rollback and wider hardware support |
 
 The ten estimates total **750 points out of 1,000**. Each area carries the same weight. The percentage describes desktop usability on the tested setup. It cannot predict whether a particular app will run or how much engineering time remains.

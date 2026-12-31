@@ -45,12 +45,14 @@ def read_sound(box):
 class Worker:
     def __init__(self):
         self.active = {}
+        self.pending = bytearray()
         self.proc = None
         self.retry = 0
         self.target = 1.0
 
     def close(self):
         p, self.proc = self.proc, None
+        self.pending.clear()
         if p is not None:
             with contextlib.suppress(OSError):
                 p.stdin.close()
@@ -63,10 +65,24 @@ class Worker:
     def send(self, line):
         if self.proc is None:
             return
+        # A full session replay can exceed a nonblocking pipe's capacity.
+        # Keep command order, including revocations. Rebuild from active
+        # registrations if a stuck helper exhausts this bounded queue.
+        if len(self.pending) > 256 * 1024:
+            self.close()
+            return
+        self.pending.extend((line + '\n').encode('ascii'))
+        self.flush()
+
+    def flush(self):
+        if self.proc is None or not self.pending:
+            return
         try:
-            row = (line + '\n').encode('ascii')
-            if self.proc.stdin.write(row) != len(row):
-                raise BrokenPipeError
+            count = self.proc.stdin.write(self.pending)
+            if count:
+                del self.pending[:count]
+        except BlockingIOError:
+            pass
         except OSError:
             self.close()
 
@@ -74,6 +90,7 @@ class Worker:
         if self.proc is not None and self.proc.poll() is not None:
             self.close()
             self.retry = time.monotonic() + 1
+        self.flush()
         if target != self.target:
             self.target = target
             self.send('G %.9g' % target)
@@ -101,17 +118,36 @@ class Worker:
             return
         if not isinstance(record, dict):
             return
-        key = record.get('add') or record.get('remove')
+        ops = [op for op in ('add', 'remove', 'route') if op in record]
+        if len(ops) != 1:
+            return
+        op = ops[0]
+        key = record[op]
         if not isinstance(key, str) or not re.fullmatch('[a-f0-9]{1,96}', key):
             return
-        if record.get('remove') == key:
+        if op == 'remove':
             if self.active.pop(key, None):
                 self.send('R ' + key)
-        elif len(self.active) < 512 or key in self.active:
+            return
+        if op == 'route':
+            if key not in self.active:
+                return
+            # Preserve the original birth stamp even if the wrapper has
+            # already exited and its numeric PID now belongs to another app.
+            base = self.active[key].split(' ', 4)[:4]
+            command = ' '.join(base)
+        else:
             pid = record.get('pid')
-            if type(pid) is int and 1 < pid < 2**31:
-                self.active[key] = 'A %s %d %d' % (key, pid, birth(pid))
-                self.send(self.active[key])
+            if (len(self.active) >= 512 and key not in self.active) or not (
+                    type(pid) is int and 1 < pid < 2**31):
+                return
+            command = 'A %s %d %d' % (key, pid, birth(pid))
+        sink = record.get('sink')
+        if isinstance(sink, str) and re.fullmatch(r'tux[.]playback[.][a-f0-9]{32}', sink):
+            command += ' ' + sink
+        if self.active.get(key) != command:
+            self.active[key] = command
+            self.send(command)
 
 
 def main():

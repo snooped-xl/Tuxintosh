@@ -33,7 +33,7 @@ void apply(const char* k, const char* v) {
     set(g_id.kern_version, sizeof g_id.kern_version, v);
     g_id.kern_version_set = true;
   } else if (!strcmp(k, "os_release")) set(g_id.os_release, sizeof g_id.os_release, v);
-  else if (!strcmp(k, "apfs_container")) set(g_id.apfs_container, sizeof g_id.apfs_container, v);  // Apfelkern
+  else if (!strcmp(k, "apfs_container")) set(g_id.apfs_container, sizeof g_id.apfs_container, v);  // Tuxintosh
   else if (!strcmp(k, "panel_width")) g_id.panel_width = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_height")) g_id.panel_height = static_cast<uint32_t>(atoi(v));
   else if (!strcmp(k, "panel_ppi")) g_id.panel_ppi = static_cast<uint32_t>(atoi(v));

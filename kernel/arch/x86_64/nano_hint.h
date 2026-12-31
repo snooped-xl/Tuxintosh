@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: keep sparse macOS nano mappings on base pages. A failed hint is harmless.
+// Tuxintosh: keep sparse macOS nano mappings on base pages. A failed hint is harmless.
 #if defined(__x86_64__) && defined(__linux__)
 #include <sys/mman.h>
 #include <unistd.h>

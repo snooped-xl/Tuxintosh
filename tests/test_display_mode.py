@@ -45,11 +45,20 @@ class TestDisplayMode(unittest.TestCase):
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, None), ("2560x1440", 144))
         self.assertEqual(launcher.parse_xrandr_mode(MULTI_XRANDR, "HDMI-1"), (None, None))
 
-    def test_edid_clock_clamps_high_bandwidth_modes(self):
+    def test_fastest_rate_at_native_size_only(self):
+        modes = """DP-1 connected primary 1280x720+0+0
+   1920x1080   60.00 +  72.00
+   1280x720    120.00* 144.00
+"""
+        self.assertEqual(launcher.parse_xrandr_mode(modes, None), ("1920x1080", 72))
+        self.assertEqual(launcher.parse_xrandr_mode(modes.replace(" +", ""), None), ("1280x720", 144))
+        self.assertEqual(launcher.parse_xrandr_mode(modes.replace(" +", "*+"), None), ("1920x1080", 72))
+
+    def test_displayid_high_bandwidth_modes(self):
         size, hz = launcher.parse_xrandr_mode(UHD_HIGH_HZ, "DP-1")
         self.assertEqual(size, "3840x2160")
-        self.assertEqual(hz, 77)
-        self.assertLessEqual((3840 + 60) * (2160 + 20) * hz, 655350000)
+        self.assertEqual(hz, 144)
+        self.assertEqual(launcher.panel_rate(360), 300)
 
     def test_fallback_when_xrandr_missing_and_cli_overrides(self):
         with patch.object(launcher.subprocess, "check_output", side_effect=FileNotFoundError):
@@ -63,7 +72,8 @@ class TestDisplayMode(unittest.TestCase):
 
     def test_explicit_refresh_still_fits_the_virtual_clock(self):
         with patch.object(launcher, "detect_display_mode", side_effect=AssertionError):
-            self.assertEqual(launcher.resolve_display_mode("3840x2160", 144, None), ("3840x2160", 77))
+            self.assertEqual(launcher.resolve_display_mode("3840x2160", 144, None), ("3840x2160", 144))
+            self.assertEqual(launcher.resolve_display_mode("2560x1440", 180, None), ("2560x1440", 180))
             self.assertEqual(launcher.resolve_display_mode("1920x1080", 72, None), ("1920x1080", 72))
 
     def test_parse_panel_size_validation(self):
@@ -73,51 +83,25 @@ class TestDisplayMode(unittest.TestCase):
             with self.assertRaises(argparse.ArgumentTypeError):
                 launcher.parse_panel_size(bad)
 
+    def test_xwayland_fractional_scaling_prefers_drm_native_size(self):
+        scaled = """Screen 0: minimum 16 x 16, current 1536 x 864, maximum 32767 x 32767
+XWAYLAND0 connected primary 1536x864+0+0
+   1536x864      60.00*+
+"""
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            panel = drm / "card1-eDP-1"
+            panel.mkdir()
+            (panel / "status").write_text("connected\n")
+            (panel / "enabled").write_text("enabled\n")
+            (panel / "modes").write_text("1920x1080\n1280x720\n")
+            with patch.object(launcher.subprocess, "check_output", return_value=scaled):
+                self.assertEqual(launcher.detect_display_mode(None, drm=drm), ("1920x1080", 60))
+
     def test_wallpaper_aerials_excluded_from_metal(self):
         self.assertIn("WallpaperAgent", launcher.GPU_EXCLUDE)
         self.assertIn("WallpaperAerialsExtension", launcher.GPU_EXCLUDE)
-        self.assertNotIn("Discord Helper (GPU)", launcher.GPU_EXCLUDE)
-        self.assertIn("Discord Helper (GPU)", launcher.AMD_GPU_EXCLUDE)
-        self.assertIn("/System/Applications/System Settings.app/", launcher.SETTINGS_GPU_EXCLUDE)
-        self.assertIn("/System/Library/ExtensionKit/Extensions/", launcher.SETTINGS_GPU_EXCLUDE)
-
-    def test_vulkan_icd_selection(self):
-        self.assertEqual(launcher.select_vulkan_icd("amd")[0], launcher.AMD_ICD)
-        self.assertEqual(launcher.select_vulkan_icd("igpu")[0], launcher.AMD_ICD)
-        self.assertEqual(launcher.select_vulkan_icd("nvidia")[0], launcher.NVIDIA_ICD)
-        self.assertEqual(launcher.select_vulkan_icd("dgpu")[0], launcher.NVIDIA_ICD)
-        with patch.object(launcher.Path, "is_file", return_value=True):
-            # Hybrid AMD+NVIDIA laptop: AC power uses RTX dGPU (adaptive clocks),
-            # battery uses AMD iGPU so dGPU stays suspended in D3cold.
-            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=True)[0], launcher.NVIDIA_ICD)
-            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="amdgpu", ac_power=False)[0], launcher.AMD_ICD)
-            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="nvidia", ac_power=False)[0], launcher.NVIDIA_ICD)
-
-    def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
-        with patch.object(launcher.Path, "is_file", return_value=False):
-            self.assertFalse(launcher.set_nvidia_powermizer(1))
-        with patch.object(launcher.Path, "is_file", return_value=True):
-            with patch.object(launcher.subprocess, "run", side_effect=OSError("no display")):
-                self.assertFalse(launcher.set_nvidia_powermizer(1))
-            ok = type("R", (), {"returncode": 0})()
-            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
-                self.assertTrue(launcher.set_nvidia_powermizer(1))
-                self.assertTrue(launcher.set_nvidia_powermizer(0))
-                self.assertEqual(run_mock.call_count, 2)
-
-    def test_nvidia_core_clocks_non_interactive(self):
-        with patch.object(launcher.Path, "is_file", return_value=False):
-            self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
-        with patch.object(launcher.Path, "is_file", return_value=True):
-            fail = type("R", (), {"returncode": 1})()
-            with patch.object(launcher.subprocess, "run", return_value=fail):
-                self.assertFalse(launcher.set_nvidia_core_clocks("2200,3090"))
-            ok = type("R", (), {"returncode": 0})()
-            with patch.object(launcher.subprocess, "run", return_value=ok) as run_mock:
-                self.assertTrue(launcher.set_nvidia_core_clocks("2200,3090"))
-                self.assertTrue(launcher.set_nvidia_core_clocks(None))
-                self.assertIn("-lgc", run_mock.call_args_list[0].args[0])
-                self.assertIn("-rgc", run_mock.call_args_list[1].args[0])
 
 
 if __name__ == "__main__":

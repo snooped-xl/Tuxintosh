@@ -7,7 +7,7 @@
 // layout. A typed message repeats its kind, total byte length and byte offset
 // on every fragment so an interrupted gesture cannot prefix another one.
 typedef struct {uint32_t surface,token,length;char text[4084];} ClipPacket;
-enum { ClipText=1, ClipPNG=2, ClipFiles=3, ClipChunk=4080 };
+enum { ClipText=1, ClipPNG=2, ClipFiles=3, ClipChunk=4080, ClipSpontaneousToken=0x80000000u };
 static inline uint32_t clipLimit(uint32_t kind){
     return kind==ClipText?8u<<20:kind==ClipPNG?64u<<20:kind==ClipFiles?1u<<20:0;
 }

@@ -45,15 +45,18 @@ def fetch(epoch='',after=0,limit=128):
     raise AssertionError('missing reply')
 def drain(cursor=('',0),expected=None):
     rows=[]
-    for i in range(180):
+    # An empty page can arrive every 3 ms while an interruptible crawl is
+    # yielding. Use the same elapsed-time limit as the change fixture.
+    deadline=time.monotonic()+4
+    while time.monotonic()<deadline:
         reply=fetch(*cursor)
         if reply['reset']:rows.clear()
         cursor=(reply['epoch'],reply['after'])
         rows.extend(reply['items'])
-        if not reply['more'] and not reply['indexing']:
-            if expected is None or expected(rows):break
+        if not reply['more']:
+            if not reply['indexing'] and (expected is None or expected(rows)):break
             time.sleep(.020)
-    else:raise AssertionError('missing change')
+    else:raise AssertionError('feed did not converge within four seconds')
     return rows,cursor
 def apply(rows):
     for row in rows:

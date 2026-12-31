@@ -17,7 +17,7 @@ import zlib
 
 CONTENT_RANGE_RE = re.compile(r"^bytes (\d+)-(\d+)/(\d+|\*)$")
 
-# Apfelkern: the Mac's firmware, as iDroid's app lists it (app/src/dev/idroid/panel/Device.java).
+# Tuxintosh: the Mac's firmware, as iDroid's app lists it (app/src/dev/idroid/panel/Device.java).
 # The universal Mac firmware holds the x86_64 slices and the x86_64 shared cache too.
 DEVICES = {
     "MacBookAir10,1": {
@@ -30,7 +30,7 @@ DEVICES = {
             "Firmware/all_flash/DeviceTree.j313ap.im4p": 43125,  # stored size; 43208 inflated
             "141-12293-176.dmg.aea": 2415919104,
             "141-12228-174.dmg.aea": 11274289152,
-            # Apfelkern: Cryptex1,RosettaOS in the build manifest. The x86_64 shared cache is here.
+            # Tuxintosh: Cryptex1,RosettaOS in the build manifest. The x86_64 shared cache is here.
             "141-12278-177.dmg": 5603116640,  # stored (deflated) size; 6484393984 inflated
         },
     },
@@ -88,7 +88,7 @@ def http_range(url: str, start: int, end: int | None = None, tail: int | None = 
     else:
         raise ValueError("either end or tail must be specified for bounded metadata range read")
 
-    req = urllib.request.Request(url, headers={"Range": hdr, "User-Agent": "Apfelkern/0.1"})
+    req = urllib.request.Request(url, headers={"Range": hdr, "User-Agent": "Tuxintosh/0.1"})
     with urllib.request.urlopen(req, timeout=60) as resp:
         r_start, r_end, r_total = parse_content_range(resp)
         r_len = r_end - r_start + 1
@@ -224,7 +224,7 @@ def fetch_member(url: str, out_dir: str, m: dict) -> None:
             url,
             headers={
                 "Range": f"bytes={want_start}-{want_end}",
-                "User-Agent": "Apfelkern/0.1",
+                "User-Agent": "Tuxintosh/0.1",
             },
         )
         t0 = time.monotonic()
@@ -267,7 +267,7 @@ def fetch_member(url: str, out_dir: str, m: dict) -> None:
 
     print(f"[fetch] verifying CRC32 of {m['basename']}...", flush=True)
     if m["method"] == 8:
-        # Apfelkern: inflated in pieces. The Rosetta image is 5.6 GB deflated, too large to hold.
+        # Tuxintosh: inflated in pieces. The Rosetta image is 5.6 GB deflated, too large to hold.
         inflated = part + ".inflate"
         d = zlib.decompressobj(-zlib.MAX_WBITS)
         crc = 0
@@ -299,7 +299,7 @@ def fetch_member(url: str, out_dir: str, m: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser(description="Fetch iDroid IPSW firmware members via HTTP Range.")
     ap.add_argument("--device", default="MacBookAir10,1", choices=sorted(DEVICES))
-    ap.add_argument("--only", action="append", help="Apfelkern: fetch only this member (base name); repeat for more")
+    ap.add_argument("--only", action="append", help="Tuxintosh: fetch only this member (base name); repeat for more")
     ap.add_argument("--out", required=True, help="Destination directory for firmware files")
     args = ap.parse_args()
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: Darwin evaluates file actions in order. A directory action affects
+// Tuxintosh: Darwin evaluates file actions in order. A directory action affects
 // later relative OPENs and the lookup of the executable itself. Validate that
 // sequence before returning a PID, without chdir or opening a file in the caller.
 #include "darwin.h"
@@ -38,7 +38,7 @@ static_assert(sizeof(Action) == 1040);
 // Map the current directory back through the guest's own mounts. Never treat a
 // host pathname that could not be mapped as a guest path.
 inline int from_fd(int fd, char* guest) {
-  if (fd < 0 || apfelkern::activation::internal(fd)) return d::EBADF_;
+  if (fd < 0 || tuxintosh::activation::internal(fd)) return d::EBADF_;
   struct stat st;
   if (fstat(fd, &st)) return d::err(errno);
   if (!S_ISDIR(st.st_mode)) return d::ENOTDIR_;
@@ -70,12 +70,12 @@ struct Changes {
     int source = index;
     if (actions[index].type == 6) {  // FCHDIR
       int fd = actions[index].fd;
-      if (fd < 0 || apfelkern::activation::internal(fd)) return d::EBADF_;
+      if (fd < 0 || tuxintosh::activation::internal(fd)) return d::EBADF_;
       for (int j = index - 1; j >= 0; --j) {
         auto& a = actions[j];
         if (a.type == 2 && a.argument() == fd) {
           fd = a.fd;
-          if (fd < 0 || apfelkern::activation::internal(fd)) return d::EBADF_;
+          if (fd < 0 || tuxintosh::activation::internal(fd)) return d::EBADF_;
         } else if (a.fd == fd && a.type == 1) return d::EBADF_;
         else if (a.fd == fd && a.type == 0) { source = j; break; }
       }

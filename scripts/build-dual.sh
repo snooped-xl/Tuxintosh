@@ -8,5 +8,5 @@ scripts/build-kernel.sh --dual
 scripts/build-session.sh --dual
 dest=build/metal/kernel
 mkdir -p "$dest"
-install -m755 build/guest-session-dual/apfelkern-session "$dest/loginwindow-dual"
+install -m755 build/guest-session-dual/tuxintosh-session "$dest/loginwindow-dual"
 install -m755 build/kernel/ikernel-dual "$dest/ikernel-dual"

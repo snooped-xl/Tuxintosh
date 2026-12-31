@@ -530,7 +530,7 @@ func TestKeepIntelJobs(t *testing.T) {
 	check("job file", onDisk)
 }
 
-// Apfelkern: an agent must not repeatedly connect to pruned accessory hardware.
+// Tuxintosh: an agent must not repeatedly connect to pruned accessory hardware.
 // Exercise both the launchd cache and the individual file on consecutive runs.
 func TestIntelHearingDependency(t *testing.T) {
 	for _, tc := range []struct {

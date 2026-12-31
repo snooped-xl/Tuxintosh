@@ -165,8 +165,87 @@ class TestGuest(unittest.TestCase):
             f.write(b"APF-ATTACH\nAPF-DETACH\nAPF-INFO")
         self.assertTrue(self.run_install())
         self.assertEqual((self.root / m.DISK).read_bytes(), cli.read_bytes())
-        self.assertTrue((self.root / m.OPENER / "Contents/MacOS/ApfelkernDiskImageOpener").is_file())
+        self.assertTrue((self.root / m.OPENER / "Contents/MacOS/TuxintoshDiskImageOpener").is_file())
         self.assertFalse(self.run_install())
+
+    def disk_clients(self):
+        (self.root / m.DISK.parent).mkdir(parents=True)
+        app(self.driver / m.OPENER.name, m.BUNDLES[m.OPENER])
+        cli = self.driver / m.DISK.name
+        fake_binary(cli)
+        with cli.open("ab") as f:
+            f.write(b"APF-ATTACH\nAPF-DETACH\nAPF-INFO")
+
+    def old_viewer(self):
+        contents = self.root / m.LEGACY_OPENER / "Contents"
+        (contents / "Resources").mkdir(parents=True)
+        source = m.HERE / m.BUNDLES[m.OPENER] / "Info.plist"
+        (contents / "Info.plist").write_bytes(source.read_bytes().replace(b"Tuxintosh", b"Apfelkern"))
+        binary = contents / "MacOS/ApfelkernDiskImageOpener"
+        fake_binary(binary)
+        with binary.open("ab") as f:
+            f.write(b"org.apfelkern.diskimageopener\0_OBJC_CLASS_$_Opener\0"
+                    b"application:openFiles:\0--register\0--restore")
+        return binary
+
+    def test_upgrade_disk_opener(self):
+        old = self.old_viewer()
+        self.assertTrue(self.run_install())  # No disk helpers in this build.
+        self.assertTrue(old.exists())
+        self.disk_clients()
+        self.assertTrue(self.run_install())
+        self.assertFalse((self.root / m.LEGACY_OPENER).exists())
+        self.assertTrue((self.root / m.OPENER).is_dir())
+        self.assertFalse(self.run_install())
+        self.old_viewer()  # A previous upgrade left both names in Applications.
+        viewer = self.root / m.OPENER
+        inode = viewer.stat().st_ino
+        self.assertTrue(self.run_install())
+        self.assertEqual(viewer.stat().st_ino, inode)
+        self.assertFalse((self.root / m.LEGACY_OPENER).exists())
+        self.assertFalse(self.run_install())
+
+    def test_previous_opener_must_be_managed(self):
+        self.disk_clients()
+        binary = self.old_viewer()
+        info = binary.parent.parent / "Info.plist"
+        original = info.read_bytes()
+        info.write_bytes(original.replace(b"org.apfelkern", b"org.unrelated"))
+        with self.assertRaises(ValueError):
+            self.run_install()
+        info.write_bytes(original)
+        personal = info.parent / "Resources/personal"
+        personal.write_bytes(b"keep")
+        with self.assertRaises(ValueError):
+            self.run_install()
+        self.assertEqual(personal.read_bytes(), b"keep")
+        personal.unlink()
+        fake_binary(binary)  # Valid Intel header, wrong application.
+        with self.assertRaises(ValueError):
+            self.run_install()
+        self.assertTrue(binary.is_file())
+        self.assertFalse((self.root / m.OPENER).exists())
+        self.assertFalse((self.root / m.DISK).exists())
+
+    def test_restore_previous_opener_on_late_failure(self):
+        self.disk_clients()
+        binary = self.old_viewer()
+        old = binary.stat().st_ino
+        original = m.rename
+
+        def fail_at_cache(a, b, exchange):
+            if b == self.cache:
+                self.assertTrue((self.root / m.OPENER).is_dir())
+                self.assertFalse((self.root / m.LEGACY_OPENER).exists())
+                raise InterruptedError("fixture interruption")
+            original(a, b, exchange)
+
+        with patch.object(m, "rename", fail_at_cache), self.assertRaises(InterruptedError):
+            self.run_install()
+        self.assertEqual(old, binary.stat().st_ino)
+        self.assertFalse((self.root / m.OPENER).exists())
+        self.assertFalse((self.root / m.DISK).exists())
+        self.assertEqual(set((self.root / "Applications").iterdir()), {self.root / m.LEGACY_OPENER})
 
     def test_no_grafts(self):
         other = self.root.parent / "outside"

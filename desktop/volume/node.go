@@ -23,7 +23,10 @@ type node struct {
 
 func (n *node) virtual() string { return "/" + n.Path(n.Root()) }
 func (n *node) current() (*pinned, error) {
-	o, err := n.v.pin(n.virtual())
+	return n.currentAt(n.virtual())
+}
+func (n *node) currentAt(p string) (*pinned, error) {
+	o, err := n.v.pin(p)
 	if err != nil {
 		return nil, err
 	}
@@ -37,11 +40,8 @@ func (n *node) child(name string) (string, error) {
 	if !validName(name) {
 		return "", syscall.EINVAL
 	}
-	p := path.Join(n.virtual(), name)
-	if !n.v.allowed(p) {
-		return "", syscall.ENOENT
-	}
-	return p, nil
+	// Lookup checks the joined path in pin. Mutations check it in destination.
+	return path.Join(n.virtual(), name), nil
 }
 
 func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
@@ -89,8 +89,8 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	if err != nil {
 		return nil, fs.ToErrno(err)
 	}
-	o, err := n.v.pin(p)
-	if err != nil {
+	var o pinned
+	if err := n.v.pinInto(p, &o); err != nil {
 		return nil, fs.ToErrno(err)
 	}
 	defer o.close()
@@ -132,12 +132,12 @@ func (o *pinned) entries() ([]os.DirEntry, error) {
 	return f.ReadDir(-1)
 }
 func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	dir, err := n.current()
+	p := n.virtual()
+	dir, err := n.currentAt(p)
 	if err != nil {
 		return nil, fs.ToErrno(err)
 	}
 	defer dir.close()
-	p := n.virtual()
 	if n.v.events != nil && !internal(p) && unix.Faccessat2(dir.fd, "", unix.R_OK|unix.X_OK, unix.AT_EMPTY_PATH|unix.AT_EACCESS) == nil {
 		n.v.events.watch(p, dir)
 	}
@@ -146,6 +146,10 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		return nil, fs.ToErrno(err)
 	}
 	result := make([]fuse.DirEntry, 0, len(raw))
+	prefix := p
+	if p != "/" {
+		prefix += "/"
+	}
 	for _, entry := range raw {
 		if ctx.Err() != nil {
 			return nil, syscall.EINTR
@@ -154,14 +158,20 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 		if !validName(name) || sidecar(name) || (p == "/" && name == ".Trashes") {
 			continue
 		}
-		child := path.Join(p, name)
-		if !n.v.allowed(child) {
+		// currentAt validated this exact parent. A validName is a single
+		// UTF-8 component. No re-cleaning the full parent per entry.
+		child := prefix + name
+		if len(child) >= 4096 {
+			continue
+		}
+		folded, ok := n.v.checkCanonicalPath(child)
+		if !ok || blockedName(path.Base(folded)) {
 			continue
 		}
 		// Pin each dirent before disclosing it: d_type doesn't distinguish
 		// other mounts or multiply-linked files.
-		o, err := pinAt(dir.fd, name)
-		if err != nil {
+		var o pinned
+		if err := o.pinAt(dir.fd, name); err != nil {
 			continue
 		}
 		allowed := !o.restrictedLink(child, n.v.home)

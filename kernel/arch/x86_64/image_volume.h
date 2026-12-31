@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Apfelkern: the only mountable image here is an actual read-only FUSE mount
+// Tuxintosh: the only mountable image here is an actual read-only FUSE mount
 // from fwprep. Host and guest paths are never interchangeable. Keep the state
 // per lookup so a detach in another process cannot leave a stale mount cache.
 #include <cstdint>
@@ -14,7 +14,7 @@
 #include <unistd.h>
 #include "path.h"
 
-namespace apfelkern::disk {
+namespace tuxintosh::disk {
 inline bool enabled = false;
 inline constexpr const char* helper = "/usr/libexec/apfelkern-disk";
 inline bool handles(const char* exe, int argc, char* const* argv) {
@@ -29,7 +29,7 @@ constexpr bool image_id(int32_t id) { return (id & 0xff000000u) == base; }
 struct Volume {
   char on[266], from[32];
   int32_t fsid;
-  bool hfs, hidden, usb;
+  bool hfs, hidden;
 
   bool read_at(int parent, const char* name) {
     if (!name[0] || name[0] == '.' || strlen(name) > 255 || strchr(name, '/')) return false;
@@ -38,37 +38,21 @@ struct Volume {
     struct statfs s{};
     char token[32] = {};
     ssize_t n = -1;
-    usb = false;
-    // Linux FUSE_SUPER_MAGIC (0x65735546). Read-only FUSE images carry
-    // user.apfelkern.image-v1; writable removable USB bridges carry
-    // user.apfelkern.usb-v1. A copied folder never has FUSE_SUPER_MAGIC.
-    if (!fstatfs(fd, &s) && s.f_type == 0x65735546) {
-      if (s.f_flags & 1) {
-        n = fgetxattr(fd, "user.apfelkern.image-v1", token, sizeof(token)-1);
-      }
-      if (n <= 0) {
-        n = fgetxattr(fd, "user.apfelkern.usb-v1", token, sizeof(token)-1);
-        if (n > 0) usb = true;
-      }
-    }
+    // Linux FUSE_SUPER_MAGIC and ST_RDONLY. A marker in a copied folder
+    // must not grant that folder volume status.
+    if (!fstatfs(fd, &s) && s.f_type == 0x65735546 && (s.f_flags & 1))
+      n = fgetxattr(fd, "user.apfelkern.image-v1", token, sizeof(token)-1);
     close(fd);
     if (n <= 0 || memchr(token, 0, n)) return false;
-    const char* p = nullptr;
-    if (usb) {
-      if (strncmp(token, "usb-", 4)) return false;
-      hfs = false;
-      p = token + 4;
-    } else {
-      hfs = !strncmp(token, "hfs-", 4);
-      if (!hfs && strncmp(token, "apfs-", 5)) return false;
-      p = token + (hfs ? 4 : 5);
-    }
+    hfs = !strncmp(token, "hfs-", 4);
+    if (!hfs && strncmp(token, "apfs-", 5)) return false;
+    const char* p = token + (hfs ? 4 : 5);
     unsigned id = 0;
     while (*p >= '0' && *p <= '9') {
       id = id * 10 + (*p++ - '0');
       if (id > 0xffffffu) return false;
     }
-    hidden = !usb && !strcmp(p, "-hidden");
+    hidden = !strcmp(p, "-hidden");
     if (id < 100 || (*p && !hidden)) return false;
     snprintf(on, sizeof on, "/Volumes/%s", name);
     snprintf(from, sizeof from, "/dev/disk%u", id);
@@ -145,4 +129,4 @@ inline bool eject(const Volume& volume, bool force) {
   Volume after;
   return success && (!after.match(volume.on) || after.fsid!=volume.fsid);
 }
-} // namespace apfelkern::disk
+} // namespace tuxintosh::disk

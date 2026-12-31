@@ -14,16 +14,23 @@ import tempfile
 
 
 _CACHE = "xpc/launchd.plist"
-# Some Intel installations have a crashing per-user ctkd agent. It shadows
-# the working system token-client endpoint, leaving TKTokenWatcher blocked
-# during browser startup. Only opt in for affected packages. Both endpoints
-# and the one-field change below were verified against these Intel jobs.
+# Clients wait synchronously for ctkd. Some Intel guests lose the per-user
+# agent, and some lose the system daemon too. Keep both workarounds opt-in.
 _CTK_AGENT = "LaunchAgents/com.apple.ctkd.plist"
 _CTK_PINS = (
     "d07afc21263d668d0cfa061e75432e2f0b402b458dbb6726180f776c8b20679c",
     "e17138babeec07a04e2360b8aa0423f5e672d809bbe3e23617fba437f9efba09",
 )
 _CTK_DAEMON = "3287aeea495e41402728e86a1a60b5e1f4f8275316d6a26fecff6c0d16f30f3a"
+# Clean Intel 26.7.3 with Linux app sync, without the optional cloud jobs.
+# Only the user-agent overlay supports this cache. Never rewrite it.
+_DESKTOP_CACHE = "b88c2e57c5817569e8263360ae9fea7587fad99ce04cfc7cb84435de84be50f9"
+_CTK_JOB = "LaunchDaemons/com.apple.ctkd.plist"
+_CTK_PATH = "/System/Library/" + _CTK_JOB
+_CTK_DAEMON_PINS = (_CTK_DAEMON, "0003b0c3dbbfad00395253308db175c0598c6faeb93fa5b426e6d16f4fac2535")
+_TOKEN_CLIENT = "com.apple.ctkd.token-client"
+# Event overlay with the unsupported token-client endpoint omitted.
+_NO_TOKEN_CACHE = "6cf32941e3eb8f6913e6ad4409c507b94ac80c9b0c83f17be29e120cdba771bd"
 # Baseline, verified patched output, original Apple disk file.
 _PINS = {
     'xpc/launchd.plist': (
@@ -88,7 +95,8 @@ def _read(path, expected, *, original=False):
                st.st_size <= 4 << 20, "unsafe " + path.name)
         data = f.read((4 << 20) + 1)
         attrs = {k: os.getxattr(fd, k) for k in sorted(os.listxattr(fd))}
-        _check(_digest(data) == expected, "unrecognized " + path.name)
+        hashes = expected if isinstance(expected, tuple) else (expected,)
+        _check(_digest(data) in hashes, "unrecognized " + path.name)
         _check(st.st_ctime_ns == os.fstat(fd).st_ctime_ns, "concurrent change")
     stamp = (st.st_dev, st.st_ino, st.st_uid, st.st_gid, st.st_mode, st.st_mtime_ns, attrs)
     return data, st, attrs, _digest(repr(stamp).encode())
@@ -144,7 +152,10 @@ def _restore(path, pins, expected):
 
 
 def _secure(lib):
-    for path in (lib, lib / "xpc", lib / "LaunchAgents"):
+    paths = [lib, lib / "xpc", lib / "LaunchAgents"]
+    if os.path.lexists(lib / "LaunchDaemons"):
+        paths.append(lib / "LaunchDaemons")
+    for path in paths:
         st = path.lstat()
         _check(path.resolve(strict=True) == path and stat.S_ISDIR(st.st_mode) and
                st.st_uid == os.getuid() and not st.st_mode & 0o022, "unsafe directory")
@@ -156,8 +167,12 @@ def _recover(library, expected=None):
         _secure(library)
     except OSError as exc:
         raise RuntimeError("Apple event recovery directory conflict.") from exc
-    for key, pins in _PINS.items():
+    for key, pins in {**_PINS, _CTK_JOB: _CTK_DAEMON_PINS}.items():
         try:
+            if key == _CACHE:
+                # Recover either exact output even after an interrupted boot
+                # followed by a change of the optional compatibility mode.
+                pins = (pins[0], (pins[1], _NO_TOKEN_CACHE))
             _restore(library / key, pins, (expected or {}).get(key))
         except Exception as exc:
             errors.append(exc)
@@ -220,16 +235,35 @@ def _prepare(lib):
     return current, replacements
 
 
-def _system_ctkd_enabled():
+def _ctkd_mode():
     mode = os.environ.get("TUX_CTK_MODE")
     if mode is not None:
-        return mode == "system"
+        return mode if mode in ("system", "unavailable") else "normal"
     config = Path(__file__).with_name("ctkd-mode")
     try:
-        _read(config, _digest(b"system\n"))
+        data = _read(config, (_digest(b"system\n"), _digest(b"unavailable\n")))[0]
     except (OSError, RuntimeError):
-        return False
-    return True
+        return "normal"
+    return data.decode("ascii").strip()
+
+
+def _without_token_client(data, daemon):
+    # A failed Secure Enclave request can leave system ctkd on a 20-minute
+    # respawn delay. Do not advertise that endpoint to synchronous callers.
+    # The system job is registered from both disk and the launch cache.
+    # Keep both slot endpoints, daemon arguments and all other jobs intact.
+    cache = plistlib.loads(data)
+    jobs = cache["LaunchDaemons"]
+    system = jobs[_CTK_PATH]
+    _check(plistlib.loads(daemon) == system, "different token jobs")
+    services = system["MachServices"].copy()
+    _check(services.pop(_TOKEN_CLIENT) is True, "unexpected token registration")
+    jobs[_CTK_PATH] = dict(system, MachServices=services)
+    output = plistlib.dumps(cache, fmt=plistlib.FMT_BINARY, sort_keys=False)
+    job = plistlib.dumps(jobs[_CTK_PATH], fmt=plistlib.FMT_BINARY, sort_keys=False)
+    _check(_digest(output) == _NO_TOKEN_CACHE, "unexpected token cache output")
+    _check(_digest(job) == _CTK_DAEMON_PINS[1], "unexpected token job output")
+    return output, job
 
 
 @contextmanager
@@ -237,17 +271,19 @@ def _token_service(lib):
     path = lib / _CTK_AGENT
     # Finish any interrupted restore even if the user has since opted out.
     _restore(path, _CTK_PINS, None)
-    if not _system_ctkd_enabled():
+    mode = _ctkd_mode()
+    if mode == "normal":
         yield False
         return
     try:
-        daemon = lib / "LaunchDaemons/com.apple.ctkd.plist"
+        daemon = lib / _CTK_JOB
         _check(daemon.resolve(strict=True) == daemon, "unexpected service path")
-        _read(daemon, _CTK_DAEMON, original=True)
-        cache = plistlib.loads(_read(lib / _CACHE, _PINS[_CACHE][0])[0])
-        system = cache["LaunchDaemons"]["/System/Library/LaunchDaemons/com.apple.ctkd.plist"]
-        _check(not system.get("Disabled") and
-               system["MachServices"].get("com.apple.ctkd.token-client") is True,
+        definition = _read(daemon, _CTK_DAEMON, original=mode == "system")[0]
+        accepted = (_PINS[_CACHE][0], _DESKTOP_CACHE) if mode == "system" else _PINS[_CACHE][0]
+        cache = plistlib.loads(_read(lib / _CACHE, accepted)[0])
+        system = cache["LaunchDaemons"][_CTK_PATH]
+        _check(system == plistlib.loads(definition) and not system.get("Disabled") and
+               system["MachServices"].get(_TOKEN_CLIENT) is True,
                "system token service unavailable")
         current = _read(path, _CTK_PINS[0])
         job = plistlib.loads(current[0])
@@ -261,7 +297,7 @@ def _token_service(lib):
         yield False
         return
     try:
-        yield True
+        yield mode == "unavailable"
     finally:
         _restore(path, _CTK_PINS, backup)
 
@@ -277,17 +313,24 @@ def selected_events(root):
         yield False
         return
     _recover(lib)
-    with _token_service(lib), _selected_events(lib) as active:
+    with _token_service(lib) as omit_token, _selected_events(lib, omit_token) as active:
         yield active
 
 
 @contextmanager
-def _selected_events(lib):
+def _selected_events(lib, omit_token=False):
     expected = {}
     try:
         current, replacements = _prepare(lib)
+        pins = _PINS.copy()
+        if omit_token:
+            current[_CTK_JOB] = _read(lib / _CTK_JOB, _CTK_DAEMON)
+            replacements[_CACHE], replacements[_CTK_JOB] = _without_token_client(
+                replacements[_CACHE], current[_CTK_JOB][0])
+            pins[_CACHE] = (pins[_CACHE][0], _NO_TOKEN_CACHE)
+            pins[_CTK_JOB] = _CTK_DAEMON_PINS
         for key, data in replacements.items():
-            expected[key] = _stage(lib / key, _PINS[key], current[key], data)
+            expected[key] = _stage(lib / key, pins[key], current[key], data)
         del data, current, replacements
     except BaseException as exc:
         _recover(lib, expected)

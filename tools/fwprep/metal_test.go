@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -36,6 +37,10 @@ func metalFixture(t *testing.T) (string, string, map[string]metalFile) {
 		want[name] = metalFile{int64(len(payload)), fmt.Sprintf("%x", sha256.Sum256(payload)), spec.mode}
 	}
 	return root, src, want
+}
+
+func installMetal(root, src string, want map[string]metalFile) error {
+	return prepareMetal([]string{"-root", root, "-bundle", src, "-skip-gva"}, want, io.Discard)
 }
 
 func TestMetalInstall(t *testing.T) {

@@ -4,6 +4,7 @@
 // keyboard into the link's input messages.
 #pragma once
 #include "HostCapture.h"
+#include "PanelTiming.h"
 #include "RelativeInput.h"
 #include <QAbstractNativeEventFilter>
 #include <QElapsedTimer>
@@ -27,11 +28,8 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   Q_OBJECT
  public:
   explicit PanelView(PanelLink* link, bool unpaced, QWidget* parent = nullptr, PanelView* primary = nullptr);
-  void setFrame(const QImage& image);
+  void setFrame(const QImage& image, QRect area = {});
   void setPatch(QSize canvas, QRect area, QByteArrayView bytes);
-  void setShmPatch(QSize canvas, QRect area, const uchar* bytes, qsizetype size, quint32 seq, quint32* consumedSeq);
-  void clearShm();
-  void flushFrame();
   void setPower(bool on);
   void setImmersive();
   void enablePerformanceOverlay() { setPerformanceOverlay(true); }
@@ -77,7 +75,6 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   void samplePerformance();
   void framePainted();
   void framePresented();
-  void recordUploadNs(qint64 ns) { if (sampleTimer_.isActive()) { uploadNs_ += ns; ++uploads_; } }
   QLabel* overlay_ = nullptr;
   QTimer sampleTimer_;
   void captureNotice(const QString& text);
@@ -117,17 +114,17 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   bool f6Down_ = false;
   bool f5Down_ = false;
   bool hostCursorHidden_ = false;
+  PanelTiming timing_;
   QElapsedTimer clock_;
-  qint64 sampleNs_ = 0, lastPresentNs_ = -1, intervalNs_ = 0, uploadNs_ = 0;
+  qint64 sampleNs_ = 0, lastPresentNs_ = -1, intervalNs_ = 0;
   quint64 delivered_ = 0, sampled_ = 0, painted_ = 0, presented_ = 0;
-  quint32 drawn_ = 0, rendered_ = 0, intervals_ = 0, uploads_ = 0, targetHz_ = 0;
+  quint32 drawn_ = 0, rendered_ = 0, intervals_ = 0, targetHz_ = 0;
   bool unpaced_ = false;
   bool immersive_ = false;
   GpuPanel* gpu_ = nullptr;
   PanelLink* link_;
   QImage image_;
   QSet<quint32> keysDown_;  // the usages of the keys that the guest holds as pressed
-  QSet<quint32> consumerKeysDown_;  // held USB HID Consumer Control (page 0x0c) usages
   bool on_ = true;
   bool inside_ = false;  // the last pointer position was on the picture
 };

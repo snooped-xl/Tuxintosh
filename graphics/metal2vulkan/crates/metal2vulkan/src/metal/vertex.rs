@@ -235,7 +235,7 @@ pub(crate) fn fetch_as(
     // No buffer robustness is enabled, so nothing bounds fixed-function input
     // (VUID-vkCmdDraw-None-02721): the device's own bounds stand.
     if !fixed_function_format(vk_format) {
-        // Apfelkern: the shader reads a packed word from the vertex buffer and
+        // Tuxintosh: the shader reads a packed word from the vertex buffer and
         // decodes it exactly, including the implicit alpha. No vertex format
         // feature is needed for that path. Step validation still applies.
         return Ok(AttributeFetch::Pulled);

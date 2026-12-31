@@ -15,11 +15,11 @@ import json
 import os
 import plistlib
 import re
-import resource
 import secrets
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import struct
 import subprocess
@@ -36,7 +36,7 @@ actions = runpy.run_path(str(HERE/"file_actions.py"))
 GUEST_APPS = "/Applications"
 GUEST_SUPPORT = "/Library/Application Support/Apfelkern"
 GUEST_LINUX = GUEST_SUPPORT + "/LinuxApps"
-GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Apfelkern/LinuxApps"
+GUEST_LOG_DIR = "/Users/darwin/Library/Logs/Tuxintosh/LinuxApps"
 GUEST_SETUP = GUEST_SUPPORT + "/linux-apps-setup.sh"
 SURFACE_BINARY = "SurfaceHost"
 DIALOG_ID = "2147483646"
@@ -49,6 +49,17 @@ def session_enabled():
             and bool(os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"))
             and bool(os.environ.get("WAYLAND_DISPLAY"))
             and os.environ.get("DBUS_SESSION_BUS_ADDRESS","").startswith("unix:path=/tmp/dbus-"))
+
+def portable_fields(info):
+    # A previous desktop can open the same managed wrappers on rollback.
+    # Only mirror the fields used by its SurfaceHost and bundle validator.
+    for field in ("AppID", "ClientIndex", "DisplayName", "Terminal", "BackgroundBlur",
+                  "RequestDirectory", "SurfaceDirectory"):
+        key = "Tuxintosh" + field
+        if key in info:
+            info["Apfelkern" + field] = info[key]
+    return info
+
 
 def provision_dialogs(root, surface):
     # This accessory never appears as a launchable Linux desktop entry.
@@ -71,9 +82,9 @@ def provision_dialogs(root, surface):
     info=dict(CFBundleIdentifier="org.tuxintosh.SessionDialogs", CFBundleExecutable=SURFACE_BINARY,
               CFBundleVersion="1", CFBundlePackageType="APPL", CFBundleName="Linux Dialogs",
               LSUIElement=True, NSHighResolutionCapable=True, NSPrincipalClass="NSApplication",
-              ApfelkernAppID="session-dialogs", ApfelkernClientIndex=int(DIALOG_ID), TuxintoshSessionWindows=True,
-              ApfelkernRequestDirectory=GUEST_LINUX, ApfelkernSurfaceDirectory=GUEST_LINUX+"/"+DIALOG_ID)
-    for path, data, mode in ((app/"Contents/Info.plist",plistlib.dumps(info),0o644),
+              TuxintoshAppID="session-dialogs", TuxintoshClientIndex=int(DIALOG_ID), TuxintoshSessionWindows=True,
+              TuxintoshRequestDirectory=GUEST_LINUX, TuxintoshSurfaceDirectory=GUEST_LINUX+"/"+DIALOG_ID)
+    for path, data, mode in ((app/"Contents/Info.plist",plistlib.dumps(portable_fields(info)),0o644),
                              (app/"Contents/MacOS"/SURFACE_BINARY,surface,0o755)):
         if path.is_symlink() or (path.exists() and not path.is_file()):
             raise ValueError("unsafe session accessory contents")
@@ -106,9 +117,7 @@ CHROMIUM_TOKENS = {
     "brave", "chromium", "chrome", "google-chrome", "electron", "vivaldi", "opera",
     "msedge", "edge", "discord", "discordapp", "slack", "spotify", "obsidian",
     "notion", "postman", "vscode", "code", "codium", "vscodium", "teams",
-    "element", "signal", "whatsapp", "figma", "nwjs", "antigravity",
-    "pear", "youtube", "vesktop", "vencord", "equibop", "armcord", "legcord",
-    "cursor", "windsurf", "bitwarden", "ferdium", "tidal", "beeper", "webcord",
+    "element", "signal", "whatsapp", "figma", "nwjs",
 }
 REMOVE_ENV = (
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "WAYLAND_DEBUG", "WAYLAND_DISPLAY",
@@ -117,30 +126,13 @@ REMOVE_ENV = (
     "LIBGL_ALWAYS_SOFTWARE", "GALLIUM_DRIVER", "LP_NUM_THREADS", "QT_QPA_PLATFORM",
     "QT_QPA_PLATFORMTHEME", "GDK_BACKEND", "GTK_CSD", "QT_WAYLAND_DISABLE_WINDOWDECORATION",
     "SDL_VIDEODRIVER", "MOZ_ENABLE_WAYLAND", "ELECTRON_OZONE_PLATFORM_HINT",
-    "TUX_LINUX_MOUNT","TUX_SESSION_DIR","XAUTHORITY","GSK_RENDERER", "XDG_SESSION_TYPE", "APFELKERN_GPU_SOCKET", "APFELKERN_PORTAL_LAYER",
-    "APFELKERN_PORTAL_DIR", "APFELKERN_PORTAL_TRACE", "APFELKERN_SHM_ONLY",
-    "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "APFELKERN_WIDTH", "APFELKERN_HEIGHT",
-    "APFELKERN_SCREEN_WIDTH", "APFELKERN_SCREEN_HEIGHT", "APFELKERN_HZ", "APFELKERN_LAYOUT",
+    "TUX_LINUX_MOUNT","TUX_SESSION_DIR","XAUTHORITY","GSK_RENDERER", "XDG_SESSION_TYPE", "TUXINTOSH_GPU_SOCKET", "TUXINTOSH_PORTAL_LAYER",
+    "TUXINTOSH_PORTAL_DIR", "TUXINTOSH_PORTAL_TRACE", "TUXINTOSH_SHM_ONLY",
+    "VK_LAYER_PATH", "VK_INSTANCE_LAYERS", "TUXINTOSH_WIDTH", "TUXINTOSH_HEIGHT",
+    "TUXINTOSH_SCREEN_WIDTH", "TUXINTOSH_SCREEN_HEIGHT", "TUXINTOSH_HZ", "TUXINTOSH_LAYOUT",
 )
-NVIDIA_ENV = {
-    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/nvidia_icd.json",
-    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
-    "__GL_SHADER_DISK_CACHE": "1",
-    "__GL_SHADER_DISK_CACHE_SIZE": "4294967296",
-    "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP": "1",
-}
-AMD_ENV = {
-    "VK_DRIVER_FILES": "/usr/share/vulkan/icd.d/radeon_icd.json",
-    "VK_ICD_FILENAMES": "/usr/share/vulkan/icd.d/radeon_icd.json",
-    "__EGL_VENDOR_LIBRARY_FILENAMES": "/usr/share/glvnd/egl_vendor.d/50_mesa.json",
-    "DISABLE_LAYER_NV_OPTIMUS_1": "1",
-    "VK_LOADER_LAYERS_DISABLE": "VK_LAYER_NV_optimus,VK_LAYER_NV_present",
-}
-PORTAL_GPU_ENV = dict(AMD_ENV if os.environ.get("TUX_PORTAL_GPU", "").lower() == "amd" else NVIDIA_ENV)
-if os.environ.get("APFELKERN_RENDER_NODE"):
-    PORTAL_GPU_ENV["APFELKERN_RENDER_NODE"] = os.environ["APFELKERN_RENDER_NODE"]
 WAYLAND_ENV = {
-    "WAYLAND_DISPLAY": "apfelkern-0",
+    "WAYLAND_DISPLAY": "tuxintosh-0",
     "XDG_SESSION_TYPE": "wayland",
     "GDK_BACKEND": "wayland",
     "QT_QPA_PLATFORM": "wayland",
@@ -153,17 +145,62 @@ WAYLAND_ENV = {
 }
 
 
+def client_graphics_env(base):
+    """Allow 32-bit game clients when the distro ships split Vulkan manifests."""
+    env = base.copy()
+    primary = Path(env.get("TUX_GPU_ICD") or "")
+    if primary.name in ("radeon_icd.x86_64.json", "nvidia_icd.x86_64.json",
+                        "intel_icd.x86_64.json", "intel_hasvk_icd.x86_64.json"):
+        compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
+        if compat.is_file():
+            drivers = os.pathsep.join((str(primary), str(compat)))
+            env.update(VK_DRIVER_FILES=drivers, VK_ICD_FILENAMES=drivers)
+    return env
+
+
+def command_index(argv):
+    """Find the program after an optional desktop entry env prefix."""
+    pos=0
+    if argv and Path(argv[0]).name=="env":
+        pos=1
+        while pos<len(argv) and (argv[pos]=="--" or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=",argv[pos])):
+            pos+=1
+    return pos
+
+
 def flatpak_launcher(argv):
-    """Recognize the Flatpak executable, including env-wrapped desktop files."""
-    if not argv:
-        return False
-    if Path(argv[0]).name != "env":
-        return Path(argv[0]).name == "flatpak"
-    for arg in argv[1:]:
-        if arg == "--" or re.match(r"^[a-zA-Z_][a-zA-Z_0-9]*=", arg):
-            continue
-        return Path(arg).name == "flatpak"
-    return False
+    pos=command_index(argv)
+    return pos<len(argv) and Path(argv[pos]).name=="flatpak"
+
+
+def snap_launcher(argv,try_exec=""):
+    pos=command_index(argv)
+    if pos>=len(argv):return False
+    exe=Path(argv[pos])
+    dirs=(Path("/snap/bin"),Path("/var/lib/snapd/snap/bin"))
+    return (exe.parent in dirs or Path(try_exec or "").parent in dirs
+            or (exe.name=="snap" and argv[pos+1:pos+2]==["run"]))
+
+
+def route_command(argv,env,session,snap):
+    # A desktop file's env assignments run *after* Popen has set the
+    # environment. Keep display and bus selection under bridge control.
+    reserved={"DISPLAY","WAYLAND_DISPLAY","WAYLAND_SOCKET","XAUTHORITY","XDG_RUNTIME_DIR"}
+    if session:reserved.update(("DBUS_SESSION_BUS_ADDRESS","DBUS_STARTER_ADDRESS","DBUS_STARTER_BUS_TYPE"))
+    if snap and env.get("DISPLAY"):
+        # Strict snaps cannot see the compositor's private /tmp directory.
+        # Use this app's Xwayland satellite, never the host's X server.
+        env.pop("WAYLAND_DISPLAY",None)
+        env.pop("WAYLAND_SOCKET",None)
+        forced=dict(GDK_BACKEND="x11",QT_QPA_PLATFORM="xcb",SDL_VIDEODRIVER="x11",
+                    MOZ_ENABLE_WAYLAND="0",DISABLE_WAYLAND="1",ELECTRON_OZONE_PLATFORM_HINT="x11")
+        env.update(forced)
+        reserved.update(forced)
+        argv=["--ozone-platform=x11" if a=="--ozone-platform=wayland" else a for a in argv]
+    pos=command_index(argv)
+    if pos:
+        argv=[arg for arg in argv[:pos] if arg.partition("=")[0] not in reserved]+argv[pos:]
+    return argv
 
 
 def configure_media_runtime(env, real_rt):
@@ -333,67 +370,16 @@ def app_memory_high():
         return 0
 
 
-def _portal_nice():
-    """Run portal GPU broker and Wayland compositor at display tier (-9),
-    clamped safely to RLIMIT_NICE so heavy app launches cannot preempt frames."""
-    target = -9
-    try:
-        soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
-        if soft != resource.RLIM_INFINITY:
-            min_nice = 20 - int(soft)
-            if target < min_nice:
-                target = min_nice
-    except (OSError, ValueError):
-        pass
-    try:
-        os.setpriority(os.PRIO_PROCESS, 0, target)
-    except OSError:
-        pass
-
-
-def _client_priority_preexec():
-    """Cap Linux client apps' RLIMIT_NICE to 20 (nice >= 0) so Chromium/Electron
-    cannot self-boost to nice -8 and preempt gpu-host, WindowServer, or audio."""
-    try:
-        soft, hard = resource.getrlimit(resource.RLIMIT_NICE)
-        cap = 20
-        new_hard = cap if hard == resource.RLIM_INFINITY or hard > cap else hard
-        new_soft = cap if soft == resource.RLIM_INFINITY or soft > cap else soft
-        if new_soft > new_hard:
-            new_soft = new_hard
-        resource.setrlimit(resource.RLIMIT_NICE, (new_soft, new_hard))
-    except (OSError, ValueError):
-        pass
-    try:
-        if os.getpriority(os.PRIO_PROCESS, 0) < 0:
-            os.setpriority(os.PRIO_PROCESS, 0, 0)
-    except OSError:
-        pass
-
-
 def place_app(client, high):
     """Send only a process ID and resource policy to the user manager."""
     unit = f"tuxintosh-client-{client.pid}-{secrets.token_hex(5)}.scope"
-    props = [
-        ("PIDs", "au", "1", str(client.pid)),
-        ("MemoryHigh", "t", str(high)),
-        ("MemoryAccounting", "b", "true"),
-        ("CollectMode", "s", "inactive-or-failed"),
-    ]
-    try:
-        controllers = set(Path("/sys/fs/cgroup/cgroup.controllers").read_text().split())
-    except OSError:
-        controllers = set()
-    if "cpu" in controllers:
-        props.append(("CPUWeight", "t", "80"))
-    if "io" in controllers:
-        props.append(("IOWeight", "t", "80"))
-    fields = [item for prop in props for item in prop]
+    fields = ["PIDs", "au", "1", str(client.pid), "MemoryHigh", "t", str(high),
+              "MemoryAccounting", "b", "true", "CollectMode", "s", "inactive-or-failed"]
     try:
         manager = ["/usr/bin/busctl", f"--address=unix:path=/run/user/{os.getuid()}/bus",
                    "--timeout=750ms", "call", "org.freedesktop.systemd1",
                    "/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager",
-                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", str(len(props)), *fields, "0"]
+                   "StartTransientUnit", "ssa(sv)a(sa(sv))", unit, "fail", "4", *fields, "0"]
         if subprocess.run(manager, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                           stderr=subprocess.DEVNULL, close_fds=True, env={"PATH": "/usr/bin:/bin"},
                           timeout=0.9).returncode:
@@ -413,7 +399,6 @@ def place_app(client, high):
 def spawn_client(cmd, high, **options):
     # File-descriptor launches keep their original executable and descriptor
     # contract. Flatpak manages its own scopes. Never launch a client twice.
-    options.setdefault("preexec_fn", _client_priority_preexec)
     if not high or "pass_fds" in options or "executable" in options:
         return subprocess.Popen(cmd, **options), False
     try:
@@ -618,7 +603,7 @@ def desktop_snapshot():
                 if key in seen or any(unicodedata.category(c) in ("Cc","Cs") for c in key):
                     continue
                 seen.add(key)
-                if key.casefold() in ("apfelkern","macos"):
+                if key.casefold() in ("tuxintosh","apfelkern","macos"):
                     continue
                 p = Path(base)/name
                 try:
@@ -1001,46 +986,7 @@ def looks_chromium(app, argv):
         return True
     if any(word in base for word in ("chrom", "brave", "electron", "vivaldi", "opera", "msedge")):
         return True
-    if argv:
-        resolved = shutil.which(argv[0]) or argv[0]
-        try:
-            exe = Path(resolved).resolve()
-            exe_dir = exe.parent
-            if (exe_dir / "resources" / "app.asar").is_file() or (exe_dir / "chrome-sandbox").is_file():
-                return True
-            # Detect shell-wrapped Electron/Chromium apps (e.g., Arch/AUR /usr/bin/pear-desktop
-            # invoking `exec electron42 /usr/lib/.../app.asar`).
-            if exe.is_file() and exe.stat().st_size <= 16384:
-                head = exe.read_bytes()
-                if head.startswith(b"#!"):
-                    script = head.decode("utf-8", errors="ignore").lower()
-                    if re.search(r"(?:\belectron\d*\b|\bchromium\b|\bchrome\b|\bnwjs\b|\.asar\b)", script):
-                        return True
-        except OSError:
-            pass
     return False
-
-
-def needs_xwayland(app, argv, is_flatpak=False):
-    """Skip xwayland-satellite for native Wayland Chromium/Electron/kitty apps.
-
-    Chromium/Electron probes DISPLAY on startup even under --ozone-platform=wayland,
-    waking xwayland-satellite + Xwayland and creating a spare NVIDIA GPU context
-    mid-launch. Set TUX_XWAYLAND_CHROMIUM=1 to force Xwayland for Chromium apps.
-    """
-    if os.getenv("TUX_XWAYLAND", "1") == "0":
-        return False
-    if app.get("_session") or is_flatpak:
-        return True
-    if os.getenv("TUX_XWAYLAND_CHROMIUM", "0") == "1":
-        return True
-    if app.get("terminal"):
-        return False
-    if argv and Path(argv[0]).name == "kitty":
-        return False
-    if looks_chromium(app, argv):
-        return False
-    return True
 
 
 def wayland_argv(app, argv):
@@ -1063,36 +1009,12 @@ def wayland_argv(app, argv):
         out.append(arg)
     if chromium and not seen:
         out.append("--ozone-platform=wayland")
-    if chromium:
-        if not any(a == "--disable-gpu" or a == "--disable-gpu-rasterization" or a == "--enable-gpu-rasterization" for a in out):
-            out.append("--enable-gpu-rasterization")
-        if not any(a == "--disable-gpu" or a == "--disable-zero-copy" or a == "--enable-zero-copy" for a in out):
-            out.append("--enable-zero-copy")
-        if not any(a == "--disable-gpu" or a == "--disable-accelerated-2d-canvas" or a == "--enable-accelerated-2d-canvas" for a in out):
-            out.append("--enable-accelerated-2d-canvas")
-        wanted_features = (
-            "WaylandWindowDecorations",
-            "CanvasOopRasterization",
-            "VaapiVideoDecodeLinuxGL",
-            "AcceleratedVideoDecodeLinuxGL",
-        )
-        feat_idx = next((i for i, a in enumerate(out) if a.startswith("--enable-features=")), None)
-        if feat_idx is not None:
-            existing = set(out[feat_idx].split("=", 1)[1].split(","))
-            add = [f for f in wanted_features if f not in existing]
-            if add:
-                out[feat_idx] = out[feat_idx] + "," + ",".join(add)
-        else:
-            out.append("--enable-features=" + ",".join(wanted_features))
-        # Chromium's ozone/wayland backend rejects Vulkan and logs probe errors
-        # before falling back to ANGLE OpenGL ES 3.2; skip the failing Vulkan probe.
-        dis_idx = next((i for i, a in enumerate(out) if a.startswith("--disable-features=")), None)
-        if dis_idx is not None:
-            existing_dis = set(out[dis_idx].split("=", 1)[1].split(","))
-            if "Vulkan" not in existing_dis:
-                out[dis_idx] = out[dis_idx] + ",Vulkan"
-        else:
-            out.append("--disable-features=Vulkan")
+    if chromium and not any("WaylandWindowDecorations" in option for option in out):
+        for idx,option in enumerate(out):
+            if option.startswith("--enable-features="):
+                out[idx]=option+",WaylandWindowDecorations"
+                break
+        else:out.append("--enable-features=WaylandWindowDecorations")
     return out
 
 
@@ -1103,6 +1025,7 @@ def client_id_for(desktop_id):
 
 
 def bundle_identifier(desktop_id):
+    # Stable LaunchServices identities keep existing Dock pins and permissions.
     suffix = re.sub("[^A-Za-z0-9-]+", "-", desktop_id).strip("-").lower() or "app"
     return "org.apfelkern.portal." + suffix[:80] + "-" + hashlib.sha256(desktop_id.encode("utf-8")).hexdigest()[:10]
 
@@ -1196,7 +1119,7 @@ def kitty_blur():
 def info_plist(item, app_id_value, bundle_name):
     bundle_id = bundle_identifier(item["desktop_id"])
     display = bundle_name.removesuffix(".app")
-    return plistlib.dumps({
+    return plistlib.dumps(portable_fields({
         "CFBundleDevelopmentRegion": "en",
         "CFBundleDisplayName": display,
         "CFBundleExecutable": SURFACE_BINARY,
@@ -1213,14 +1136,14 @@ def info_plist(item, app_id_value, bundle_name):
         "TuxintoshSearchTerms": search_terms(item),
         "NSHighResolutionCapable": True,
         "NSPrincipalClass": "NSApplication",
-        "ApfelkernAppID": item["desktop_id"],
-        "ApfelkernClientIndex": app_id_value,
-        "ApfelkernDisplayName": item["name"],
-        "ApfelkernTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
-        "ApfelkernBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
-        "ApfelkernRequestDirectory": GUEST_LINUX,
-        "ApfelkernSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
-    }, fmt=plistlib.FMT_XML, sort_keys=True)
+        "TuxintoshAppID": item["desktop_id"],
+        "TuxintoshClientIndex": app_id_value,
+        "TuxintoshDisplayName": item["name"],
+        "TuxintoshTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
+        "TuxintoshBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
+        "TuxintoshRequestDirectory": GUEST_LINUX,
+        "TuxintoshSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
+    }), fmt=plistlib.FMT_XML, sort_keys=True)
 
 
 def write_bundle(bundle_dir, item, client_id, surface_bytes, icon_bytes):
@@ -1369,7 +1292,7 @@ def write_setup_script(root, bundles):
     # of the filesystem metadata service's availability.
     # Static content is intentional. No app-supplied text becomes shell code.
     script = b"""#!/bin/sh
-# Generated by Apfelkern. Run only inside the logged-in Mac session.
+# Generated by Tuxintosh. Run only inside the logged-in Mac session.
 export PATH=/bin:/usr/bin:/usr/sbin:/sbin HOME=/Users/darwin USER=darwin LOGNAME=darwin
 test "$(id -u)" = 501 || exit 1
 LSREG=/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister
@@ -1385,7 +1308,7 @@ fi
 FILES='/Applications/LinuxFiles.app'
 if [ -d /Volumes/Linux/home ] && [ -x "$FILES/Contents/MacOS/LinuxFiles" ]; then
     (
-        sleep 1
+        sleep 3
         "$LSREG" -f "$FILES"
         /usr/bin/open -g "$FILES"
         /System/Library/CoreServices/pbs -update
@@ -1502,21 +1425,22 @@ def ensure_spotlight(root):
     return markers, restored, merged
 
 
-def sync_realtime_video(root, package):
-    """Install only our packaged codec helper. No change to application bundles."""
-    name = "TuxRealtimeVideo.dylib"
+def sync_guest_driver(root, package, name):
+    """Install only the desktop's packaged drivers, outside application bundles."""
+    if name not in ("TuxRealtimeVideo.dylib", "TuxLauncherGL.dylib"):
+        raise ValueError("Unknown guest driver")
     src = package / "metal" / "driver" / name
     if not src.exists():
         return  # a minimal build with no desktop drivers
     if src.resolve(strict=True) != src or not src.is_file() or not 4096 <= src.stat().st_size <= 262144:
-        raise ValueError("Invalid realtime video driver")
+        raise ValueError("Invalid guest driver")
     support = root / GUEST_SUPPORT.lstrip("/")
     if support.resolve() != support:
         raise ValueError("Refusing a redirected guest driver directory")
     support.mkdir(parents=True, exist_ok=True)
     dst = support / name
     if dst.is_symlink() or (dst.exists() and (not dst.is_file() or dst.stat().st_nlink != 1)):
-        raise ValueError("Invalid realtime video destination")
+        raise ValueError("Invalid guest driver destination")
     data = src.read_bytes()
     if not dst.exists() or dst.stat().st_size != len(data) or dst.read_bytes() != data:
         atomic_write(dst, data, 0o755)
@@ -1531,12 +1455,94 @@ def sync_realtime_video(root, package):
     os.setxattr(dst, "user.idroid.owner", ownership, follow_symlinks=False)
 
 
+def install_skydive_shortcut(root, package):
+    """One-time, opt-in repair for a Dock pin pointing at the private companion."""
+    root = root.resolve(strict=True)
+    support = root / GUEST_SUPPORT.lstrip("/")
+    request = support / "install-skydive-shortcut"
+    if not request.is_file() or request.resolve() != request or request.stat().st_size:
+        return
+    app = root / "Applications/Open Skydive.app"
+    chat = root / "Applications/ChatGPT.app/Contents"
+    companion = chat / "Resources/Skydive.app/Contents"
+    icon = companion / "Resources/SkydiveAppIcon.icns"
+    dock = root / "Users/darwin/Library/Preferences/com.apple.dock.plist"
+    for path in (chat / "Info.plist", companion / "Info.plist", icon, dock):
+        if not path.is_file() or path.resolve() != path or path.stat().st_size > 8 * 1024**2:
+            raise ValueError("missing or unexpected Skydive shortcut input")
+    if (plistlib.loads((chat / "Info.plist").read_bytes()).get("CFBundleIdentifier") != "com.openai.codex"
+            or plistlib.loads((companion / "Info.plist").read_bytes()).get("CFBundleIdentifier") != "com.openai.sky.dive"):
+        raise ValueError("unrecognized companion bundle")
+    identifier = "org.tuxintosh.OpenSkydive"
+    helper = package / "metal/bin/TuxOpenSkydive"
+    if not helper.is_file() or helper.resolve() != helper or not os.access(helper, os.X_OK):
+        raise ValueError("missing companion launcher")
+    binary = helper.read_bytes()
+    if not os.path.lexists(app):
+        with tempfile.TemporaryDirectory(dir=app.parent) as tmp:
+            contents = Path(tmp) / app.name / "Contents"
+            (contents / "MacOS").mkdir(parents=True)
+            (contents / "Resources").mkdir()
+            info = dict(CFBundleIdentifier=identifier, CFBundleName="Open Skydive",
+                        CFBundleExecutable="OpenSkydive", CFBundleIconFile="Skydive.icns",
+                        CFBundlePackageType="APPL", CFBundleVersion="1", LSUIElement=True)
+            atomic_write(contents / "Info.plist", plistlib.dumps(info))
+            atomic_write(contents / "MacOS/OpenSkydive", binary, 0o755)
+            atomic_write(contents / "Resources/Skydive.icns", icon.read_bytes())
+            # Tuxintosh can start with umask 077. The guest owner of an
+            # Applications bundle is root, so Launch Services needs traversal.
+            for directory in (contents.parent, contents, contents / "MacOS", contents / "Resources"):
+                directory.chmod(0o755)
+            contents.parent.rename(app)
+    exe = app / "Contents/MacOS/OpenSkydive"
+    info_path = app / "Contents/Info.plist"
+    if (info_path.resolve() != info_path or info_path.stat().st_size > 65536
+            or plistlib.loads(info_path.read_bytes()).get("CFBundleIdentifier") != identifier
+            or exe.resolve() != exe or not exe.is_file() or exe.stat().st_size != len(binary)
+            or exe.read_bytes() != binary or not os.access(exe, os.X_OK)):
+        raise ValueError("another Open Skydive app already exists")
+
+    # Update only the exact original pin. Do not add a pin or change a user's
+    # chosen positions. The old bookmark would resolve back to the raw helper.
+    original = dock.read_bytes()
+    prefs = plistlib.loads(original)
+    pins = [tile.get("tile-data", {}) for tile in prefs.get("persistent-apps", [])]
+    old = "file:///Users/darwin/.codex/skydive/Skydive.app/"
+    for pin in pins:
+        if (pin.get("bundle-identifier") != "com.openai.sky.dive"
+                or pin.get("file-data", {}).get("_CFURLString") != old):
+            continue
+        backup = support / "dock-before-skydive.plist"
+        if os.path.lexists(backup):
+            raise ValueError("existing Skydive Dock backup")
+        with backup.open("xb") as stream:
+            os.fchmod(stream.fileno(), 0o600)
+            stream.write(original)
+        for key in ("book", "file-mod-date", "parent-mod-date"):
+            pin.pop(key, None)
+        pin["file-data"] = {"_CFURLStringType": 15, "_CFURLString": "file:///Applications/Open%20Skydive.app/"}
+        pin["bundle-identifier"] = identifier
+        pin["file-label"] = "Open Skydive"
+        data = plistlib.dumps(prefs, fmt=plistlib.FMT_BINARY, sort_keys=False)
+        if dock.read_bytes() != original:
+            raise ValueError("Dock preferences changed during setup")
+        atomic_write(dock, data, 0o600)
+        set_guest_owner(dock)
+        break
+    request.unlink()
+
+
 def sync_root(root, package):
     root = Path(root)
     package = Path(package).resolve(strict=True)
     if not root.is_dir():
         raise ValueError(f"Mac root is missing: {root}")
-    sync_realtime_video(root.resolve(strict=True), package)
+    try:
+        install_skydive_shortcut(root, package)
+    except (OSError, ValueError, TypeError, AttributeError, plistlib.InvalidFileException) as exc:
+        print(f"Optional Skydive shortcut skipped: {exc}", file=sys.stderr)
+    for name in ("TuxRealtimeVideo.dylib", "TuxLauncherGL.dylib"):
+        sync_guest_driver(root.resolve(strict=True), package, name)
     apps_dir = root / GUEST_APPS.lstrip("/")
     apps_dir.mkdir(parents=True, exist_ok=True)
     support = root / GUEST_LINUX.lstrip("/")
@@ -1571,10 +1577,10 @@ def sync_root(root, package):
     changed = 0
     created = 0
     icon_rendered = 0
-    sorted_ids = sorted(entries)
-    plan = []
-    icon_jobs = []
-    for desktop_id in sorted_ids:
+    # Render missing icons in parallel across CPU cores to keep app sync snappy.
+    to_render = {}
+    prepared = []
+    for desktop_id in sorted(entries):
         item = entries[desktop_id]
         client_id = ids[desktop_id]
         bundle_name = assignments[desktop_id]
@@ -1583,31 +1589,28 @@ def sync_root(root, package):
         marker = snapshot[0].get(bundle_dir.name)
         current = bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker)
         saved = existing_icon(icon, item, bundle_dir, old_entry) if marker else None
-        plan.append((desktop_id, item, client_id, bundle_dir, current, saved))
+        prepared.append((desktop_id, item, client_id, bundle_dir, current, saved))
         if not saved:
-            icon_jobs.append((desktop_id, item))
+            to_render[desktop_id] = (item["icon"], item["name"])
     rendered_icons = {}
-    if icon_jobs:
+    if len(to_render) > 1:
         from concurrent.futures import ThreadPoolExecutor
-        def _render_one(job):
-            did, it = job
-            src = str(icon.find(it["icon"]) or "")
-            return did, src, icon_stamp(src), render_icns(icon, it["icon"], it["name"])
-        workers = min(8, len(icon_jobs), os.cpu_count() or 4)
-        if workers > 1:
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="icon") as pool:
-                for did, src, stmp, ibytes in pool.map(_render_one, icon_jobs):
-                    rendered_icons[did] = (src, stmp, ibytes)
-        else:
-            for job in icon_jobs:
-                did, src, stmp, ibytes = _render_one(job)
-                rendered_icons[did] = (src, stmp, ibytes)
-    for desktop_id, item, client_id, bundle_dir, current, saved in plan:
+        workers = min(4, len(to_render), os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {did: pool.submit(render_icns, icon, ic, nm) for did, (ic, nm) in to_render.items()}
+            for did, fut in futs.items():
+                rendered_icons[did] = fut.result()
+    elif len(to_render) == 1:
+        did, (ic, nm) = next(iter(to_render.items()))
+        rendered_icons[did] = render_icns(icon, ic, nm)
+    for desktop_id, item, client_id, bundle_dir, current, saved in prepared:
         icon_bytes = None
         if saved:
             icon_source, stamp = saved
         else:
-            icon_source, stamp, icon_bytes = rendered_icons[desktop_id]
+            icon_source = str(icon.find(item["icon"]) or "")
+            stamp = icon_stamp(icon_source)
+            icon_bytes = rendered_icons[desktop_id]
             icon_rendered += 1
         if not current or not saved:
             existed = bundle_dir.exists()
@@ -1876,6 +1879,318 @@ def stop_process(proc, grace=2.0):
             pass
 
 
+# Opt-in experiment. No environment is inherited by desktop apps. The shell
+# sends swap times to a private socket. Each Wayland display has its own
+# anonymous, per-launch socketpair. See wayland/protection.h for the layouts.
+PROTECTION_ENV = ("TUX_PROTECT", "TUX_PROTECT_LOG", "TUX_PANEL_TIMING_SOCKET",
+                  "TUX_PANEL_TIMING_LOG", "TUX_PROTECT_FD", "TUX_DUAL_DISPLAY")
+
+
+class FrameSource:
+    REPORT = struct.Struct("=7Q")   # ns, surface, generation, done, commits, grants, deferred
+    REQUEST = struct.Struct("=4Q")  # ns, surface, generation, temporary rate (0 cancels)
+
+    def __init__(self, number, channel):
+        self.number = number
+        self.channel = channel
+        self.history = []
+
+    def read(self, now):
+        for _ in range(8):
+            try:
+                packet = self.channel.recv(self.REPORT.size+1)
+            except BlockingIOError:
+                break
+            if len(packet) != self.REPORT.size:
+                raise ValueError("invalid or closed pacing channel")
+            row = self.REPORT.unpack(packet)
+            if self.history:
+                prev = self.history[-1]
+                if (row[1:3] != prev[1:3] or not 0 < row[0]-prev[0] <= 180_000_000 or
+                        any(a < b for a,b in zip(row[3:],prev[3:]))):
+                    self.history.clear()
+            self.history = (self.history+[row])[-4:]
+        if len(self.history)<3:
+            return None
+        first, last = self.history[0], self.history[-1]
+        span = last[0]-first[0]
+        if not last[1] or span<190_000_000 or not 0 <= now-last[0] < 200_000_000:
+            return None
+        rates = tuple(round((a-b)*1e9/span,1) for a,b in zip(last[3:],first[3:]))
+        return (self,last[1],last[2]), rates
+
+    def request(self, now, surface, generation, rate):
+        payload = self.REQUEST.pack(now,surface,generation,rate)
+        try:
+            return self.channel.send(payload,socket.MSG_DONTWAIT|socket.MSG_NOSIGNAL)==len(payload)
+        except OSError:
+            return False
+
+
+class PanelGuard:
+    """Single-output 72 Hz pilot. No global limit, no input or buffer stalls."""
+    def __init__(self):
+        self.panel = self.log = self.bound = self.sender = None
+        self.serial = self.last_seq = self.swap = self.received = 0
+        self.start = self.total = self.late = self.backed_up = 0
+        self.clean = self.reference = self.cooldown = self.stable = 0
+        self.owner = self.trial = self.pressure = None
+        self.bad = self.limit = self.changed = 0
+        self.adaptive = False
+        self.sources = set()
+
+    @staticmethod
+    def private_path(name):
+        p = Path(name)
+        s = p.parent.lstat()
+        if (not p.is_absolute() or not stat.S_ISDIR(s.st_mode) or
+                s.st_uid != os.getuid() or stat.S_IMODE(s.st_mode) != 0o700):
+            raise ValueError("insecure timing directory")
+        return p
+
+    @classmethod
+    def create(cls, manager):
+        env = {key:os.environ.pop(key,"") for key in PROTECTION_ENV}
+        if env["TUX_PROTECT"] not in ("observe","adaptive") or manager.rate!=72:
+            return None
+        guard = cls()
+        try:
+            guard.path = cls.private_path(env["TUX_PANEL_TIMING_SOCKET"])
+            guard.shell = manager.package / "runtime/bin/tuxintosh"
+            guard.parent = manager.watch_pid
+            guard.adaptive = (env["TUX_PROTECT"]=="adaptive" and env["TUX_DUAL_DISPLAY"]=="0")
+            guard.panel = socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM|socket.SOCK_NONBLOCK)
+            guard.panel.setsockopt(socket.SOL_SOCKET,socket.SO_PASSCRED,1)
+            guard.panel.bind(os.fspath(guard.path))
+            guard.bound = guard.path.lstat()
+            if env["TUX_PROTECT_LOG"]:
+                path = cls.private_path(env["TUX_PROTECT_LOG"])
+                fd = os.open(path,os.O_WRONLY|os.O_CREAT|os.O_EXCL|os.O_NOFOLLOW,0o600)
+                guard.log = os.fdopen(fd,"wb",buffering=0)
+            guard.event("adaptive" if guard.adaptive else "observe",time.monotonic_ns())
+            return guard
+        except (OSError,ValueError):
+            guard.close()
+            return None
+
+    def event(self, action, now, **fields):
+        if self.log:
+            record = {"ns":now,"event":action,"hz":self.limit,**fields}
+            if self.owner:
+                source,win,epoch = self.owner
+                record.update(launch=source.number,surface=win,epoch=epoch)
+            try:
+                if self.log.tell() < 4*1024*1024:
+                    self.log.write(json.dumps(record,separators=(",",":")).encode()+b"\n")
+            except OSError:
+                self.log.close()
+                self.log = None
+
+    def channel(self, inst):
+        host, child = socket.socketpair(socket.AF_UNIX,socket.SOCK_SEQPACKET|socket.SOCK_NONBLOCK)
+        self.serial += 1
+        inst.feedback = FrameSource(self.serial,host)
+        self.sources.add(inst.feedback)
+        return child
+
+    def set_rate(self, now, rate, action):
+        source,win,epoch = self.owner
+        accepted = source.request(now,win,epoch,rate)
+        self.limit = rate if accepted else 0
+        if not accepted:
+            source.channel.close()  # compositor fails open on EOF
+        self.changed = now
+        if action!="renew":
+            self.bad = self.stable = 0
+        self.event(action if accepted else "disconnected",now)
+
+    def release(self, now, reason):
+        if self.limit:
+            self.set_rate(now,0,reason)
+            self.cooldown = now+2_000_000_000
+        self.owner = self.trial = None
+        self.bad = self.stable = 0
+
+    def close(self):
+        self.release(time.monotonic_ns(),"stop")
+        for source in self.sources:
+            source.channel.close()
+        self.sources.clear()
+        if self.panel:
+            self.panel.close()
+        if self.log:
+            self.log.close()
+        if self.bound:
+            try:
+                if os.path.samestat(self.path.lstat(),self.bound):
+                    self.path.unlink()
+            except OSError:
+                pass
+
+    def reset(self, now):
+        self.release(now,"timing-lost")
+        self.clean = self.start = self.swap = self.last_seq = self.received = 0
+        self.total = self.late = self.backed_up = 0
+
+    def drain(self, now):
+        # SO_PASSCRED authenticates the actual sender, even for an unbound
+        # datagram peer. Accept only the launcher's own shell process.
+        for _ in range(32):
+            try:
+                data,meta,flags,_ = self.panel.recvmsg(112,socket.CMSG_SPACE(12))
+            except BlockingIOError:
+                break
+            if flags or len(meta)!=1 or meta[0][:2]!=(socket.SOL_SOCKET,socket.SCM_CREDENTIALS):
+                raise ValueError("missing sender")
+            pid,uid,_ = struct.unpack("=iII",meta[0][2])
+            if uid!=os.getuid() or pid<=0 or (self.sender and pid!=self.sender):
+                raise ValueError("unknown sender")
+            now = max(now,time.monotonic_ns())
+            if not self.sender:
+                proc = Path("/proc")/str(pid)
+                parent = int((proc/"stat").read_bytes().rsplit(b") ",1)[1].split()[1])
+                if parent!=self.parent or not self.shell.samefile(proc/"exe"):
+                    raise ValueError("unrelated shell")
+                self.sender = pid
+            tag,head,seq,received,swap,active = data.split()
+            if tag!=b"T1" or head not in (b"0",b"1"):
+                raise ValueError("unsupported display")
+            if head==b"1":
+                if self.adaptive:
+                    self.release(now,"multiple-heads")
+                    self.adaptive = False
+                continue
+            seq,received,swap = int(seq),int(received),int(swap)
+            if (active!=b"1" or seq<=0 or not 0 < received <= swap or
+                    not 0 <= now-swap < 200_000_000 or swap-received>100_000_000):
+                self.reset(now)
+                continue
+            if (seq!=self.last_seq+1 or received<=self.received or
+                    not 0 < swap-self.swap < 100_000_000):
+                self.reset(now)
+            if self.swap:
+                self.total += 1
+                if swap-self.swap>=20_000_000:
+                    self.late += 1
+                    # A slow producer or static desktop is not panel overload.
+                    self.backed_up += int(received-self.received<20_000_000)
+            else:
+                self.start = swap
+            self.last_seq,self.received,self.swap = seq,received,swap
+        if self.swap and now-self.swap>=180_000_000:
+            self.reset(now)
+
+    def sample_pressure(self, now):
+        # Pressure is context, never a trigger. Storage and reclaim stalls
+        # disqualify this graphics experiment. No scheduling or cgroup writes.
+        row = tuple(int((Path("/proc/pressure")/name).read_bytes().splitlines()[0].split(b"total=")[1])
+                    for name in ("cpu","memory","io"))
+        prev,self.pressure = self.pressure,(now,row)
+        if not prev or not 0<now-prev[0]<650_000_000:
+            return None
+        return [round(1e5*(a-b)/(now-prev[0]),2) for a,b in zip(row,prev[1])]
+
+    def evaluate(self, now, count, candidate, pressure):
+        if self.total<10:
+            self.release(now,"insufficient-motion")
+            self.clean = 0
+            return
+        if not count and not self.late and self.total*1e9/(self.swap-self.start)>=65:
+            self.clean += self.swap-self.start
+            if self.clean>=500_000_000:
+                self.reference = now
+        else:
+            self.clean = 0
+        if not count and self.late:
+            self.reference = 0
+        if count!=1 or not candidate or not pressure or min(pressure)<0 or max(pressure[1:])>=2:
+            self.release(now,"ambiguous-or-stalled")
+            self.event("observe",now,frames=self.total,late=self.late,queue_late=self.backed_up,
+                       clients=count,psi_pct=pressure)
+            return
+        owner,rates = candidate
+        if owner!=self.owner:
+            self.release(now,"owner-changed")
+            self.owner = owner
+        done,commits,grants,deferred = rates
+        self.event("sample",now,frames=self.total,late=self.late,queue_late=self.backed_up,
+                   published=done,commits=commits,grants=grants,deferred=deferred,psi_pct=pressure)
+        # One source commit per granted callback. Never penalize independent,
+        # blocked or low-frequency producers. Publication is a progress hint.
+        # Direct leases can be published before the GPU has sampled the image.
+        if (min(done,commits,grants)<0.90*(self.limit or 72) or grants+deferred<65 or
+                abs(grants-commits)>4 or abs(done-commits)>6):
+            self.release(now,"not-cooperative")
+            return
+        ratio = self.late/self.total
+        if self.trial:
+            previous,work,late,total = self.trial
+            late += self.late
+            total += self.total
+            if now-self.changed < 500_000_000:
+                self.trial = previous,work,late,total
+                return
+            if not (deferred>0 and commits<=work-2 and late/total<=previous-0.04):
+                self.release(now,"no-benefit")
+                return
+            self.event("benefit",now)
+            self.trial = None
+        if not self.late:
+            self.stable += self.swap-self.start
+        else:
+            self.stable = 0
+        if self.limit and self.stable>=1_000_000_000:
+            if self.limit>=66:
+                self.release(now,"recovered")
+            else:
+                self.set_rate(now,self.limit+6,"ease")
+            return
+        self.bad = self.bad+1 if self.backed_up>=2 else 0
+        if self.bad>=2 and now>=self.cooldown:
+            self.bad = 0
+            if not self.limit and (not self.reference or now-self.reference>30_000_000_000):
+                self.event("no-unloaded-reference",now)
+                return
+            if not self.adaptive:
+                self.event("would-pace",now,target=66)
+            elif (self.limit or 72)>16:
+                self.trial = ratio,commits,0,0
+                self.set_rate(now,(self.limit or 72)-6,"trial")
+                return
+        if self.limit and now-self.changed>=1_000_000_000:
+            if self.late and not self.backed_up:
+                self.release(now,"producer-slow")
+            else:
+                self.set_rate(now,self.limit,"renew")
+
+    def tick(self, instances):
+        now = time.monotonic_ns()
+        try:
+            self.drain(now)
+            apps = [i for i in instances if not i.meta.get("_session")]
+            now = time.monotonic_ns()
+            candidate = None
+            for inst in apps:
+                if inst.feedback:
+                    try:
+                        candidate = inst.feedback.read(now)
+                    except (OSError,ValueError):
+                        self.sources.discard(inst.feedback)
+                        inst.feedback.channel.close()
+                        inst.feedback = None
+                        candidate = None
+            if self.owner and (len(apps)!=1 or not candidate or candidate[0]!=self.owner):
+                self.release(now,"source-lost")
+            if self.swap-self.start>=250_000_000:
+                self.evaluate(now,len(apps),candidate,self.sample_pressure(now))
+                self.start = self.swap
+                self.total = self.late = self.backed_up = 0
+            return True
+        except (OSError,ValueError,IndexError,struct.error):
+            self.close()
+            return False
+
+
 class Instance:
     def __init__(self, app_id, meta, portal, comp_rt, app_rt):
         self.app_id = app_id
@@ -1885,6 +2200,7 @@ class Instance:
         self.app_rt = app_rt
         self.broker = None
         self.compositor = None
+        self.feedback = None
         self.client = None
         self.satellite = None
         self.logs = {}
@@ -1928,10 +2244,11 @@ class Manager:
         self.apps = {k:row for k,row in rows.items() if isinstance(row,dict) and
                      row.get("desktop_id")==k and safe_bundle_name(row.get("bundle")) and
                      type(row.get("id")) is int and 0<row["id"]<=0x7fffffff} if isinstance(rows,dict) else {}
-        for name in ("apfelkern-wayland", "linux-portal-broker", SURFACE_BINARY):
+        for name in ("tuxintosh-wayland", "linux-portal-broker", SURFACE_BINARY):
             if not (PORTAL / name).is_file():
                 raise ValueError(f"{name} is missing from {PORTAL}")
         self.instances = {}
+        self.guard = PanelGuard.create(self)
         self.session_portals = None
         self.services = runpy.run_path(str(HERE/"app-services.py"))["Services"](
             self.root, self._log, atomic_write)
@@ -2021,8 +2338,18 @@ class Manager:
 
     def _base_env(self):
         env = os.environ.copy()
-        for key in REMOVE_ENV:
+        for key in (*REMOVE_ENV,*PROTECTION_ENV):
             env.pop(key, None)
+        # The launcher selects the render node and clears conflicting offload
+        # settings. The broker, compositor and clients must use the same ICD.
+        icd = env.get("TUX_GPU_ICD")
+        if env.get("TUX_GPU_VENDOR", "nvidia") == "nvidia":
+            # Also support older NVIDIA-only launchers.
+            icd = icd or "/usr/share/vulkan/icd.d/nvidia_icd.json"
+            env.update(__EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
+                       __GL_SHADER_DISK_CACHE="0")
+        if icd:
+            env.update(VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd)
         return env
 
     def _has_window(self, portal):
@@ -2061,6 +2388,13 @@ class Manager:
                 pass
 
     def _terminate_children(self, inst):
+        if inst.feedback:
+            if self.guard and self.guard.owner and self.guard.owner[0] is inst.feedback:
+                self.guard.release(time.monotonic_ns(),"client-exit")
+            if self.guard:
+                self.guard.sources.discard(inst.feedback)
+            inst.feedback.channel.close()
+            inst.feedback = None
         self.services.remove(inst)
         if inst.meta.get("_session") and self.session_portals is not None:
             self.session_portals.close()
@@ -2104,7 +2438,7 @@ class Manager:
 
     def _fail_short(self, inst, detail, log_name):
         name = inst.meta.get("name", "Linux application")
-        message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Apfelkern/LinuxApps/{log_name}"
+        message = f"{detail}\n\nSee /Users/darwin/Library/Logs/Tuxintosh/LinuxApps/{log_name}"
         self._fail(inst, message)
 
     def _session_display(self, now):
@@ -2120,15 +2454,15 @@ class Manager:
         if inst and (inst.failed or not self.session_portals):
             self._finish(inst)
 
-    def _launch(self, app_id, meta):
+    def _launch(self, app_id, meta, owner=None):
         name = meta.get("name", "Linux application")
         portal = self.support / str(app_id)
         if portal.exists() or portal.is_symlink():
             safe_rmtree(portal)
         portal.mkdir(mode=0o755)
         portal.chmod(0o755)
-        # Keep portal files read-only to the guest. Only the input folder is
-        # guest-owned so SurfaceHost can queue keyboard and mouse events.
+        # Keep producer files read-only. The guest can write only to input
+        # and its optional private playback endpoint.
         input_dir = portal / "input"
         input_dir.mkdir(mode=0o700, exist_ok=True)
         input_dir.chmod(0o700)
@@ -2136,7 +2470,10 @@ class Manager:
         comp_rt = self.runtime_root / f"display-{app_id}"
         app_rt = self.runtime_root / f"app-{app_id}"
         inst = Instance(app_id, meta, portal, comp_rt, app_rt)
+        if self.guard and not meta.get("_session"):
+            self.guard.release(time.monotonic_ns(),"client-launch")
         self.instances[app_id] = inst
+        self.services.window(inst,owner)
         try:
             comp_rt.mkdir(mode=0o700)
             app_rt.mkdir(mode=0o700)
@@ -2159,22 +2496,21 @@ class Manager:
         comp_env = dict(base_env)
         comp_env["TUX_MAC_ROOT"]=str(self.root)
         comp_env["TUX_LINUX_MOUNT"]=os.getenv("TUX_LINUX_MOUNT","")
-        comp_env.update(PORTAL_GPU_ENV)
-        comp_env["APFELKERN_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
+        comp_env["TUXINTOSH_PORTAL_DIRECT"]=os.getenv("TUX_DIRECT","1")
         if os.environ.get("TUX_SESSION_DIR"):comp_env["TUX_SESSION_DIR"]=os.environ["TUX_SESSION_DIR"]
         key=meta.get("_original",meta.get("desktop_id","")).casefold()
         # Only applications with an inseparable header retain their client frame.
         if key in {"org.gnome.nautilus","org.gnome.texteditor","org.gnome.calculator","com.system76.cosmicstore","org.gnome.settings","org.gnome.loupe"}:
-            comp_env["APFELKERN_DECORATIONS"]="client"
+            comp_env["TUXINTOSH_DECORATIONS"]="client"
         comp_env.update({
             "XDG_RUNTIME_DIR": str(comp_rt),
-            "APFELKERN_GPU_SOCKET": str(sock),
-            "APFELKERN_WIDTH": str(target_w),
-            "APFELKERN_HEIGHT": str(target_h),
-            "APFELKERN_SCREEN_WIDTH": str(panel_w),
-            "APFELKERN_SCREEN_HEIGHT": str(panel_h),
-            "APFELKERN_HZ": str(min(240, max(10, self.rate))),
-            "APFELKERN_LAYOUT": os.environ.get("XKB_DEFAULT_LAYOUT", "us"),
+            "TUXINTOSH_GPU_SOCKET": str(sock),
+            "TUXINTOSH_WIDTH": str(target_w),
+            "TUXINTOSH_HEIGHT": str(target_h),
+            "TUXINTOSH_SCREEN_WIDTH": str(panel_w),
+            "TUXINTOSH_SCREEN_HEIGHT": str(panel_h),
+            "TUXINTOSH_HZ": str(min(240, max(10, self.rate))),
+            "TUXINTOSH_LAYOUT": os.environ.get("XKB_DEFAULT_LAYOUT", "us"),
         })
         broker_log = self._open_log(f"{app_id}-broker.log")
         display_log = self._open_log(f"{app_id}-display.log")
@@ -2184,8 +2520,7 @@ class Manager:
             broker = subprocess.Popen(
                 [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
                 stdout=broker_log, stderr=subprocess.STDOUT, env=comp_env,
-                cwd=str(self.package), start_new_session=True, close_fds=True,
-                preexec_fn=_portal_nice)
+                cwd=str(self.package), start_new_session=True, close_fds=True)
         except OSError as exc:
             broker_log.close(); display_log.close()
             self._fail(inst, f"Could not start the GPU portal service: {exc}")
@@ -2204,22 +2539,33 @@ class Manager:
                     break
             except OSError:
                 pass
-            time.sleep(0.005)
+            time.sleep(0.04)
         if not ready:
             display_log.close()
             tail = self._tail(inst.logs["broker"])
             self._fail(inst, f"The GPU portal service did not start.\n{tail}".strip())
             return
+        pacing = None
+        if self.guard and not meta.get("_session"):
+            try:
+                pacing = self.guard.channel(inst)
+            except OSError:
+                self.guard.close()
+                self.guard = None
         try:
+            display_env = dict(comp_env,TUX_PROTECT_FD=str(pacing.fileno())) if pacing else comp_env
             compositor = subprocess.Popen(
-                [str(PORTAL / "apfelkern-wayland"), str(portal)], stdin=subprocess.DEVNULL,
-                stdout=display_log, stderr=subprocess.STDOUT, env=comp_env,
-                cwd=str(self.package), start_new_session=True, close_fds=True,
-                preexec_fn=_portal_nice)
+                [str(PORTAL / "tuxintosh-wayland"), str(portal)], stdin=subprocess.DEVNULL,
+                stdout=display_log, stderr=subprocess.STDOUT, env=display_env,
+                pass_fds=(pacing.fileno(),) if pacing else (),
+                cwd=str(self.package), start_new_session=True, close_fds=True)
         except OSError as exc:
             display_log.close()
             self._fail(inst, f"Could not start the Wayland display: {exc}")
             return
+        finally:
+            if pacing:
+                pacing.close()
         inst.compositor = compositor
         display_log.close()
         deadline = time.monotonic() + 6.0
@@ -2228,23 +2574,23 @@ class Manager:
             if compositor.poll() is not None:
                 break
             try:
-                st = (comp_rt / "apfelkern-0").lstat()
+                st = (comp_rt / "tuxintosh-0").lstat()
                 if stat.S_ISSOCK(st.st_mode):
                     display_ready = True
                     break
             except OSError:
                 pass
-            time.sleep(0.005)
+            time.sleep(0.04)
         if not display_ready:
             tail = self._tail(inst.logs["display"])
             self._fail(inst, f"The Wayland display did not start.\n{tail}".strip())
             return
         try:
-            os.symlink(str(comp_rt / "apfelkern-0"), str(app_rt / "apfelkern-0"))
+            os.symlink(str(comp_rt / "tuxintosh-0"), str(app_rt / "tuxintosh-0"))
             real_rt = Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}")
             if real_rt.is_dir():
                 for entry in sorted(real_rt.iterdir(), key=lambda p: p.name):
-                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith("apfelkern-"):
+                    if entry.name.startswith(("tux-","apf-",".")) or entry.name.startswith("wayland") or entry.name.startswith(("tuxintosh-","apfelkern-")):
                         continue
                     try:
                         link = entry
@@ -2257,24 +2603,23 @@ class Manager:
         except OSError as exc:
             self._fail(inst, f"Could not prepare the Wayland runtime: {exc}")
             return
-        app_env = dict(base_env)
-        app_env.update(PORTAL_GPU_ENV)
+        app_env = client_graphics_env(base_env)
         app_env.update(WAYLAND_ENV)
         app_env["XDG_RUNTIME_DIR"] = str(app_rt)
         configure_media_runtime(app_env, real_rt)
         configure_screen_share(app_env, key)
         if steam_openvr_environment(key, app_env):
             self._log("Steam portal: no OpenXR runtime selected, skipping xrizer for this launch")
+        if os.getenv("TUX_XWAYLAND","1")!="0":
+            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
+            if inst.satellite.listener:
+                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
+                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if meta.get("_session"):
-            if needs_xwayland(meta, [], is_flatpak=False):
-                inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
-                if inst.satellite.listener:
-                    app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
-                        SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
             backend=runpy.run_path(str(HERE/"session-portals.py"))["SessionPortals"]
             run=self.runtime_root/"dialogs"
             run.mkdir(mode=0o700,exist_ok=True)
-            nested=dict(app_env,XDG_RUNTIME_DIR=str(real_rt),WAYLAND_DISPLAY=str(comp_rt/"apfelkern-0"))
+            nested=dict(app_env,XDG_RUNTIME_DIR=str(real_rt),WAYLAND_DISPLAY=str(comp_rt/"tuxintosh-0"))
             service=backend(os.environ.copy(),nested,run)
             self.session_portals=service
             if not service.start():
@@ -2286,21 +2631,19 @@ class Manager:
                       (" on the login bus" if service.shared_login else " on the isolated bus"))
             return
         try:
-            if "_argv" in meta:argv=meta["_argv"]
-            else:
+            argv = meta.get("_argv")
+            if argv is None:
                 argv = parse_exec(meta.get("exec", ""), name, meta.get("desktop_path", ""), meta.get("icon", ""),meta.get("_file"))
-                argv = wayland_argv(meta, argv)
+            is_snap = snap_launcher(argv,meta.get("try_exec"))
+            if "_argv" not in meta:
+                if not (is_snap and app_env.get("DISPLAY")):
+                    argv = wayland_argv(meta, argv)
                 if Path(argv[0]).name=="kitty":
                     argv[1:1]=["-o","hide_window_decorations=yes","-o","linux_display_server=wayland"]
         except ValueError as exc:
             self._fail(inst, f"The desktop entry cannot be launched: {exc}")
             return
         is_flatpak = flatpak_launcher(argv)
-        if needs_xwayland(meta, argv, is_flatpak=is_flatpak):
-            inst.satellite=satellite(PORTAL/"xwayland-satellite",comp_env)
-            if inst.satellite.listener:
-                app_env.update(DISPLAY=inst.satellite.display,GDK_BACKEND="wayland,x11",QT_QPA_PLATFORM="wayland;xcb",
-                    SDL_VIDEODRIVER="wayland,x11",_JAVA_AWT_WM_NONREPARENTING="1")
         if is_flatpak:
             # Flatpak stores instance IDs, PIDs and the spawn environment in
             # $XDG_RUNTIME_DIR/.flatpak. Its D-Bus portal looks them up under
@@ -2318,7 +2661,7 @@ class Manager:
         if is_flatpak or self.session_portals:
             # Flatpak remaps this exact socket inside the sandbox. Never leave
             # it searching the login runtime for the outer desktop display.
-            app_env["WAYLAND_DISPLAY"] = str(comp_rt / "apfelkern-0")
+            app_env["WAYLAND_DISPLAY"] = str(comp_rt / "tuxintosh-0")
         if self.session_portals:
             # Match the app's service address to its runtime socket and picker.
             # Never proxy credentials or override XDG config/data/profile paths.
@@ -2330,6 +2673,8 @@ class Manager:
                     app_env.pop(old,None)
             app_env.pop("XDG_ACTIVATION_TOKEN",None)
             app_env.pop("DESKTOP_STARTUP_ID",None)
+        if not meta.get("terminal"):
+            argv=route_command(argv,app_env,self.session_portals is not None,is_snap)
         cwd = Path(meta.get("path") or str(Path.home()))
         if not cwd.is_dir():
             cwd = Path.home()
@@ -2360,7 +2705,8 @@ class Manager:
                     run_fd=actions["confirmedFD"](info)
                     exec_options.update(executable="/proc/self/fd/"+str(run_fd),pass_fds=(run_fd,))
             self.services.prepare(inst, app_env, native=not is_flatpak)
-            high = 0 if is_flatpak or exec_options else app_memory_high()
+            # Snap, like Flatpak, needs to create its own application scope.
+            high = 0 if is_flatpak or is_snap or exec_options else app_memory_high()
             client, scoped = spawn_client(
                 cmd, high, **exec_options, stdin=subprocess.DEVNULL, stdout=app_log, stderr=subprocess.STDOUT,
                 env=app_env, cwd=str(cwd), start_new_session=True, close_fds=True)
@@ -2385,7 +2731,7 @@ class Manager:
             return ""
 
     @staticmethod
-    def _request_pid(path):
+    def _request_pid(path, expected=None):
         # A PID here is a correlation tag only. Never signal a guest PID.
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         try:
@@ -2393,22 +2739,25 @@ class Manager:
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_size > 4096:
                 raise OSError("invalid request")
             data = os.read(fd, 16)
+            owner = int(data) if re.fullmatch(rb"[1-9][0-9]{0,9}\n?", data) else None
+            if expected is not None and expected != owner:
+                return None
             current = os.lstat(path)
             if not os.path.samestat(info, current):
                 raise OSError("request replaced")
             os.unlink(path)
-            return int(data) if re.fullmatch(rb"[1-9][0-9]{0,9}\n?", data) else None
+            return owner
         finally:
             os.close(fd)
 
-    def _handle_requests(self):
+    def _handle_requests(self, defer_starts=False):
         starts = []
         stops = []
         try:
             with os.scandir(self.support) as entries:
                 for entry in entries:
                     name = entry.name
-                    if name.endswith(".start"):
+                    if name.endswith(".start") and not defer_starts:
                         ident = name[:-6]
                         if ident.isdigit():
                             starts.append((int(ident), entry.path))
@@ -2418,6 +2767,18 @@ class Manager:
                             stops.append((int(ident), entry.path))
         except OSError:
             return
+        # A host can quit while the portal starts. Cancel only its own
+        # pending launch, never a new host's request with the same app ID.
+        remaining=[]
+        for ident, path in sorted(stops):
+            try:
+                owner = self._request_pid(path)
+            except OSError:
+                continue
+            if owner is not None:
+                try:self._request_pid(self.support/f"{ident}.start", expected=owner)
+                except OSError:pass
+            remaining.append((str(ident),owner))
         for ident, path in sorted(starts):
             try:
                 owner = self._request_pid(path)
@@ -2437,17 +2798,11 @@ class Manager:
                 self._finish(previous)
                 previous = None
             if previous:
+                self.services.window(previous,owner)
                 self._raise(previous)
             else:
-                self._launch(key, meta)
-            if owner and key in self.instances:
-                self.instances[key].host_pid = owner
-        for ident, path in sorted(stops):
-            try:
-                owner = self._request_pid(path)
-            except OSError:
-                continue
-            key = str(ident)
+                self._launch(key, meta, owner)
+        for key,owner in remaining:
             if key==DIALOG_ID: continue
             inst = self.instances.get(key)
             if inst is not None:
@@ -2562,8 +2917,14 @@ class Manager:
                 if self.actions:
                     try:self.actions.pump()
                     except (OSError,ValueError,RuntimeError) as exc:self._log("File request failed: "+type(exc).__name__)
+                if self.guard and not self.guard.tick(self.instances.values()):
+                    self.guard = None
                 self.services.tick(time.monotonic())
-                self._handle_requests()
+                # Leave .start files intact until the portal has acquired its
+                # name. Still honour teardown and advance all service probes.
+                defer = use_session and (not self.session_portals.ready if self.session_portals
+                                         else self.dialog_retries < 3)
+                self._handle_requests(defer_starts=defer)
                 now = time.monotonic()
                 for inst in list(self.instances.values()):
                     self._check_instance(inst, now)
@@ -2571,6 +2932,8 @@ class Manager:
                 time.sleep(0.08)
         finally:
             self._log("manager stopping")
+            if self.guard:
+                self.guard.close()
             self.services.close()
             # Keep service UI available through normal application teardown.
             if DIALOG_ID in self.instances:

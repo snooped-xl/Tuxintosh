@@ -52,7 +52,7 @@
 
 extern "C" void idroid_signal_entry(int, siginfo_t*, void*);
 
-// Apfelkern: the registers of a host signal frame that the code below reads on both
+// Tuxintosh: the registers of a host signal frame that the code below reads on both
 // processors. x86_64 has no link register: UC_LR is 0 there.
 #ifdef __x86_64__
 #define UC_PC(uc) (idroid::arch::pc(uc))
@@ -73,11 +73,11 @@ namespace {
 // Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
 // ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
 thread_local ThreadHost* g_tls_th = nullptr;
-#ifdef __x86_64__  // Apfelkern: see signals.h
+#ifdef __x86_64__  // Tuxintosh: see signals.h
 extern "C" {
-__thread ThreadHost* apfelkern_fast_th = nullptr;
-__thread uint64_t apfelkern_fast_restart = 0;
-__thread uint64_t apfelkern_fast_pc = 0;
+__thread ThreadHost* tuxintosh_fast_th = nullptr;
+__thread uint64_t tuxintosh_fast_restart = 0;
+__thread uint64_t tuxintosh_fast_pc = 0;
 }
 #endif
 }  // namespace
@@ -255,7 +255,7 @@ struct DarwinUContext64 {
 static_assert(sizeof(DarwinUContext64) == 56);
 
 #ifdef __x86_64__
-// Apfelkern: the x86_64 machine context (XNU's mach/i386/_structs.h: x86_exception_state64,
+// Tuxintosh: the x86_64 machine context (XNU's mach/i386/_structs.h: x86_exception_state64,
 // x86_thread_state64, x86_float_state64, and i386/_mcontext.h: mcontext64). The float state
 // is an FXSAVE image between two reserved fields. The AVX flavors (mcontext_avx64) are not
 // made: the guest sees the plain mcontext64. The upper halves of ymm0..15 are kept all the
@@ -339,7 +339,7 @@ struct alignas(16) DarwinSigFrame {
   uint8_t _pad1[8];
   DarwinMContext64 mc;
 #ifdef __x86_64__
-  // Apfelkern: not the guest's (see the note at DarwinExceptionState64). The mark is kYmmhMark
+  // Tuxintosh: not the guest's (see the note at DarwinExceptionState64). The mark is kYmmhMark
   // xor the address of ymmh, so a context the guest made or moved itself has none.
   uint64_t ymmh_mark;
   uint8_t ymmh[256];
@@ -394,7 +394,7 @@ struct GuestSigAction {
 GuestSigAction g_guest_actions[32];
 std::atomic<int> g_sigact_lock{0};
 std::atomic<uint32_t> g_pending_guest_sigs{0};
-// Apfelkern: a process signal can be queued by a host thread with no
+// Tuxintosh: a process signal can be queued by a host thread with no
 // guest frame, or passed on by a thread which has begun exiting. The
 // recipient of that signal need not be the thread in sigsuspend. Use a
 // per-process wait sequence for both these cases and local deliveries.
@@ -429,12 +429,12 @@ struct SigActHold {
   ~SigActHold() { g_sigact_lock.store(0, std::memory_order_release); }
 };
 
-// Apfelkern: the signals that a knote of this process watches (bit dsig - 1), and how often each
+// Tuxintosh: the signals that a knote of this process watches (bit dsig - 1), and how often each
 // came (see watch_signal).
 std::atomic<uint32_t> g_watched_sigs{0};
 std::atomic<uint32_t> g_sig_counts[32];
 
-// Apfelkern: report each watched delivery once for async and synchronous waits.
+// Tuxintosh: report each watched delivery once for async and synchronous waits.
 bool note_watched_signal(int dsig) {
   if (dsig == 20 || !(g_watched_sigs.load(std::memory_order_acquire) & (1u << (dsig - 1)))) return false;
   g_sig_counts[dsig].fetch_add(1, std::memory_order_release);
@@ -451,7 +451,7 @@ void catch_watched_signal(int lsig) {
   sigaction(lsig, &sa, nullptr);
 }
 
-#ifndef __x86_64__  // Apfelkern
+#ifndef __x86_64__  // Tuxintosh
 fpsimd_context* find_fpsimd(mcontext_t& m) {
   auto* p = m.__reserved;
   auto* end = p + sizeof m.__reserved;
@@ -466,7 +466,7 @@ fpsimd_context* find_fpsimd(mcontext_t& m) {
 }
 #endif
 
-// Apfelkern: XNU excludes a thread marked UT_NO_SIGMASK from process signal
+// Tuxintosh: XNU excludes a thread marked UT_NO_SIGMASK from process signal
 // selection. In particular, bsdthread_terminate keeps the host leader parked
 // forever. Let Linux choose a surviving thread, without altering the Darwin
 // mask pthread_sigmask reports or blocking any of the kernel's own signals.
@@ -527,7 +527,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
                                 const siginfo_t* lsi, int32_t sender_pid, uint32_t saved_dmask,
                                 bool from_host_signal, uint64_t fault_addr = 0) {
   if (act.handler <= 1 || !act.tramp || !vm::in_guest(act.tramp)) return false;
-#ifndef __x86_64__  // Apfelkern
+#ifndef __x86_64__  // Tuxintosh
   auto& m = uc->uc_mcontext;
 #endif
   uint64_t frame_sp = 0;
@@ -541,7 +541,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame_sp = (UC_SP(uc) - 128 - sizeof(DarwinSigFrame)) & ~15ull;
   }
 #ifdef __x86_64__
-  // Apfelkern: the handler starts as a called function does, with a return address (none: 0)
+  // Tuxintosh: the handler starts as a called function does, with a return address (none: 0)
   // on the stack under the frame.
   if (!vm::range_in_guest(frame_sp - 8, sizeof(DarwinSigFrame) + 8)) return false;
 #else
@@ -556,7 +556,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     frame.si.pid = sender_pid;
     frame.si.uid = lsi->si_uid;
     frame.si.status = lsi->si_status;
-    // Apfelkern: a fault has an address in the place of a sender.
+    // Tuxintosh: a fault has an address in the place of a sender.
     if (fault_addr || dsig == 10 || dsig == 11) {
       frame.si.addr = fault_addr;
       frame.si.uid = 0;
@@ -626,7 +626,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
   }
 
 #ifdef __x86_64__
-  // Apfelkern: _sigtramp(handler, style, signal, siginfo, ucontext, token), as XNU's sendsig
+  // Tuxintosh: _sigtramp(handler, style, signal, siginfo, ucontext, token), as XNU's sendsig
   // enters it on x86_64: arguments in rdi, rsi, rdx, rcx, r8, r9.
   {
     auto* g = uc->uc_mcontext.gregs;
@@ -659,7 +659,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
 #endif
 }
 
-// Apfelkern: a deferred pthread_kill belongs to one thread even if that
+// Tuxintosh: a deferred pthread_kill belongs to one thread even if that
 // thread exits. A pending process signal may pass to another eligible thread.
 inline uint32_t thread_pending(ThreadHost* th, int order = __ATOMIC_ACQUIRE) {
   return __atomic_load_n(&th->pending_sigs, order) | __atomic_load_n(&th->directed_sigs, order);
@@ -671,7 +671,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
        !g_sigchld_caught.load(std::memory_order_acquire) && proc::take_child_exited())) {
     proc::reap_auto_reaped_children();
   }
-  if (!th || exiting(th)) return;  // Apfelkern: leave shared pending signals to a live thread.
+  if (!th || exiting(th)) return;  // Tuxintosh: leave shared pending signals to a live thread.
   const bool from_sigsuspend = th->has_sigsuspend_restore != 0;
   const uint32_t check_mask = from_sigsuspend ? th->sigsuspend_temp_mask : th->guest_sigmask;
   const uint32_t restore_mask = from_sigsuspend ? th->sigsuspend_restore_mask : th->guest_sigmask;
@@ -717,7 +717,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
     siginfo_t si_copy{};
     int32_t sender_pid;
     if (directed) {
-      // Apfelkern: pthread_kill originates in this guest process, independent
+      // Tuxintosh: pthread_kill originates in this guest process, independent
       // of any process-wide signal with the same number.
       si_copy.si_code = SI_TKILL;
       si_copy.si_uid = getuid();
@@ -730,7 +730,7 @@ __attribute__((noinline)) void deliver_pending_guest_signal(ThreadHost* th, ucon
       th->has_sigsuspend_restore = 0;
       if (can_restart && (act.flags & kDarwinSaRestart)) {
 #ifdef __x86_64__
-        // Apfelkern: back to the `syscall`, with the call's number in rax again (arch/x86_64/trap.cpp).
+        // Tuxintosh: back to the `syscall`, with the call's number in rax again (arch/x86_64/trap.cpp).
         arch::pc(uc) = th->restart_pc;
         arch::result(uc) = th->restart_x16;
         arch::flags(uc) = th->restart_pstate;
@@ -795,7 +795,7 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc) {
   if (load(&th->suspend_count) > 0) park(th, uc);
 }
 
-// Apfelkern: XNU's __disable_threadsignal marks the current thread ineligible
+// Tuxintosh: XNU's __disable_threadsignal marks the current thread ineligible
 // for signals and cancellation. There is no kernel cancellation engine here.
 // The exit flag lasts until fork/exec or a fresh thread_prepare, even if a
 // cleanup routine subsequently changes the ordinary POSIX signal mask.
@@ -813,14 +813,14 @@ void disable_thread_signal(ThreadHost* th) {
 }
 
 int guest_thread_kill(uint32_t port, int dsig) {
-  // Apfelkern: pin the block during the lookup. A concurrent thread_retire
+  // Tuxintosh: pin the block during the lookup. A concurrent thread_retire
   // removes the live slot before taking this lock to recycle or unmap it.
   RetiredHold h;
   ThreadHost* th = live_find(port);
   if (!th || exiting(th)) return d::ESRCH_;
   if (dsig < 0 || dsig > 31) return d::EINVAL_;
   if (!dsig) return 0;
-  // Apfelkern: only send guest signals with a reversible mapping, never
+  // Tuxintosh: only send guest signals with a reversible mapping, never
   // synchronous traps, uncatchable signals, or internal signals.
   if (!is_deliverable_darwin_sig(dsig)) return d::ENOTSUP_;
   const int sig = proc::darwin_signal_to_linux(dsig);
@@ -828,7 +828,7 @@ int guest_thread_kill(uint32_t port, int dsig) {
   return syscall(SYS_tgkill, getpid(), th->host_tid, sig) == 0 ? 0 : d::err(errno);
 }
 
-// Apfelkern: see signals.h.
+// Tuxintosh: see signals.h.
 int live_thread_ports(uint32_t* out, int cap) {
   int n = 0;
   for (auto& slot : g_live) {
@@ -848,7 +848,7 @@ int thread_suspend_port(uint32_t port) {
     return 4;  // KERN_INVALID_ARGUMENT
   }
   if (__atomic_fetch_add(&th->suspend_count, 1, __ATOMIC_SEQ_CST) > 0) return 0;
-  // Apfelkern: for self-suspension, finish the Mach reply and release IPC locks first.
+  // Tuxintosh: for self-suspension, finish the Mach reply and release IPC locks first.
   // call_leave parks before guest code resumes, unless a peer already removed this hold.
   if (th == g_tls_th) return 0;
   for (int tries = 0; tries < 500; ++tries) {
@@ -883,7 +883,7 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
   ThreadHost* th = live_find(port);
   if (!th) return 4;
 #ifdef __x86_64__
-  // Apfelkern: x86_THREAD_STATE64 (flavor 4, 42 words) or x86_THREAD_STATE (7, unified: 44).
+  // Tuxintosh: x86_THREAD_STATE64 (flavor 4, 42 words) or x86_THREAD_STATE (7, unified: 44).
   constexpr uint32_t kWords = 42, kFlavor64 = 4, kFlavorUnified = 7;
 #else
   constexpr uint32_t kWords = 68;  // ARM_THREAD_STATE64_COUNT
@@ -894,14 +894,14 @@ int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_
     logf("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
     return 4;
   }
-  bool briefly = false;  // Apfelkern: suspended only for this call
+  bool briefly = false;  // Tuxintosh: suspended only for this call
   ucontext_t* uc = nullptr;
   if (th == g_tls_th) {
     uc = th->in_call;
   } else {
     if (load(&th->suspend_count) <= 0) {
 #ifdef __x86_64__
-      // Apfelkern: XNU gives the state of a thread that runs. A sampler of the iOS simulator
+      // Tuxintosh: XNU gives the state of a thread that runs. A sampler of the iOS simulator
       // asks for it in a loop until it gets one. The thread stands still for the read.
       if (thread_suspend_port(port) != 0) return 5;
       briefly = true;
@@ -1036,7 +1036,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     constexpr uint32_t kWords = 6;
     if (*count < kWords) return 4;
     if (!self && thread_gone(host_tid)) return 4;
-    // Apfelkern: the thread id of the guest, as thread_selfid gives it, and the queue
+    // Tuxintosh: the thread id of the guest, as thread_selfid gives it, and the queue
     // pointer of libdispatch, which is the thread data slot 20.
     const uint64_t id = th->guest_tid ? th->guest_tid : static_cast<uint64_t>(host_tid);
     uint64_t v[3] = {id, tsd, tsd ? tsd + 20 * 8 : 0};
@@ -1045,7 +1045,7 @@ int thread_info_port(uint32_t port, int32_t flavor, uint32_t* out, uint32_t* cou
     return 0;
   }
 
-  // Apfelkern: the obsolete scheduling queries remain in use on Intel.
+  // Tuxintosh: the obsolete scheduling queries remain in use on Intel.
   // mach/thread_info.h and mach/policy.h, as in iDroid 0318f3a. Report the
   // same timeshare priorities as THREAD_EXTENDED_INFO below.
   if (flavor == 10 || flavor == 11 || flavor == 12) {
@@ -1195,7 +1195,7 @@ void threads_retired_reset() {
   const int saved = errno;
   // Skip reclamation if fork interrupted a retirement, or if we cannot
   // confirm the caller's block from both host TLS and the active stack.
-  const bool reclaim = g_tls_th && g_tls_th == apfelkern_fast_th &&
+  const bool reclaim = g_tls_th && g_tls_th == tuxintosh_fast_th &&
                        frame - reinterpret_cast<uintptr_t>(g_tls_th) < size &&
                        !g_retired_lock.load(std::memory_order_acquire);
 #endif
@@ -1237,7 +1237,7 @@ ThreadHost* thread_prepare() {
   memset(th, 0, offsetof(ThreadHost, fast_q));
 #ifdef __x86_64__
   th->trim_exec_stack = 0;
-  th->magic = ThreadHost::kMagic;  // Apfelkern: no host register to keep (arch/x86_64/entry.S)
+  th->magic = ThreadHost::kMagic;  // Tuxintosh: no host register to keep (arch/x86_64/entry.S)
 #else
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
@@ -1254,7 +1254,7 @@ ThreadHost* thread_prepare() {
   th->stopped = 0;
   th->stopped_uc = nullptr;
   th->call_state = 0;
-  th->exiting = 0;  // Apfelkern: alternate stacks and their thread blocks are reused.
+  th->exiting = 0;  // Tuxintosh: alternate stacks and their thread blocks are reused.
   th->pending_sigs = 0;
   th->directed_sigs = 0;
   th->sigsuspend_restore_mask = 0;
@@ -1268,9 +1268,9 @@ ThreadHost* thread_prepare() {
   th->thread_port_key = 0;
   g_tls_th = th;
 #ifdef __x86_64__
-  // Apfelkern: for the fast system call entry. Its register frame keeps the SSE state where
+  // Tuxintosh: for the fast system call entry. Its register frame keeps the SSE state where
   // the signal frames look for it (fpregs), in the block's fast_q.
-  apfelkern_fast_th = th;
+  tuxintosh_fast_th = th;
   memset(&th->fast_uc, 0, sizeof th->fast_uc);
   th->fast_uc.uc_mcontext.fpregs = reinterpret_cast<fpregset_t>(th->fast_q);
 #endif
@@ -1286,7 +1286,7 @@ ThreadHost* thread_prepare() {
     // Non-leader threads inherit the creator's mask in host_thread_main (threads.cpp).
     th->guest_sigmask = 0;
   }
-#ifndef __x86_64__  // Apfelkern: no pointer authentication
+#ifndef __x86_64__  // Tuxintosh: no pointer authentication
   // Apple's code signs pointers; with the address keys off every PAC* leaves the
   // pointer as it is and every AUT* passes, as the preprocessed cache expects.
   // A processor without PAuth has no keys (its PAC instructions trap: isa_compat.cpp); one
@@ -1312,7 +1312,7 @@ void log_guest_frames(uint64_t fp) {
     if (!trap::copy_in(f, fp, sizeof f)) break;
     uint64_t next = f[0], ret = f[1];
 #ifdef __x86_64__
-    logf("  frame %2d %#llx", i, (unsigned long long)ret);  // Apfelkern: no signature bits to drop
+    logf("  frame %2d %#llx", i, (unsigned long long)ret);  // Tuxintosh: no signature bits to drop
 #else
     logf("  frame %2d %#llx", i, (unsigned long long)(ret & 0x0000007FFFFFFFFFull));
 #endif
@@ -1416,7 +1416,7 @@ int g_nprobes = 0;
 bool poke(uint64_t addr, uint32_t insn) { return vm::write_code(addr, &insn, 4); }
 
 #ifdef __x86_64__
-// Apfelkern: a probe on x86_64 is an int3 (one byte) over the instruction's first byte. At a
+// Tuxintosh: a probe on x86_64 is an int3 (one byte) over the instruction's first byte. At a
 // hit the byte is put back and the instruction runs as a single step (the trap flag); the
 // step's trap plants the int3 again. --probe's REG is a register's number in the order
 // rax rbx rcx rdx rdi rsi rbp rsp r8..r15.
@@ -1512,7 +1512,7 @@ bool probe_hit(ucontext_t* uc) {
 
 void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 #ifdef __x86_64__
-  // Apfelkern
+  // Tuxintosh
   auto* g = uc->uc_mcontext.gregs;
   auto r = [&](int reg) { return static_cast<unsigned long long>(g[reg]); };
   if (sig == SIGTRAP || sig == SIGSEGV) kevent::dump_recent();
@@ -1542,7 +1542,7 @@ void crash_report(int sig, siginfo_t* si, ucontext_t* uc, const char* why) {
 #endif
 }
 
-#ifndef __x86_64__  // Apfelkern
+#ifndef __x86_64__  // Tuxintosh
 // Apple implementation-defined system registers some cache code touches; emulated
 // here because the host CPU has none of them.
 bool emulate_sysreg(ucontext_t* uc) {
@@ -1601,7 +1601,7 @@ void dump_guest_threads(siginfo_t* si, ucontext_t* uc) {
     logf("ikernel: thread %d (%s pid %d): not in guest code", self, g_exe_path, proc::self_pid());
   } else {
 #ifdef __x86_64__
-    // Apfelkern
+    // Tuxintosh
     logf("ikernel: thread %d (%s pid %d): %s pc %#llx rax %#llx rdi %#llx rsi %#llx rdx %#llx", self,
          g_exe_path, proc::self_pid(), g == uc ? "running" : "in a call", (unsigned long long)arch::pc(g),
          (unsigned long long)arch::result(g), (unsigned long long)arch::reg(g, REG_RDI),
@@ -1641,7 +1641,7 @@ static __attribute__((noinline)) void trim_old_exec_stack(ThreadHost* th) {
   const uintptr_t base = reinterpret_cast<uintptr_t>(th);
   uintptr_t sp;
   asm volatile("movq %%rsp, %0" : "=r"(sp) : : "memory");
-  if (th != g_tls_th || th != apfelkern_fast_th || (base & (size - 1)) ||
+  if (th != g_tls_th || th != tuxintosh_fast_th || (base & (size - 1)) ||
       sp - base >= size || sp - base < size - keep / 2 ||
       vm::in_guest(base) || vm::in_guest(base + size - 1)) return;
   const int saved = errno;
@@ -1665,13 +1665,13 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
 #if defined(__x86_64__) && defined(__linux__)
   if (sig == SIGSEGV && si && si->si_code == SI_KERNEL) {
     const int saved = errno;
-    const bool handled = apfelkern::voice_cpu::dispatch(uc, read_for_log);
+    const bool handled = tuxintosh::voice_cpu::dispatch(uc, read_for_log);
     errno = saved;
     if (handled) return;
   }
 #endif
 #ifdef __x86_64__
-  // Apfelkern: one async-signal-safe warning per process if the host stack
+  // Tuxintosh: one async-signal-safe warning per process if the host stack
   // is under pressure. Do not print registers, addresses or guest data.
   if ((sig == SIGSEGV || sig == SIGBUS) && g_tls_th) {
     static constinit std::atomic_flag warned = ATOMIC_FLAG_INIT;
@@ -1711,7 +1711,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     // Capture guest sender PID before signalling autoreap, so deferred delivery still sees
     // the child's guest PID even if automatic reaping retires its Proc slot first.
     const int32_t sender_pid = translate_sender_pid(si);
-    // Apfelkern: a signal that a knote watches is counted, and the guest ignores it still if it
+    // Tuxintosh: a signal that a knote watches is counted, and the guest ignores it still if it
     // ignores it (watch_signal).
     if (note_watched_signal(dsig) &&
         __atomic_load_n(&g_guest_actions[dsig].handler, __ATOMIC_RELAXED) == 1) return;
@@ -1723,7 +1723,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     }
     ThreadHost* th = current_thread();
     if (!th) th = g_tls_th;
-    // Apfelkern: never let a thread-directed signal escape to a different
+    // Tuxintosh: never let a thread-directed signal escape to a different
     // recipient while the intended thread is retiring.
     const bool directed = si && si->si_code == SI_TKILL;
     if (exiting(th)) th = nullptr;
@@ -1759,7 +1759,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       else g_pending_guest_sigs.fetch_or(bit, std::memory_order_release);
     }
     signal_pending_changed();
-    kevent::interrupt_wait();  // Apfelkern: invalidate this thread's pending sleep.
+    kevent::interrupt_wait();  // Tuxintosh: invalidate this thread's pending sleep.
     return;
   }
   // A write into memory that is being made shareable: it waited, and goes again.
@@ -1778,7 +1778,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
     return;
   }
 #ifdef __x86_64__
-  // Apfelkern: the same for idroid_guest_read3 (the stack arguments of a system call): return 0.
+  // Tuxintosh: the same for idroid_guest_read3 (the stack arguments of a system call): return 0.
   if ((sig == SIGSEGV || sig == SIGBUS) &&
       pc >= reinterpret_cast<uint64_t>(idroid_guest_read3_fault_lo) &&
       pc < reinterpret_cast<uint64_t>(idroid_guest_read3_fault_hi)) {
@@ -1822,7 +1822,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
   }
   proc::stay_if_ending();  // (nor does a fault of such a thread count)
 #ifdef __x86_64__
-  // Apfelkern: a fault in guest code goes to the handler of the guest, if it has one. The
+  // Tuxintosh: a fault in guest code goes to the handler of the guest, if it has one. The
   // Java machine makes a fault on purpose at its start and continues from its handler.
   // macOS sends SIGSEGV for an address with no mapping and SIGBUS for a mapping that
   // refuses the access. The low range is reserved with no access, so the page map tells
@@ -1868,7 +1868,7 @@ extern "C" void idroid_signal_dispatch(int sig, siginfo_t* si, void* ctx) {
       return;
     }
     case SIGILL:
-#ifndef __x86_64__  // Apfelkern: nothing is emulated on x86_64
+#ifndef __x86_64__  // Tuxintosh: nothing is emulated on x86_64
       if (si->si_code == ILL_ILLOPC && isa_compat::emulate(uc)) return;
       if (emulate_sysreg(uc)) return;
 #endif
@@ -1919,7 +1919,7 @@ void probes_arm() {
     Probe& p = g_probes[k];
     memcpy(&p.orig, reinterpret_cast<void*>(p.addr), 4);
 #ifdef __x86_64__
-    p.armed = plant(p.addr);  // Apfelkern
+    p.armed = plant(p.addr);  // Tuxintosh
 #else
     p.armed = poke(p.addr, kProbeBrk);
 #endif
@@ -1928,7 +1928,7 @@ void probes_arm() {
 }
 
 void install_signal_handlers() {
-#ifndef __x86_64__  // Apfelkern
+#ifndef __x86_64__  // Tuxintosh
   isa_compat::init();
 #endif
   struct sigaction sa{};
@@ -2004,7 +2004,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
             }
           } else if (new_act.handler == 1 &&
                      (g_watched_sigs.load(std::memory_order_relaxed) & (1u << (dsig - 1)))) {
-            catch_watched_signal(lsig);  // Apfelkern: a knote counts it (watch_signal)
+            catch_watched_signal(lsig);  // Tuxintosh: a knote counts it (watch_signal)
           } else if (new_act.handler == 0 || new_act.handler == 1) {
             sa.sa_handler = (new_act.handler == 1) ? SIG_IGN : SIG_DFL;
             sigaction(lsig, &sa, nullptr);
@@ -2033,7 +2033,7 @@ int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr) {
   return 0;
 }
 
-// Apfelkern: see signals.h.
+// Tuxintosh: see signals.h.
 void watch_signal(int dsig) {
   if (dsig < 1 || dsig > 31 || dsig == 20 || !is_deliverable_darwin_sig(dsig)) return;
   const int lsig = proc::darwin_signal_to_linux(dsig);
@@ -2071,7 +2071,7 @@ int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_
   return 0;
 }
 
-// Apfelkern: a signal received in a trap is queued for delivery at call_leave.
+// Tuxintosh: a signal received in a trap is queued for delivery at call_leave.
 // Checking for it and then entering poll leaves a window in which a pending
 // SIGCHLD can sleep forever. Block only the signals routed to the guest while
 // checking, and atomically restore the wait mask in ppoll.
@@ -2095,7 +2095,7 @@ int guest_wait_fds(ThreadHost* th, pollfd* fds, size_t count, const timespec* ti
   if (error) { errno = error; return -1; }
   sigset_t waiting = saved;
   if (mask_addr) apply_darwin_mask_to_sigset(host_mask(th, dmask), &waiting);
-  if (exiting(th)) dmask = UINT32_MAX;  // Apfelkern: do not claim a process-wide pending signal.
+  if (exiting(th)) dmask = UINT32_MAX;  // Tuxintosh: do not claim a process-wide pending signal.
   uint32_t pending = g_pending_guest_sigs.load(std::memory_order_acquire);
   if (th) pending |= thread_pending(th);
   int result = -1;
@@ -2117,7 +2117,7 @@ int guest_wait_fds(ThreadHost* th, pollfd* fds, size_t count, const timespec* ti
 }
 
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask) {
-  // Apfelkern: cleanup cannot receive a signal. Never sleep with an
+  // Tuxintosh: cleanup cannot receive a signal. Never sleep with an
   // impossible wake condition, or consume a surviving thread's signal.
   if (exiting(th)) return d::EINTR_;
   dmask &= ~kUncatchableDarwinMask;
@@ -2242,7 +2242,7 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
   DarwinMContext64 dmc{};
   memcpy(&dmc, reinterpret_cast<const void*>(duc.uc_mcontext), sizeof dmc);
 #ifdef __x86_64__
-  // Apfelkern
+  // Tuxintosh
   if (!vm::in_guest(dmc.ss.rip)) {
     *err_out = d::EINVAL_;
     return false;
@@ -2309,7 +2309,7 @@ bool guest_signal_is_caught(int dsig) {
   return g_guest_actions[dsig].handler > 1 && g_guest_actions[dsig].tramp != 0;
 }
 
-// Apfelkern: signal numbers are not interchangeable across Darwin and Linux.
+// Tuxintosh: signal numbers are not interchangeable across Darwin and Linux.
 // The host has blocked signals that have not entered the dispatcher yet.
 // Signals interrupted inside a syscall can also be pending in the guest.
 bool guest_signal_blocked(ThreadHost* th, int dsig) {
@@ -2377,7 +2377,7 @@ int guest_sigwait(ThreadHost* th, uint32_t mask, int* result) {
       break;
     }
     found = deliverable_linux_to_darwin(sig);
-    // Apfelkern: only a host wait bypasses the async dispatcher's knote.
+    // Tuxintosh: only a host wait bypasses the async dispatcher's knote.
     // A bit taken from a guest queue above has already been counted.
     if (found) note_watched_signal(found);
     break;
@@ -2392,7 +2392,7 @@ int guest_sigwait(ThreadHost* th, uint32_t mask, int* result) {
 
 bool guest_signal_has_pending(ThreadHost* th) {
   if (th && __atomic_load_n(&th->retiring_image, __ATOMIC_ACQUIRE)) return true;
-  if (exiting(th)) return false;  // Apfelkern
+  if (exiting(th)) return false;  // Tuxintosh
   uint32_t mask = th ? th->guest_sigmask : 0;
   uint32_t th_pend = th ? thread_pending(th) : 0;
   uint32_t gl_pend = g_pending_guest_sigs.load(std::memory_order_acquire);
@@ -2439,7 +2439,7 @@ void guest_signals_on_fork(ThreadHost* th) {
     th->stopped_uc = nullptr;
     if (th->call_state == 2) th->call_state = 1;
     th->retiring_image = 0;
-    // Apfelkern: fork/exec preserve the ordinary mask, not a parent's exit state.
+    // Tuxintosh: fork/exec preserve the ordinary mask, not a parent's exit state.
     if (__atomic_exchange_n(&th->exiting, 0, __ATOMIC_ACQ_REL)) sync_host_sigmask(th->guest_sigmask);
     th->pending_sigs = 0;
     th->directed_sigs = 0;
@@ -2466,7 +2466,7 @@ void guest_signals_on_exec(ThreadHost* th) {
       }
     }
   }
-  // Apfelkern: the knotes end with the image. An ignored signal stays ignored, as on XNU.
+  // Tuxintosh: the knotes end with the image. An ignored signal stays ignored, as on XNU.
   {
     SigActHold h;
     const uint32_t watched = g_watched_sigs.exchange(0, std::memory_order_acq_rel);
@@ -2485,7 +2485,7 @@ void guest_signals_on_exec(ThreadHost* th) {
 #ifdef __x86_64__
     th->trim_exec_stack = 1;
 #endif
-    // Apfelkern: fork/exec preserve the ordinary mask, not a parent's exit state.
+    // Tuxintosh: fork/exec preserve the ordinary mask, not a parent's exit state.
     if (__atomic_exchange_n(&th->exiting, 0, __ATOMIC_ACQ_REL)) sync_host_sigmask(th->guest_sigmask);
     th->pending_sigs = 0;
     th->directed_sigs = 0;
@@ -2516,7 +2516,7 @@ void install_seccomp() {
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_TRAP),
       BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
   };
-  static_assert(vm::kHighLo == APFELKERN_HIGH_LO);
+  static_assert(vm::kHighLo == TUXINTOSH_HIGH_LO);
 #else
   // Trap every syscall whose pc is in [kGuestLo, kGuestHi): the guest's code.
   struct sock_filter f[] = {

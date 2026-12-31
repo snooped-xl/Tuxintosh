@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Apfelkern: generate display data only in the private launcher scratch directory."""
+"""Tuxintosh: generate display data only in the private launcher scratch directory."""
 import argparse
 from contextlib import contextmanager
 import os
@@ -11,8 +11,8 @@ import tempfile
 import subprocess
 
 RESOURCE = 'System/Library/PrivateFrameworks/AppleSystemInfo.framework/Versions/A/Resources/AppleSystemInfo.loctable'
-MODEL = 'Apfelkern PC (Native)'
-FILE = 'apfelkern-about.loctable'
+MODEL = 'Tuxintosh PC'
+FILE = 'tuxintosh-about.loctable'
 
 
 def host_cpu():
@@ -35,13 +35,11 @@ def generate(root, processor=None):
     obj=plistlib.loads(path.read_bytes())
     if obj.get('en',{}).get('MacBookPro')!='MacBook Pro':
         raise ValueError('unknown family key')
-    # This Intel parser splits off a final pair of parentheses as a subtitle.
-    # Keep the requested parentheses in the heading and the subtitle empty.
     for locale, table in obj.items():
         if locale=='LocProvenance' or not isinstance(table,dict):
             continue
         if 'MacBookPro' in table:
-            table['MacBookPro']=MODEL+' ()'
+            table['MacBookPro']=MODEL
         if processor:
             # Intel's CPU family table has no AMD entry. Keep the speed
             # field and the localized word order from the OS.
@@ -150,29 +148,59 @@ def panel_identity(monitor, drm=Path('/sys/class/drm')):
     return match[0] if len(match)==1 else None
 
 
-def video_device(vendor="nvidia", drm=Path('/sys/class/drm')):
-    """Only pair an unambiguous physical card with its Vulkan name."""
-    if vendor == "amd":
-        cards = []
-        try:
-            for entry in sorted(Path(drm).glob('card[0-9]*')):
-                if not re.fullmatch(r'card[0-9]+', entry.name):
-                    continue
-                dev = entry / 'device'
-                try:
-                    if (dev / 'vendor').read_text().strip().lower() != '0x1002':
-                        continue
-                    vram = int((dev / 'mem_info_vram_total').read_text().strip())
-                    gtt = int((dev / 'mem_info_gtt_total').read_text().strip())
-                except (OSError, ValueError):
-                    continue
-                total_mb = (vram + gtt) // (1024 * 1024)
-                if 0 < total_mb <= (1 << 22):
-                    cards.append(('AMD Radeon Graphics', total_mb))
-        except OSError:
+def _mesa_video_device(env, drm, vendor_id):
+    # The PCI marketing name can omit RADV/ANV's suffix. intel_display.h accepts
+    # a VRAM override only for an exact match with the GPU host's Vulkan name.
+    node = env.get('TUXINTOSH_RENDER_NODE')
+    if node:
+        node = Path(node).resolve()
+        if node.parent != Path('/dev/dri') or not re.fullmatch(r'renderD[0-9]+', node.name):
             return None
-        return cards[0] if len(cards) == 1 else None
+    devices = []
+    for render in drm.glob('renderD[0-9]*'):
+        if node and node.name != render.name:
+            continue
+        device = render / 'device'
+        if int((device / 'vendor').read_text(), 16) == vendor_id:
+            devices.append(device)
+    if len(devices) != 1:
+        return None
+    device = devices[0]
+    pci_id = int((device / 'device').read_text(), 16)
+    vram_file = device / 'mem_info_vram_total'
+    if not vram_file.is_file():
+        return None
+    mib = int(vram_file.read_text()) >> 20
+    if not 0 < mib <= 1 << 22:
+        return None
+
+    probe = dict(env, LC_ALL='C')
+    if env.get('TUX_GPU_ICD'):
+        probe.update(VK_DRIVER_FILES=env['TUX_GPU_ICD'], VK_ICD_FILENAMES=env['TUX_GPU_ICD'])
+    summary = subprocess.check_output(['/usr/bin/vulkaninfo', '--summary'], env=probe,
+                                      text=True, stderr=subprocess.DEVNULL, timeout=2)
+    matches = []
+    for block in re.split(r'(?m)^GPU[0-9]+:', summary)[1:]:
+        fields = dict(re.findall(r'(?m)^[ \t]*(\w+)[ \t]*=[ \t]*(.+)$', block))
+        # An APU's reserved system memory is not dedicated VRAM.
+        if (fields.get('deviceType') == 'PHYSICAL_DEVICE_TYPE_DISCRETE_GPU'
+                and int(fields.get('vendorID', '0'), 16) == vendor_id
+                and int(fields.get('deviceID', '0'), 16) == pci_id):
+            matches.append(fields.get('deviceName', ''))
+    if len(matches) == 1 and re.fullmatch(r'[ -~]{1,255}', matches[0]):
+        return matches[0], mib
+    return None
+
+
+def video_device(env=None, drm=Path('/sys/class/drm')):
+    """Only pair an unambiguous physical card with its Vulkan name."""
+    if env is None:
+        env = os.environ
     try:
+        if env.get('TUX_GPU_VENDOR') == 'amd':
+            return _mesa_video_device(env, drm, 0x1002)
+        if env.get('TUX_GPU_VENDOR') == 'intel':
+            return _mesa_video_device(env, drm, 0x8086)
         result=subprocess.check_output(['/usr/bin/nvidia-smi','--query-gpu=name,memory.total','--format=csv,noheader,nounits'],
                      text=True,stderr=subprocess.DEVNULL,timeout=2)
         rows=result.splitlines()

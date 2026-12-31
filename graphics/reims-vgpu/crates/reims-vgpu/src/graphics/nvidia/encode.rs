@@ -82,6 +82,7 @@ pub(super) use guest::{NvGuestEncoder, guest_encoders};
 
 mod fill;
 mod guest;
+mod startup;
 
 /// Ours, as the VA-API arm's: a VBR's peak where the guest sets none, as a share of its
 /// average: 1.05.
@@ -386,6 +387,7 @@ fn new_sequence(old: &RgfxVideoEncodeSettings, new: &RgfxVideoEncodeSettings) ->
 
 /// A session's encoder, as its frames share it.
 struct State {
+    opening: startup::Opening,
     gpu: Arc<Gpu>,
     codec: u32,
     encoder: Option<NvencEncoder>,
@@ -565,6 +567,7 @@ impl<P: Platform> NvencHostEncoder<P> {
     ) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
+                opening: startup::Opening::default(),
                 gpu: Arc::clone(gpu),
                 codec,
                 encoder: None,
@@ -649,6 +652,9 @@ impl<P: Platform> HostEncodedFrame<P> for NvencFrame<P> {
     ) -> Result<Encoded, BackendError> {
         let mut state = self.state.lock();
         let encoded = self.encode_into(&mut state, source, out);
+        if encoded.is_err() {
+            state.opening.abort();
+        }
         // The guest dropped the frame this one was to replace: the next frame is coded from
         // NVENC's state before it.
         if self.frame.in_place
@@ -677,14 +683,38 @@ impl<P: Platform> NvencFrame<P> {
             && let Some(encoder) = state.encoder.as_mut()
             && let Err(e) = encoder.keep()
         {
+            state.opening.abort();
             log::warn!(
                 kind:% = e;
                 "hardware video: {ENCODE_NAME}: NVENC's state after a frame: {e}; the next frame \
                  is an IDR picture"
             );
         }
-        state.take(self.frame.settings.as_ref())?;
         let force_idr = self.frame.force_keyframe || (state.key_next && !in_place);
+        if state
+            .settings
+            .as_ref()
+            .zip(self.frame.settings.as_ref())
+            .is_some_and(|(old, new)| new_sequence(old, new))
+        {
+            state.opening.abort();
+        }
+        if state.key_next {
+            state.opening.abort();
+        }
+        let original = state.opening.restore;
+        let settings =
+            state
+                .opening
+                .settings(state.codec, &self.frame, force_idr, state.settings.as_ref());
+        if let Err(error) = state.take(settings.as_ref()) {
+            if original.is_some() || state.opening.restore.is_some() {
+                state
+                    .opening
+                    .retry(self.frame.settings.or(original).or(state.opening.restore));
+            }
+            return Err(error);
+        }
         if in_place {
             let encoder = state.encoder.as_mut().ok_or("an encode with no settings")?;
             encoder.check_in_place(self.frame.frame_index, force_idr)?;

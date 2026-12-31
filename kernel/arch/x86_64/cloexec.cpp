@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: the descriptors that the guest marked close-on-exec.
+// Tuxintosh: the descriptors that the guest marked close-on-exec.
 #include "cloexec.h"
 
 #include <fcntl.h>
@@ -7,7 +7,7 @@
 
 #include <cstdint>
 
-namespace apfelkern::cloexec {
+namespace tuxintosh::cloexec {
 namespace {
 // The guest's descriptors are the low numbers: the kernel keeps its own long-lived ones from
 // 900 up (log.h, kevent.cpp, fileport_makeport).
@@ -44,4 +44,4 @@ int take(int* out, int cap) {
   }
   return n;
 }
-}  // namespace apfelkern::cloexec
+}  // namespace tuxintosh::cloexec

@@ -102,7 +102,7 @@ bool HostCapture::begin(QWidget* panel, bool confineToView) {
                                              XCB_GRAB_MODE_ASYNC, bounds, XCB_CURSOR_NONE, XCB_CURRENT_TIME);
   const auto mouse = reply(xcb_grab_pointer_reply(connection, mouseRequest, nullptr));
   if (!mouse || mouse->status != XCB_GRAB_STATUS_SUCCESS) {
-    qWarning() << "Apfelkern: pointer grab failed" << (mouse ? int(mouse->status) : -1);
+    qWarning() << "Tuxintosh: pointer grab failed" << (mouse ? int(mouse->status) : -1);
     return false;
   }
   // The atom is already interned by Mutter. Ordinary X11 needs no message.
@@ -112,7 +112,7 @@ bool HostCapture::begin(QWidget* panel, bool confineToView) {
     if (error) {
       xcb_ungrab_pointer(connection, XCB_CURRENT_TIME);
       xcb_flush(connection);
-      qWarning() << "Apfelkern: XWayland shortcut inhibition request failed" << int(error->error_code);
+      qWarning() << "Tuxintosh: XWayland shortcut inhibition request failed" << int(error->error_code);
       return false;
     }
   }
@@ -127,7 +127,7 @@ bool HostCapture::begin(QWidget* panel, bool confineToView) {
       std::free(xcb_request_check(connection, reset));
     }
     xcb_flush(connection);
-    qWarning() << "Apfelkern: keyboard grab failed" << (keyboard ? int(keyboard->status) : -1);
+    qWarning() << "Tuxintosh: keyboard grab failed" << (keyboard ? int(keyboard->status) : -1);
     return false;
   }
   connection_ = connection;

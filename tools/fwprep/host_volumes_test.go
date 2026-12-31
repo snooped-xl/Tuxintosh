@@ -45,7 +45,7 @@ func newVolumeFixture(t *testing.T) volumeFixture {
 	const src = "../../guest/disk-opener/"
 	for name, out := range map[string]string{
 		src + "build/apfelkern-disk": f.cli,
-		src + "Apfelkern Disk Image Opener.app/Contents/MacOS/ApfelkernDiskImageOpener": f.opener,
+		src + "Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener": f.opener,
 	} {
 		data, err := os.ReadFile(name)
 		if errors.Is(err, os.ErrNotExist) {
@@ -232,5 +232,20 @@ func TestHostVolumesRefusesConflicts(t *testing.T) {
 				t.Fatal("libexec permissions changed")
 			}
 		})
+	}
+}
+
+func TestHostVolumesOriginalBundle(t *testing.T) {
+	f := newVolumeFixture(t)
+	current := filepath.Join(f.root, volumeOpener)
+	prior := filepath.Join(f.root, legacyOpener)
+	volumeOK(t, os.MkdirAll(filepath.Dir(prior), 0755))
+	volumeOK(t, os.Rename(current, prior))
+	volumeOK(t, os.Remove(filepath.Dir(current)))
+	volumeOK(t, hostVolumesCmd(f.args()))
+	checkVolumeViewer(t, prior, volumeBytes(t, f.opener))
+	checkVolumeViewer(t, filepath.Join(f.backup, filepath.Base(legacyOpener)), f.old)
+	if _, err := os.Stat(current); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("created an extra viewer")
 	}
 }

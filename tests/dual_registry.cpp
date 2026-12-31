@@ -1,15 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // A local synthetic registry. No guest root, graphics device or host display.
 #include <cassert>
+#include <semaphore>
 #include "../kernel/iokit.cpp"
+
+// Block a real display transaction at the readback boundary. No elapsed-time
+// threshold decides success. The same head's VBL and the other head's swap
+// must complete before the test allows this read to finish.
+static std::atomic<uint32_t> blocked_surface{};
+static std::binary_semaphore reading{0}, resume_read{0};
+static std::binary_semaphore vblank[2] = {std::binary_semaphore{0},std::binary_semaphore{0}};
+
 namespace idroid {
 uint32_t g_log_mask;
 void logf(const char*, ...) {}
+namespace hostlink {
+bool g_prepare_scanout = false;
+bool g_early_readback = false;
+}
 namespace gpu {
 bool present() { return true; }
+bool native_opengl() { return false; }
+bool native_h264() { return false; }
 bool compositor() { return true; }
 bool present_surface(uint32_t, bool*, uint64_t, uint64_t) { abort(); }
 bool glass() { return true; }
+bool scanout_copy(uint32_t, hostlink::GpuFrame&) { return false; }
 bool kept_from_here() { return false; }
 std::string display_model(uint32_t&) { return {}; }
 }
@@ -30,7 +46,15 @@ uint64_t absolute_time() {
 }
 namespace ipc {
 bool port_is_receive(uint32_t) { return false; }
-uint64_t kernel_send(uint32_t, uint32_t, const uint8_t*, uint32_t, uint64_t, const exceptions::Reply*) { abort(); }
+uint64_t kernel_send(uint32_t port, uint32_t, const uint8_t* bytes, uint32_t size, uint64_t, const exceptions::Reply*) {
+  assert(port >= 301 && port <= 302 && size == 104 + 6*8);
+  uint64_t args[6];
+  memcpy(args, bytes + 100, sizeof args);
+  assert(args[0] == port && args[1] == 42);
+  assert(((args[5] << 32) | args[4]) > ((args[3] << 32) | args[2]));
+  vblank[port - 301].release();
+  return 0;
+}
 }
 namespace iosurface {
 uint32_t pixel[4] = {0, 111, 222, 333};
@@ -45,7 +69,15 @@ bool hold(uint32_t id, Props* p, void** base) {
   return true;
 }
 void unhold(uint32_t id) { assert(refs[id]-- > 0); }
-bool cpu_reads(uint32_t id) { return refs[id] > 0; }
+bool cpu_reads(uint32_t id, unsigned head) {
+  assert(head < 2 && refs[id] > 0);
+  uint32_t target = id;
+  if (blocked_surface.compare_exchange_strong(target, 0)) {
+    reading.release();
+    resume_read.acquire();
+  }
+  return refs[id] > 0;
+}
 }
 int create_host_thread(pthread_t* t, const pthread_attr_t* a, void* (*fn)(void*), void* arg) {
   return pthread_create(t, a, fn, arg);
@@ -70,6 +102,7 @@ int main(int argc, char**) {
   intel_display::Shared shared{};
   intel_display::shared = &shared;
   const bool dual = argc > 1;
+  const bool high = argc > 2;
   hostlink::g_dual_panel = dual;
   auto add = [](int parent, const char* name, const char* cls) {
     int idx = static_cast<int>(g_nodes.size());
@@ -100,7 +133,10 @@ int main(int argc, char**) {
   set_prop(g_nodes[screen].props, "IODisplayEDIDOriginal", edid);
   set_prop(g_nodes[screen].props, "IODisplayPrefsKey",
       intel_display::string("IOService:/display@2/IONDRVFramebuffer/display0/AppleDisplay-756e6b6e-717"));
-  intel_mode(1920,1080,72);
+  if (high) {
+    hostlink::g_refresh_hz = 180;
+    intel_mode(2560,1440,180);
+  } else intel_mode(1920,1080,72);
   intel_display::attach();
   assert(intel_display::active() && intel_display::count() == 1u + dual);
   assert(num_of(g_nodes[accel].props, "DisplayPortCount") == 1u + dual);
@@ -117,12 +153,39 @@ int main(int argc, char**) {
     memcpy(request.data() + 4, &query, 4);
     return intel_display::attribute(selector, request, size, out);
   };
+  if (high) {
+    for (unsigned i = 0; i < 2; ++i) {
+      const auto& panel = intel_display::port(i);
+      const auto& props = g_nodes[panel.framebuffer].props;
+      assert(panel.width == 2560 && panel.height == 1440);
+      assert(num_of(props, "IOFBCurrentPixelClock") == 688536000);
+      assert(num_of(props, "IOFBCurrentPixelCount") == 2620*1460);
+      assert(panel.edid.size() == 256 && panel.edid[126] == 1);
+      const auto* bytes = reinterpret_cast<const uint8_t*>(panel.edid.data());
+      assert(bytes[12] == 0x31+i);
+      for (int block = 0; block < 2; ++block) {
+        std::string request(0x90, 0);
+        request[0] = i+1;
+        request[8] = block;
+        assert(!intel_display::attribute(0x986, request, request.size(), out));
+        assert(!memcmp(out.data()+12, bytes+128*block, 128));
+        uint8_t sum = 0;
+        for (unsigned j=12; j<140; ++j) sum += out[j];
+        assert(sum == 0);
+      }
+      assert(get(12) == 0x03171370 && get(17,1) == 3 && get(19,1) == 20);
+      assert(get(20,3)+1 == 68854 && (get(23,1) & 0x80));
+      assert(get(24,2)+1 == 2560 && get(32,2)+1 == 1440);
+    }
+    puts("OK dual 1440p180, full clock and both EDID blocks");
+    return 0;
+  }
   auto pipe = [&](unsigned key, unsigned selector, const std::vector<uint64_t>& in, std::string data) {
     std::vector<uint64_t> scalars(1);
     uint64_t written = 0;
     return intel_pipe::method(key, selector, in, data, scalars, out, 0,0,written,0,{});
   };
-  auto commit = [&](unsigned head, uint32_t sequence, uint32_t surface) {
+  auto submit = [&](unsigned head, uint32_t sequence, uint32_t surface) {
     unsigned key = 101 + head;
     assert(!pipe(key,4,{},{}));
     std::string data(0x118,0);
@@ -130,11 +193,17 @@ int main(int argc, char**) {
     data[0x18] = 1;
     memcpy(data.data()+0x20,&surface,4);
     assert(!pipe(key,8,{},data));
-    data.assign(12,0);
+  };
+  auto finish = [&](unsigned head, uint32_t sequence) {
+    std::string data(12,0);
     memcpy(data.data(),&sequence,4);
     uint32_t timeout = 500;
     memcpy(data.data()+8,&timeout,4);
-    assert(!pipe(key,9,{},data));
+    assert(!pipe(101 + head,9,{},data));
+  };
+  auto commit = [&](unsigned head, uint32_t sequence, uint32_t surface) {
+    submit(head, sequence, surface);
+    finish(head, sequence);
   };
   auto pixel = [](unsigned head) {
     hostlink::Picture frame;
@@ -183,10 +252,28 @@ int main(int argc, char**) {
   }
   assert(pipe(103,0,{dual ? 2u : 1u},{}) == kIOReturnBadArgument);
   assert(shared.wsaa[0] == 0x11 && shared.wsaa[1] == (dual ? 0x12 : 0));
+  for (unsigned head = 0; head < 1u + dual; ++head) {
+    const auto seq = 2 + head;
+    blocked_surface = head ? 3 : 1;
+    submit(head, seq, blocked_surface.load());
+    reading.acquire();
+    uint64_t written = 0;
+    const uint32_t port = 301 + head;
+    std::vector<uint64_t> scalars;
+    const uint64_t registration[] = {port, 42, 0};
+    std::string bytes(reinterpret_cast<const char*>(registration), sizeof registration);
+    assert(!intel_pipe::method(101 + head, 3, {}, bytes, scalars, out,
+                               0, 0, written, port, {0,port,42}));
+    if (dual) submit(1 - head, seq, head ? 1 : 3);
+    vblank[head].acquire();
+    if (dual) finish(1 - head, seq);
+    resume_read.release();
+    finish(head, seq);
+  }
+  puts("OK VBL callbacks and peer transactions during gated GPU reads");
   if (dual) {
     assert(g_framebuffers[0].cursor != g_framebuffers[1].cursor);
     assert(g_framebuffers[0].vram != g_framebuffers[1].vram);
-    commit(1,2,3);
     assert(pixel(0) == 111 && pixel(1) == 333);
     assert(iosurface::refs[1] == 1 && iosurface::refs[2] == 0 && iosurface::refs[3] == 1);
     std::vector<uint64_t> scalar(1);
@@ -194,6 +281,19 @@ int main(int argc, char**) {
     assert(pixel(0) == 111 && pixel(1) == 0);
     assert(g_intel_scanout[0] && !g_intel_scanout[1]);
   }
+
+  // Reopen the same key while the old generation holds its own surface.
+  // Its late completion must neither retire the new transaction nor leak.
+  blocked_surface = 2;
+  submit(0, dual ? 4 : 3, 2);
+  reading.acquire();
+  intel_pipe::close(101);
+  assert(!pipe(101,0,{0},{}));
+  submit(0,1,1);
+  resume_read.release();
+  finish(0,1);
+  assert(pixel(0) == 111 && iosurface::refs[2] == 0 && iosurface::refs[1] == 1);
+  puts("OK in-flight pipe close, key reuse and balanced IOSurface ownership");
 
   assert(attr(0x986,0x90,2u+dual) == kIOReturnBadArgument);
   assert(attr(0x711,0x196c,1u+dual,0x10) == kIOReturnBadArgument);

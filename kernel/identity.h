@@ -16,9 +16,9 @@ struct Identity {
   char hostname[32] = "iPhone";
   char os_build[32] = "24B156";         // kern.osversion
   char os_version[32] = "27.2.1";       // kern.osproductversion
-  char os_release[16] = "27.2.0";       // Apfelkern: kern.osrelease
-  bool kern_version_set = false;        // Apfelkern: the identity file names the kernel
-  char apfs_container[16] = "";         // Apfelkern: the APFS container disk of an Intel root ("disk1")
+  char os_release[16] = "27.2.0";       // Tuxintosh: kern.osrelease
+  bool kern_version_set = false;        // Tuxintosh: the identity file names the kernel
+  char apfs_container[16] = "";         // Tuxintosh: the APFS container disk of an Intel root ("disk1")
   char kern_version[192] =
       "Darwin Kernel Version 27.2.0: Tue Oct 13 21:26:30 PDT 2026; root:xnu-13432.42.3~28/RELEASE_ARM64_T8110";
   uint32_t panel_width = 1170, panel_height = 2532, panel_ppi = 460;

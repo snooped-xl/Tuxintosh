@@ -89,7 +89,7 @@ def capture(source=None):
         "/usr/bin/stdbuf", "-o0", "/usr/bin/pw-record", "--target", serial, "--latency", "480",
         "--rate", "48000", "--channels", "1", "--format", "f32", "--raw",
         "-P", '{ node.dont-fallback=true node.dont-reconnect=true node.dont-move=true '
-              'node.name=apfelkern.mic application.name=Apfelkern media.name="Mac microphone" }', "-"
+              'node.name=tuxintosh.mic application.name=Tuxintosh media.name="Mac microphone" }', "-"
     ], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, bufsize=0)
 
 

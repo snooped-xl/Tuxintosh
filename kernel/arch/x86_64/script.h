@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: exec of a script, a text file that starts with "#!".
+// Tuxintosh: exec of a script, a text file that starts with "#!".
 #pragma once
 
 #include <cstddef>
 
-namespace apfelkern {
+namespace tuxintosh {
 // The first line of a script names its interpreter and can name arguments for it:
 // "#!/usr/bin/perl -w". Line is that line of the host file after the "#!".
 struct ScriptLine {
@@ -25,4 +25,4 @@ int read_script_line(const char* host_path, ScriptLine* out);
 // and returns a new list of the same form. Allocation failure releases the whole
 // input list and returns nullptr.
 char** script_argv(char** argv, const ScriptLine& line, const char* script_path);
-}  // namespace apfelkern
+}  // namespace tuxintosh

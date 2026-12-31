@@ -49,7 +49,7 @@ void pop(char* p, size_t* len) {
   p[*len] = 0;
 }
 
-// Apfelkern: the shared folder (path.h). Both paths have no slash at their end.
+// Tuxintosh: the shared folder (path.h). Both paths have no slash at their end.
 constexpr char kLinuxGuest[] = "/Volumes/Linux";
 constexpr size_t kLinuxLen = sizeof kLinuxGuest - 1;
 char g_linux_host[kMax];
@@ -70,7 +70,7 @@ bool to_host(const char* guest, char* host) {
     memcpy(host + g_linux_len, guest + kLinuxLen, n - kLinuxLen + 1);
     return true;
   }
-  if (under(guest, g_share_guest, g_share_guest_len)) {  // Apfelkern
+  if (under(guest, g_share_guest, g_share_guest_len)) {  // Tuxintosh
     if (g_share_host_len + n - g_share_guest_len + 1 > kMax) return false;
     memcpy(host, g_share_host, g_share_host_len);
     memcpy(host + g_share_host_len, guest + g_share_guest_len, n - g_share_guest_len + 1);
@@ -83,7 +83,7 @@ bool to_host(const char* guest, char* host) {
 }
 
 constexpr size_t kSysCacheSlots = 1024;
-// Apfelkern: each process follows hundreds of paths in the same sealed
+// Tuxintosh: each process follows hundreds of paths in the same sealed
 // directories. Retain exact keys, including case and spelling, while storing
 // their common leading bytes once in read-only data. No cached result or
 // writable route storage is shared across processes.
@@ -217,7 +217,7 @@ bool sys_cache_lookup(const char* key, size_t klen, uint64_t h, uint8_t* kind_ou
     } else if (slot.kind == 2) {
       *kind_out = 2;
       if (tlen_out) *tlen_out = slot.tlen;
-      // Apfelkern: the slot lock covers both storage locations.
+      // Tuxintosh: the slot lock covers both storage locations.
       memcpy(target_out, g_sys_text.target(slot.text, klen, slot.tlen + 1), slot.tlen + 1);
       hit = true;
     }
@@ -239,7 +239,7 @@ void sys_cache_insert(const char* key, size_t klen, uint64_t h, uint8_t kind,
   slot.busy.clear(std::memory_order_release);
 }
 
-// Apfelkern: dyld and bundle lookups repeatedly follow the same sealed
+// Tuxintosh: dyld and bundle lookups repeatedly follow the same sealed
 // directories, often through Framework.framework/Resources and Versions/Current.
 // Cache only the resolution of the parent. Walk the final component every time
 // so stat, open, lstat and readlink see its current metadata and error state.
@@ -287,7 +287,7 @@ struct ParentLookup {
     ParentRoute* p = slot;
     slot = nullptr;  // resolving a symlink in the leaf must never update its own parent
     if (!p || olen >= sizeof key || p->busy.test_and_set(std::memory_order_acquire)) return;
-    // Apfelkern: the overwhelmingly common unchanged parent needs one copy.
+    // Tuxintosh: the overwhelmingly common unchanged parent needs one copy.
     p->same = olen == length && !memcmp(key, out, olen);
     g_parent_text.put(p->text, key, length, p->same ? nullptr : out, olen + 1);
     p->key_size = static_cast<uint8_t>(length);
@@ -297,7 +297,7 @@ struct ParentLookup {
   }
 };
 
-// Apfelkern: called only while configuring the root before the guest starts.
+// Tuxintosh: called only while configuring the root before the guest starts.
 void reset_routes() {
   for (SysCacheSlot& slot : g_sys_cache) slot.kind = 0;
   for (ParentRoute& slot : g_parents) slot.key_size = 0;
@@ -314,13 +314,13 @@ void set_root(const char* r_in) {
   memcpy(g_root, r, g_root_len);
   g_root[g_root_len] = 0;
   if (!g_shm[0]) snprintf(g_shm, sizeof g_shm, "%s/../.ikernel-shm", g_root);
-  reset_routes();  // Apfelkern
+  reset_routes();  // Tuxintosh
 }
 
 const char* root() { return g_root; }
 size_t root_len() { return g_root_len; }
 
-// Apfelkern: the shared folder.
+// Tuxintosh: the shared folder.
 bool set_share(const char* host_dir, const char* guest) {
   char host[kMax], at[kMax], in_root[kMax];
   struct stat st;
@@ -351,8 +351,8 @@ bool set_share(const char* host_dir, const char* guest) {
   memcpy(g_share_host, host, host_len + 1);
   g_share_guest_len = strlen(at);
   memcpy(g_share_guest, at, g_share_guest_len + 1);
-  // Apfelkern: a shared mount may hide a previously resolved sealed path.
-  reset_routes();  // Apfelkern
+  // Tuxintosh: a shared mount may hide a previously resolved sealed path.
+  reset_routes();  // Tuxintosh
   return true;
 }
 
@@ -499,13 +499,13 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   if (have_st) *have_st = false;
   // pending: the rest of the path still to walk; out: the resolved guest prefix.
   char pending[kMax], out[kMax], link[kMax], tmp[kMax];
-  // Apfelkern: a null path is EFAULT, as XNU answers it. Xcode calls statfs64 with one.
+  // Tuxintosh: a null path is EFAULT, as XNU answers it. Xcode calls statfs64 with one.
   if (!guest) return darwin::EFAULT_;
   size_t plen = strnlen(guest, kMax);
   if (plen >= kMax) return darwin::ENAMETOOLONG_;
   if (plen == 0) return darwin::ENOENT_;
   memcpy(pending, guest, plen);
-  pending[plen] = 0;  // Apfelkern: terminate our own snapshot even if the caller is changing the name.
+  pending[plen] = 0;  // Tuxintosh: terminate our own snapshot even if the caller is changing the name.
   // "/.nofollow/" (XNU vfs_lookup.c lookup_check_for_resolve_prefix) strips the prefix
   // and sets CN_NOFOLLOW_ANY: any symlink encountered during traversal fails with ELOOP
   // (including the final component when follow_last is true), while calls that do not
@@ -519,7 +519,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     prefixed = true;
   }
   size_t olen;
-  if (pending[0] == '/') {  // Apfelkern: use the same snapshot as the route key.
+  if (pending[0] == '/') {  // Tuxintosh: use the same snapshot as the route key.
     out[0] = '/'; out[1] = 0; olen = 1;
   } else {
     const char* b = base ? base : cwd();
@@ -528,7 +528,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
   }
   int links = 0;
   size_t pos = 0;
-  // Apfelkern: only a walk which proved every directory and link immutable
+  // Tuxintosh: only a walk which proved every directory and link immutable
   // can be reused. Restricted walks always inspect each component themselves.
   ParentLookup parent;
   if (!prefixed && !no_link_anywhere && parent.find(pending, plen, out, olen, links))
@@ -542,11 +542,11 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     bool last = true;
     for (size_t k = end; pending[k]; ++k)
       if (pending[k] != '/') { last = false; break; }
-    if (last && parent.slot) parent.remember(out, olen, links);  // Apfelkern
+    if (last && parent.slot) parent.remember(out, olen, links);  // Tuxintosh
     // "." and ".." are entries of a directory: what they follow has to be one. A file
     // before them is ENOTDIR, as XNU's namei answers, and one that is not there ENOENT.
     if ((n == 1 && pending[pos] == '.') || (n == 2 && pending[pos] == '.' && pending[pos + 1] == '.')) {
-      parent.slot = nullptr;  // Apfelkern: preserve directory checks around . and ..
+      parent.slot = nullptr;  // Tuxintosh: preserve directory checks around . and ..
       if (!to_host(out, tmp)) return darwin::ENAMETOOLONG_;
       struct stat st;
       if (lstat(tmp, &st) != 0) return darwin::err(errno);
@@ -566,7 +566,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     const bool cacheable = !prefixed && !no_link_anywhere && is_cacheable_system_prefix(out, olen) &&
                            darwin::is_macos_sealed_guest_path(out) &&
                            !under(out, g_share_guest, g_share_guest_len);
-    if (!cacheable) parent.slot = nullptr;  // Apfelkern: no mutable ancestor
+    if (!cacheable) parent.slot = nullptr;  // Tuxintosh: no mutable ancestor
     uint64_t ch = 0;
     ssize_t ln = 0;
     if (cacheable) {
@@ -592,7 +592,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     }
     if (leaf_only) break;
     if (!S_ISLNK(st.st_mode)) {
-      if (!S_ISDIR(st.st_mode)) parent.slot = nullptr;  // Apfelkern
+      if (!S_ISDIR(st.st_mode)) parent.slot = nullptr;  // Tuxintosh
       if (cacheable && !last && S_ISDIR(st.st_mode)) sys_cache_insert(out, olen, ch, 1, nullptr, 0);
       if (last && follow_last && st_out && have_st) {
         *st_out = st;
@@ -606,7 +606,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     // XNU's own rule (vfs_lookup.c), and the one main's resolver keeps as well.
     if (prefixed || no_link_anywhere || ++links > 32) return darwin::ELOOP_;
     ln = readlink(tmp, link, sizeof link - 1);
-    if (ln <= 0) { parent.slot = nullptr; continue; }  // Apfelkern
+    if (ln <= 0) { parent.slot = nullptr; continue; }  // Tuxintosh
     link[ln] = 0;
     if (cacheable) sys_cache_insert(out, olen, ch, 2, link, static_cast<size_t>(ln));
     goto do_rewrite;
@@ -616,7 +616,7 @@ static int resolve_impl(const char* guest, bool follow_last, char* host_out, cha
     // New pending = link target + rest of the old pending.
     size_t rest = strlen(pending + pos);
     if (static_cast<size_t>(ln) + rest + 1 >= kMax) return darwin::ENAMETOOLONG_;
-    // Apfelkern: preserve the intermediate expansion limit for every possible leaf.
+    // Tuxintosh: preserve the intermediate expansion limit for every possible leaf.
     if (static_cast<size_t>(ln) >= sizeof parent.key ||
         static_cast<size_t>(ln) + rest + 1 >= kMax - sizeof parent.key) parent.slot = nullptr;
     memmove(pending + ln, pending + pos, rest + 1);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: install an output-only driver in a stopped Intel system.
+// Tuxintosh: install an output-only driver in a stopped Intel system.
 package main
 
 import (
@@ -73,7 +73,7 @@ func intelAudioCmd(args []string) error {
 	f := flag.NewFlagSet("audio", flag.ContinueOnError)
 	root := f.String("root", "", "stopped Intel system")
 	driver := f.String("driver", "", "built ApfelkernAudio.driver bundle")
-	remove := f.Bool("remove", false, "remove the Apfelkern output driver")
+	remove := f.Bool("remove", false, "remove the Tuxintosh output driver")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -140,7 +140,7 @@ func intelAudioCmd(args []string) error {
 	fd := int(dir.Fd())
 	// Publish the whole bundle at once. A successful exchange leaves only
 	// the previously validated driver in the temporary directory.
-	temp, err := os.MkdirTemp(fmt.Sprintf("/proc/self/fd/%d", fd), ".apfelkern-audio-")
+	temp, err := os.MkdirTemp(fmt.Sprintf("/proc/self/fd/%d", fd), ".tuxintosh-audio-")
 	if err != nil {
 		return err
 	}

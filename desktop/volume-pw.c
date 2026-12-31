@@ -19,10 +19,12 @@
 
 #define MAX_APPS 512
 #define MAX_TOKEN 96
+#define SINK_LEN 45
 struct identity {
     char token[MAX_TOKEN+1];
     int pid;
     unsigned long long birth;
+    char sink[SINK_LEN+1];
 };
 struct stream {
     struct spa_list link;
@@ -45,23 +47,43 @@ struct client {
     int peer_pid, app_pid;
     char token[MAX_TOKEN+1];
 };
-// Core Audio applies the Mac gain for playback links to the transient Mac
-// sink. Follow actual graph links (including device moves), not just the
-// initial client target. Never change that output's volume a second time.
+// The manager approves exact names, while PipeWire reports actual links.
+// Keep these lifetimes separate: links may arrive before the app is
+// registered, and a stream can move to another app's active Mac output.
+struct sink {
+    struct spa_list link;
+    uint32_t id;
+    char name[SINK_LEN+1];
+};
 struct route {
     struct spa_list link;
-    uint32_t id,source;
+    uint32_t id, source, destination;
 };
-static const char *sink_name;
-static uint32_t sink_id=PW_ID_ANY;
-static struct spa_list streams, clients, routes;
-static bool via_mac(uint32_t id){
-    struct route *r;
-    spa_list_for_each(r,&routes,link)if(r->source==id)return true;
-    return false;
-}
+static const char *shared_sink;
+static struct spa_list streams, clients, routes, sinks;
 static struct identity apps[MAX_APPS];
 static size_t napps;
+static int route_seq = -1;
+static bool valid_sink(const char *name) {
+    return name && !strncmp(name,"tux.playback.",13) &&
+           strlen(name)==SINK_LEN && strspn(name+13,"0123456789abcdef")==32;
+}
+static bool approved(uint32_t id) {
+    struct sink *sink;
+    spa_list_for_each(sink,&sinks,link) if(sink->id==id) {
+        if(shared_sink && !strcmp(sink->name,shared_sink))return true;
+        for(size_t i=0;i<napps;i++)
+            if(!strcmp(sink->name,apps[i].sink))return true;
+        break;
+    }
+    return false;
+}
+static bool via_mac(uint32_t id) {
+    struct route *r;
+    spa_list_for_each(r,&routes,link)
+        if(r->source==id && approved(r->destination))return true;
+    return false;
+}
 static float gain=1.f;
 static struct pw_main_loop *mainloop;
 static struct pw_loop *loop;
@@ -154,6 +176,9 @@ static void write_gain(struct stream *s,float factor,bool force) {
 }
 static void refresh(struct stream *s) {
     bool want=mine(s) && !via_mac(s->id);
+    // Wait a single graph round trip before enabling host gain during
+    // unlink/relink. Release gain immediately on a new Mac link.
+    if(want && !s->selected && route_seq>=0)return;
     if(want&&!s->selected){
         s->selected=true;
         if(!s->requested){
@@ -225,6 +250,7 @@ static void node_info(void *data,const struct pw_node_info *info){
         !spa_atob(prop(d,"node.virtual")) &&
         !*prop(d,"node.link-group") && !*prop(d,"loopback.name") &&
         !strstr(name,"loopback") && strcmp(binary,"pw-loopback") &&
+        strcmp(binary,"tuxintosh-audio") && strcmp(binary,"tuxintosh") &&
         strcmp(binary,"apfelkern-audio") && strcmp(binary,"apfelkern");
     copy_token(s->token,d);
     s->pid=number(prop(d,"application.process.id"));
@@ -250,22 +276,28 @@ static const struct pw_client_events client_events={
 static void global(void *data,uint32_t id,uint32_t permissions,
                    const char *type,uint32_t version,const struct spa_dict *props){
     if(exiting || !(permissions&PW_PERM_R))return;
-    if(sink_name && !strcmp(type,PW_TYPE_INTERFACE_Link)){
-        if(sink_id==PW_ID_ANY || number(prop(props,"link.input.node"))!=(int)sink_id)return;
+    if(!strcmp(type,PW_TYPE_INTERFACE_Link)){
+        // Only endpoint IDs. No link proxy or access to the audio.
+        int destination=number(prop(props,"link.input.node"));
         int source=number(prop(props,"link.output.node"));
-        if(source<=0)return;
+        if(source<=0 || destination<=0)return;
         struct route *r=calloc(1,sizeof(*r));
         if(!r)return;
-        r->id=id;r->source=(uint32_t)source;
+        r->id=id;r->source=(uint32_t)source;r->destination=(uint32_t)destination;
         spa_list_append(&routes,&r->link);
         struct stream *s;
         spa_list_for_each(s,&streams,link)if(s->id==r->source)refresh(s);
         return;
     }
     if(!strcmp(type,PW_TYPE_INTERFACE_Node)){
-        if(sink_name && !strcmp(prop(props,"node.name"),sink_name) &&
-           !strcmp(prop(props,"media.class"),"Audio/Sink")){
-            sink_id=id;
+        const char *name=prop(props,"node.name");
+        if(valid_sink(name) && !strcmp(prop(props,"media.class"),"Audio/Sink")){
+            struct sink *sink=calloc(1,sizeof(*sink));
+            if(!sink)return;
+            sink->id=id;
+            memcpy(sink->name,name,sizeof(sink->name));
+            spa_list_append(&sinks,&sink->link);
+            if(approved(id))rematch();
             return;
         }
         if(strcmp(prop(props,"media.class"),"Stream/Output/Audio") ||
@@ -290,17 +322,23 @@ static void global(void *data,uint32_t id,uint32_t permissions,
 static void removed(void *data,uint32_t id){
     struct stream *s;
     struct client *c;
-    if(sink_name){
-        struct route *r,*tmp;
-        bool changed=false;
-        spa_list_for_each_safe(r,tmp,&routes,link){
-            if(r->id!=id && id!=sink_id && r->source!=id)continue;
-            spa_list_remove(&r->link);
-            free(r);
-            changed=true;
-        }
-        if(id==sink_id)sink_id=PW_ID_ANY;
-        if(changed)rematch();
+    struct route *r,*tmp;
+    bool changed=false;
+    spa_list_for_each_safe(r,tmp,&routes,link){
+        if(r->id!=id && r->destination!=id && r->source!=id)continue;
+        if(r->source!=id && approved(r->destination))changed=true;
+        spa_list_remove(&r->link);
+        free(r);
+    }
+    struct sink *sink;
+    spa_list_for_each(sink,&sinks,link)if(sink->id==id){
+        spa_list_remove(&sink->link);
+        free(sink);
+        break;
+    }
+    if(changed && !exiting && route_seq<0){
+        route_seq=pw_core_sync(core,PW_ID_CORE,0);
+        if(route_seq<0)rematch();
     }
     spa_list_for_each(s,&streams,link) if(s->id==id){
         spa_hook_remove(&s->hook);spa_list_remove(&s->link);
@@ -324,6 +362,10 @@ static void finish(void *data,int sig){
     pw_loop_update_timer(loop,timer,&ts,NULL,false);
 }
 static void core_done(void *data,uint32_t id,int seq){
+    if(!exiting && id==PW_ID_CORE && route_seq>=0 && route_seq==seq){
+        route_seq=-1;
+        rematch();
+    }
     if(exiting && id==PW_ID_CORE && done_seq==seq)pw_main_loop_quit(mainloop);
 }
 static void core_error(void *data,uint32_t id,int seq,int res,const char *msg){
@@ -344,10 +386,13 @@ static void command(char *line){
         return;
     }
     struct identity a={0};
-    if(sscanf(line,"A %96[0-9a-f] %d %llu",a.token,&a.pid,&a.birth)==3 && a.pid>1){
+    int used=0;
+    if(sscanf(line,"A %96[0-9a-f] %d %llu%n",a.token,&a.pid,&a.birth,&used)==3 && a.pid>1){
+        if(line[used]==' ' && valid_sink(line+used+1))
+            memcpy(a.sink,line+used+1,sizeof(a.sink));
         for(size_t i=0;i<napps;i++)if(!strcmp(a.token,apps[i].token)){apps[i]=a;rematch();return;}
         if(napps<MAX_APPS){apps[napps++]=a;rematch();}
-    }else if(sscanf(line,"R %96[0-9a-f]",a.token)==1){
+    }else if(sscanf(line,"R %96[0-9a-f]%n",a.token,&used)==1 && !line[used]){
         for(size_t i=0;i<napps;i++)if(!strcmp(a.token,apps[i].token)){
             apps[i]=apps[--napps];rematch();return;
         }
@@ -369,10 +414,9 @@ static void input(void *data,int fd,uint32_t mask){
 int main(int argc,char **argv){
     pw_init(&argc,&argv);
     spa_list_init(&streams);spa_list_init(&clients);spa_list_init(&routes);
-    sink_name=getenv("TUX_PLAYBACK_SINK");
-    if(sink_name && (strncmp(sink_name,"tux.playback.",13) ||
-                    strlen(sink_name)!=45 || strspn(sink_name+13,"0123456789abcdef")!=32))
-        sink_name=NULL;
+    spa_list_init(&sinks);
+    shared_sink=getenv("TUX_PLAYBACK_SINK");
+    if(!valid_sink(shared_sink))shared_sink=NULL;
     mainloop=pw_main_loop_new(NULL);
     if(!mainloop)return 1;
     loop=pw_main_loop_get_loop(mainloop);

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern handles scanout through its own display link. This process serves
+// Tuxintosh handles scanout through its own display link. This process serves
 // the accelerator and shared IOSurfaces over a private, local sequenced socket.
 static_assert(sizeof(void*) == 8 && __BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__);
 static_assert(sizeof(Record) == 48 && RGFX_VERSION == 3);
@@ -12,12 +12,12 @@ static int usage(int status) {
   fprintf(status ? stderr : stdout,
           "Usage: gpu-host [-v] [--trace] [--trace-draws] [--trace-pipelines]\n"
           "                [--no-batch] [--no-private-blocks] [--surface-ram MiB] SOCKET\n"
-          "Use a private path or @name for a Linux abstract socket. Default RAM 4096 MiB.\n");
+          "Use a private path or @name for a Linux abstract socket. Default RAM 1024 MiB.\n");
   return status;
 }
 
 int main(int argc, char** argv) {
-  uint64_t surface_ram_mib = 4096;
+  uint64_t surface_ram_mib = 1024;
   int arg = 1;
   for (; arg < argc && argv[arg][0] == '-'; ++arg) {
     const char* flag = argv[arg];

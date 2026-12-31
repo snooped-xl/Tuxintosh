@@ -3,7 +3,10 @@
 # Cross-build only. The SDK headers and linker stubs are read from the local CLT.
 set -eu
 cd "$(dirname "$0")"
-SDKROOT=${SDKROOT:-"$HOME/.local/share/Apfelkern/root/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"}
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}
+system="$data/Tuxintosh/root"
+if [ ! -d "$system" ] && [ -d "$data/Apfelkern/root" ]; then system="$data/Apfelkern/root"; fi
+SDKROOT=${SDKROOT:-"$system/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk"}
 CLANG=${CLANG:-clang}
 LD64=${LD64:-ld64.lld}
 if ! command -v "$LD64" >/dev/null; then
@@ -12,8 +15,8 @@ if ! command -v "$LD64" >/dev/null; then
     done
 fi
 test -r "$SDKROOT/usr/lib/libSystem.tbd" || { echo "Set SDKROOT to a macOS SDK" >&2; exit 1; }
-app="$PWD/Apfelkern Disk Image Opener.app/Contents"
-exe="$app/MacOS/ApfelkernDiskImageOpener"
+app="$PWD/Tuxintosh Disk Image Opener.app/Contents"
+exe="$app/MacOS/TuxintoshDiskImageOpener"
 mkdir -p "$app/MacOS" "$app/Resources" "$PWD/build"
 export TMPDIR="$PWD/build" CLANG_MODULE_CACHE_PATH="$PWD/build/ModuleCache"
 cp Info.plist "$app/Info.plist"

@@ -2,7 +2,7 @@
 
 #include "vm.h"
 #if defined(__x86_64__) && defined(__linux__)
-#include "arch/x86_64/nano_hint.h"  // Apfelkern: sparse nano allocations
+#include "arch/x86_64/nano_hint.h"  // Tuxintosh: sparse nano allocations
 #endif
 
 #include <atomic>
@@ -33,7 +33,7 @@ uint64_t g_alloc_cur = 0;  // next-fit page cursor for kAllocHint
 uint64_t g_heap_cur = 0;   // next-fit page cursor for kHeapRangeLo
 std::atomic<uint64_t> g_used_pages{0};  // total 1-bits in g_bits (includes nesting range)
 
-// Apfelkern: the low page bitmap omits the host-tracked sparse arenas.
+// Tuxintosh: the low page bitmap omits the host-tracked sparse arenas.
 // Count mapped bytes, including no-access reservations but excluding holes.
 // The map is authoritative after a partial unmap, a fixed replacement or
 // an inherited mapping. Never charge these bytes to physical footprint.
@@ -250,7 +250,7 @@ void clear_outside_nesting(uint64_t lo, uint64_t hi) {
 
 }  // namespace
 
-// Apfelkern: a child may release its inherited GPU window before exec resets
+// Tuxintosh: a child may release its inherited GPU window before exec resets
 // the VM. Take the page map between updates. Both copies of the private guard
 // release their own flag, including on a failed fork in the parent.
 pid_t fork_with_map_lock() {
@@ -270,10 +270,10 @@ void reserve_all() {
 
 void reset() {
   memobj::reset_local();
-  sparse_changed();  // Apfelkern: exec removes host-tracked mappings.
+  sparse_changed();  // Tuxintosh: exec removes host-tracked mappings.
 #ifdef __x86_64__
-  munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern
-  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
+  munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Tuxintosh
+  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Tuxintosh: the large reservations
 #endif
   mmap(reinterpret_cast<void*>(kGuestLo), kGuestHi - kGuestLo, PROT_NONE,
        MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED, -1, 0);
@@ -287,11 +287,11 @@ void reset() {
 
 void reset_keeping(const Range* kept, int nkept) {
   memobj::reset_local();
-  sparse_changed();  // Apfelkern
+  sparse_changed();  // Tuxintosh
 #ifdef __x86_64__
-  munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Apfelkern: the nano allocator's regions
-  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Apfelkern: the large reservations
-  // Apfelkern: the kept ranges of the shared cache are in the high range, which the page map
+  munmap(reinterpret_cast<void*>(kNanoLo), kNanoHi - kNanoLo);  // Tuxintosh: the nano allocator's regions
+  munmap(reinterpret_cast<void*>(kBigLo), kBigHi - kBigLo);     // Tuxintosh: the large reservations
+  // Tuxintosh: the kept ranges of the shared cache are in the high range, which the page map
   // does not cover and which nothing but the cache and the commpage is mapped in. They stay
   // as they are, and the low range is emptied whole.
   while (nkept > 0 && kept[nkept - 1].lo >= kGuestHi) --nkept;
@@ -337,7 +337,7 @@ void note_ro_cache_write(uint64_t addr, uint64_t len) {
 bool ro_cache_dirty() { return g_ro_dirty.load(std::memory_order_relaxed); }
 void clear_ro_cache_dirty() { g_ro_dirty.store(false, std::memory_order_relaxed); }
 
-// Apfelkern: the bitmap covers the allocator's range. On x86_64 the guest has a second range
+// Tuxintosh: the bitmap covers the allocator's range. On x86_64 the guest has a second range
 // (the shared region's, vm.h), whose addresses are fixed and never allocated.
 static bool in_alloc_range(uint64_t addr, uint64_t len) {
   return addr >= kGuestLo && addr <= kGuestHi && len <= kGuestHi - addr;
@@ -345,9 +345,9 @@ static bool in_alloc_range(uint64_t addr, uint64_t len) {
 
 void mark(uint64_t addr, uint64_t len, bool v) {
 #ifdef __x86_64__
-  if (in_host_tracked(addr, len)) { sparse_changed(); return; }  // Apfelkern
+  if (in_host_tracked(addr, len)) { sparse_changed(); return; }  // Tuxintosh
 #endif
-  if (!in_alloc_range(addr, len)) return;  // Apfelkern
+  if (!in_alloc_range(addr, len)) return;  // Tuxintosh
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   set_range(p, n, v);
@@ -358,13 +358,13 @@ void mark(uint64_t addr, uint64_t len, bool v) {
 }
 
 bool is_free(uint64_t addr, uint64_t len) {
-  if (!range_in_guest(addr, len) || !in_alloc_range(addr, len)) return false;  // Apfelkern: second test
+  if (!range_in_guest(addr, len) || !in_alloc_range(addr, len)) return false;  // Tuxintosh: second test
   Guard g;
   uint64_t p = (addr - kGuestLo) / kPage, n = round_up(len) / kPage;
   return n == 0 || first_used_in_range(p, n) == UINT64_MAX;
 }
 
-// Apfelkern: is_free and mark in one step, under the lock. With the two calls apart, a
+// Tuxintosh: is_free and mark in one step, under the lock. With the two calls apart, a
 // thread that allocated between them got the same pages: libmalloc of SWBBuildService grew a
 // block in place with a fixed vm_map while another thread allocated, both owned the pages,
 // and the release of the grown block took the other thread's memory away.
@@ -460,8 +460,8 @@ void release(uint64_t addr, uint64_t len) {
   note_ro_cache_write(addr, len);
   ILOG(kVm, "release %#llx+%#llx", (unsigned long long)addr, (unsigned long long)len);
 #ifdef __x86_64__
-  if (in_host_tracked(addr, len)) {  // Apfelkern: not reserved, so given back to the host
-    if (!munmap(reinterpret_cast<void*>(addr), len)) sparse_changed();  // Apfelkern
+  if (in_host_tracked(addr, len)) {  // Tuxintosh: not reserved, so given back to the host
+    if (!munmap(reinterpret_cast<void*>(addr), len)) sparse_changed();  // Tuxintosh
     return;
   }
 #endif
@@ -493,7 +493,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
   if (flags & 1) {  // VM_FLAGS_ANYWHERE
     bool heap = is_heap_tag(flags >> 24);
 #ifdef __x86_64__
-    // Apfelkern: XNU for x86_64 has one range for all allocations. A process of the iOS
+    // Tuxintosh: XNU for x86_64 has one range for all allocations. A process of the iOS
     // simulator maps several hundred libraries one by one (it has no shared cache) and
     // needs more than the 12 GiB below kDefaultRangeEnd. So an allocation that finds no
     // place in its range takes one in the rest of the low range.
@@ -533,21 +533,21 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
     return 1;  // KERN_INVALID_ADDRESS
 #ifdef __x86_64__
   } else if (in_host_tracked(addr, len)) {
-    // Apfelkern: a region of the nano allocator, at the address it names (vm.h), or a place
+    // Tuxintosh: a region of the nano allocator, at the address it names (vm.h), or a place
     // in the range for large reservations. The host
     // kernel refuses a place that is taken, unless the caller asks to overwrite.
     const int fixed = (flags & 0x4000) ? MAP_FIXED : MAP_FIXED_NOREPLACE;
     void* at = reinterpret_cast<void*>(addr);
-    // Apfelkern: use the actual host flags and advise only after exact placement.
+    // Tuxintosh: use the actual host flags and advise only after exact placement.
     const int map_flags = MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | fixed;
     if (mmap(at, len, prot, map_flags, -1, 0) != at) return 3;
 #ifdef __linux__
     nano_hint::mapped(at, len, prot, map_flags);
 #endif
-    // Apfelkern: retire any snapshot hint covered by a successful
+    // Tuxintosh: retire any snapshot hint covered by a successful
     // overwrite. A rejected fixed-address request must keep the old hint.
     if (flags & 0x4000) memobj::on_unmap(addr, len);
-    sparse_changed();  // Apfelkern: fixed sparse mapping or replacement
+    sparse_changed();  // Tuxintosh: fixed sparse mapping or replacement
     *addr_io = addr;
     ILOG(kVm, "vm_map nano %#llx+%#llx flags %#x prot %d", (unsigned long long)addr, (unsigned long long)len,
          flags, prot);
@@ -555,13 +555,13 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 #endif
   } else if (!range_in_guest(addr, len)) {
     return 3;  // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-  } else if (!(flags & 0x4000) && !claim(addr, len)) {  // Apfelkern: claim, not is_free
+  } else if (!(flags & 0x4000) && !claim(addr, len)) {  // Tuxintosh: claim, not is_free
     return 3;
   }
   if (!(flags & 1)) note_ro_cache_write(addr, len);
   memobj::on_unmap(addr, len);
   if (mmap(reinterpret_cast<void*>(addr), len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
-    if (!(flags & 0x4000)) mark(addr, len, false);  // Apfelkern: the claim of a fixed map
+    if (!(flags & 0x4000)) mark(addr, len, false);  // Tuxintosh: the claim of a fixed map
     return 3;
   }
   mark(addr, len, true);
@@ -572,7 +572,7 @@ int map_anon(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, in
 }
 
 #ifdef __x86_64__
-// Apfelkern: see vm.h. The host kernel is the allocator of this range: a mapping with
+// Tuxintosh: see vm.h. The host kernel is the allocator of this range: a mapping with
 // MAP_FIXED_NOREPLACE succeeds only at a free place.
 uint64_t reserve_big(uint64_t hint, uint64_t len, uint64_t align) {
   return map_big(hint, len, align, PROT_NONE);
@@ -585,7 +585,7 @@ static uint64_t map_big(uint64_t hint, uint64_t len, uint64_t align, int prot) {
   auto claim = [len, prot](uint64_t at) {
     void* want = reinterpret_cast<void*>(at);
     void* got = mmap(want, len, prot, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
-    if (got == want) { sparse_changed(); return true; }  // Apfelkern
+    if (got == want) { sparse_changed(); return true; }  // Tuxintosh
     if (got != MAP_FAILED) munmap(got, len);
     return false;
   };

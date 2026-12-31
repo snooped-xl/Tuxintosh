@@ -21,7 +21,7 @@ launcher=runpy.run_path(str(source))
 libc=ctypes.CDLL(None)
 def policy():return libc.prctl(42,0,0,0,0)
 old=policy()
-for name in ('TUX_GPU_DEFAULT_PAGES','APFELKERN_DEFAULT_PAGES'):
+for name in ('TUX_GPU_DEFAULT_PAGES','TUXINTOSH_DEFAULT_PAGES','APFELKERN_DEFAULT_PAGES'):
     os.environ.pop(name,None)
 with launcher['gpu_page_policy']():
     assert policy()==(old or 1)
@@ -54,7 +54,7 @@ with tempfile.TemporaryDirectory() as tmp:
         output=d/'build'
         (output/'metal').mkdir(parents=True)
         (d/'proc').mkdir()
-        for item in ['runtime/bin/apfelkern','runtime/kernel/ikernel']:
+        for item in ['runtime/bin/tuxintosh','runtime/kernel/ikernel']:
             (output/item).parent.mkdir(parents=True)
             shutil.copy2(base/'test',output/item)
         launch=d/'scripts/tuxintosh-launch'
@@ -73,10 +73,10 @@ sys.exit(run())'''
         env=dict(FIXTURE=str(d),PATH='/usr/bin:/bin',HOME=str(d),XDG_STATE_HOME=str(d/'state'))
         if case=='marked':env['PRE_MARKER']='1'
         outer=subprocess.Popen(args,env=env,cwd=d,start_new_session=True)
-        lock=d/'state/apfelkern-metal/desktop.lock'
+        lock=d/'state/tuxintosh-metal/desktop.lock'
         try:
             wait(lambda:(d/'guest').exists())
-            wait(lambda: (d/'state/apfelkern-metal/boot').stat().st_mode & 0o777==0o700)
+            wait(lambda: (d/'state/tuxintosh-metal/boot').stat().st_mode & 0o777==0o700)
             qt=int((d/'qt').read_text());guest=int((d/'guest').read_text())
             assert busy(lock)
             if case=='close':
@@ -86,15 +86,15 @@ sys.exit(run())'''
             if case in ('term','marked'):outer.terminate()
             if case in ('kill','both'):outer.kill()
             if case=='replaced':
-                (d/'state/apfelkern-metal/boot').rename(d/'state/apfelkern-metal/old')
-                (d/'state/apfelkern-metal/boot').mkdir(mode=0o700)
+                (d/'state/tuxintosh-metal/boot').rename(d/'state/tuxintosh-metal/old')
+                (d/'state/tuxintosh-metal/boot').mkdir(mode=0o700)
             if case in ('qt','both','replaced'):os.kill(qt,signal.SIGKILL)
             if case=='replaced':
                 assert outer.wait(timeout=3)!=0
-                assert not (d/'state/apfelkern-metal/boot/host-halt').exists()
+                assert not (d/'state/tuxintosh-metal/boot/host-halt').exists()
                 os.kill(guest,signal.SIGTERM)
             else:
-                wait(lambda:(d/'state/apfelkern-metal/boot/host-halt').exists())
+                wait(lambda:(d/'state/tuxintosh-metal/boot/host-halt').exists())
                 assert busy(lock)
                 wait(lambda:(d/'halted').exists())
                 wait(lambda:not busy(lock))

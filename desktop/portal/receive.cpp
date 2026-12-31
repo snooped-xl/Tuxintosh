@@ -14,30 +14,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <cstdint>
-#include <unordered_map>
-#include <vector>
 #include <utility>
-namespace {
-std::mutex poolLock;
-std::unordered_map<uint32_t, std::vector<int>> sockPool;
-int acquire_socket(uint32_t app) {
-    std::lock_guard guard(poolLock);
-    auto it = sockPool.find(app);
-    if (it != sockPool.end() && !it->second.empty()) {
-        int fd = it->second.back();
-        it->second.pop_back();
-        return fd;
-    }
-    return -1;
-}
-void portal_return_socket(uint32_t app, int fd) {
-    if (fd < 0) return;
-    std::lock_guard guard(poolLock);
-    auto& list = sockPool[app];
-    if (list.size() < 4) list.push_back(fd);
-    else close(fd);
-}
-}
 #include "layer/completion.hpp"
 #include "layer/direct.hpp"
 namespace {
@@ -45,10 +22,11 @@ struct File {
     int fd=-1;
     ~File(){if(fd>=0) close(fd);}
 };
-bool connect_portal(unsigned app, File& sock) {
+bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response& out, File& fd, File& sock,bool raw) {
+    if(sock.fd<0){
     char built[sizeof(sockaddr_un::sun_path)]{};
     const char *path=nullptr;
-    const char *dir=getenv("APFELKERN_PORTAL_DIR");
+    const char *dir=getenv("TUXINTOSH_PORTAL_DIR");
     if(dir && *dir) {
         struct stat st{};
         if(lstat(dir,&st) || !S_ISDIR(st.st_mode) || st.st_uid!=getuid() || (st.st_mode&077)) return false;
@@ -56,7 +34,7 @@ bool connect_portal(unsigned app, File& sock) {
         if(n<=0 || n>=(int)sizeof built) return false;
         path=built;
     } else if(app==1 || app==2) {
-        path=getenv(app==1?"APFELKERN_PORTAL_1":"APFELKERN_PORTAL_2");
+        path=getenv(app==1?"TUXINTOSH_PORTAL_1":"TUXINTOSH_PORTAL_2");
     }
     sockaddr_un addr{};
     if(!path || !*path || strlen(path)>=sizeof(addr.sun_path)) return false;
@@ -70,49 +48,27 @@ bool connect_portal(unsigned app, File& sock) {
     if(connect(sock.fd,(sockaddr*)&addr,sizeof(addr)))return false;
     ucred peer{}; socklen_t len=sizeof(peer);
     if(getsockopt(sock.fd,SOL_SOCKET,SO_PEERCRED,&peer,&len)||peer.uid!=getuid())return false;
-    return true;
-}
-bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response& out, File& fd, File& sock,bool raw) {
-    for(int attempt=0; attempt<2; ++attempt){
-        bool pooled=false;
-        if(sock.fd<0){
-            if(attempt==0){
-                sock.fd=acquire_socket(app);
-                pooled=(sock.fd>=0);
-            }
-            if(sock.fd<0 && !connect_portal(app,sock))return false;
-        }
-        Request query{{'G','E','T','2'},session,id,seq};
-        if(raw)memcpy(query.tag,"RAW2",4);
-        if(send(sock.fd,&query,sizeof(query),MSG_NOSIGNAL)!=sizeof(query)){
-            close(sock.fd);sock.fd=-1;
-            if(pooled)continue;
-            return false;
-        }
-        alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
-        iovec io{&out,sizeof(out)};
-        msghdr msg{}; msg.msg_control=control;msg.msg_controllen=sizeof(control);
-        msg.msg_iov=&io;msg.msg_iovlen=1;
-        auto n=recvmsg(sock.fd,&msg,MSG_CMSG_CLOEXEC);
-        int count=0;
-        for(cmsghdr *c=CMSG_FIRSTHDR(&msg);c;c=CMSG_NXTHDR(&msg,c)){
-            if(c->cmsg_level!=SOL_SOCKET || c->cmsg_type!=SCM_RIGHTS)continue;
-            auto handles=(c->cmsg_len-CMSG_LEN(0))/sizeof(int);
-            for(size_t i=0;i<handles;++i){
-                int value=-1;
-                memcpy(&value,CMSG_DATA(c)+i*sizeof(int),sizeof(int));
-                if(count++==0)fd.fd=value;
-                else close(value);
-            }
-        }
-        if(n<=0 && pooled){
-            if(fd.fd>=0){close(fd.fd);fd.fd=-1;}
-            close(sock.fd);sock.fd=-1;
-            continue;
-        }
-        return count==1 && fd.fd>=0 && n==sizeof(out) && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) && (!memcmp(out.tag,"GPU2",4) || (raw && !memcmp(out.tag,"RAW2",4))) && out.session==session && out.id==id && out.seq==seq;
     }
-    return false;
+    Request query{{'G','E','T','2'},session,id,seq};
+    if(raw)memcpy(query.tag,"RAW2",4);
+    if(send(sock.fd,&query,sizeof(query),MSG_NOSIGNAL)!=sizeof(query))return false;
+    alignas(cmsghdr) unsigned char control[CMSG_SPACE(sizeof(int))]{};
+    iovec io{&out,sizeof(out)};
+    msghdr msg{}; msg.msg_control=control;msg.msg_controllen=sizeof(control);
+    msg.msg_iov=&io;msg.msg_iovlen=1;
+    auto n=recvmsg(sock.fd,&msg,MSG_CMSG_CLOEXEC);
+    int count=0;
+    for(cmsghdr *c=CMSG_FIRSTHDR(&msg);c;c=CMSG_NXTHDR(&msg,c)){
+        if(c->cmsg_level!=SOL_SOCKET || c->cmsg_type!=SCM_RIGHTS)continue;
+        auto handles=(c->cmsg_len-CMSG_LEN(0))/sizeof(int);
+        for(size_t i=0;i<handles;++i){
+            int value=-1;
+            memcpy(&value,CMSG_DATA(c)+i*sizeof(int),sizeof(int));
+            if(count++==0)fd.fd=value;
+            else close(value);
+        }
+    }
+    return count==1 && fd.fd>=0 && n==sizeof(out) && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) && (!memcmp(out.tag,"GPU2",4) || (raw && !memcmp(out.tag,"RAW2",4))) && out.session==session && out.id==id && out.seq==seq;
 }
 std::atomic<unsigned> failures{0},transfers{0},directs{0};
 }
@@ -124,14 +80,13 @@ extern "C" void portal_copy(VkDevice d,VkPhysicalDevice,PFN_vkGetInstanceProcAdd
     File fd,channel;
     bool found=request(app,session,id,seq,frame,fd,channel,direct);
     if(found && !memcmp(frame.tag,"RAW2",4) && frame.w==w && frame.h==h){
-        if(directCopy(d,gdp,cmd,dest,layout,family,app,frame,fd.fd,channel.fd)){
+        if(directCopy(d,gdp,cmd,dest,layout,family,frame,fd.fd,channel.fd)){
             if(++directs<=3)fprintf(stderr,"portal-transfer: single-copy DMA-BUF app=%u surface=%u seq=%u\n",app,id,seq);
             return;
         }
         if(fd.fd>=0){close(fd.fd);fd.fd=-1;}
         found=request(app,session,id,seq,frame,fd,channel,false);
     }
-    if(found && channel.fd>=0) portal_return_socket(app, std::exchange(channel.fd, -1));
     if(!found||frame.w!=w||frame.h!=h||frame.hi||frame.type>=32||frame.lo<w*h*4||frame.lo>128u*1024*1024){
         auto n=++failures;
         if(n<=8 || n%120==0)

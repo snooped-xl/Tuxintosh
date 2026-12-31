@@ -86,15 +86,67 @@ class Overlay(unittest.TestCase):
         config = self.root / "ctkd-mode"
         with mock.patch.object(m, "__file__", str(self.root / "cloud_start.py")), mock.patch.dict(os.environ):
             os.environ.pop("TUX_CTK_MODE", None)
-            self.assertFalse(m._system_ctkd_enabled())
+            self.assertEqual(m._ctkd_mode(), "normal")
             config.write_bytes(b"system\n")
             config.chmod(0o644)
-            self.assertTrue(m._system_ctkd_enabled())
+            self.assertEqual(m._ctkd_mode(), "system")
+            config.write_bytes(b"unavailable\n")
+            self.assertEqual(m._ctkd_mode(), "unavailable")
             os.environ["TUX_CTK_MODE"] = "normal"
-            self.assertFalse(m._system_ctkd_enabled())
+            self.assertEqual(m._ctkd_mode(), "normal")
             del os.environ["TUX_CTK_MODE"]
             config.write_bytes(b"unexpected\n")
-            self.assertFalse(m._system_ctkd_enabled())
+            self.assertEqual(m._ctkd_mode(), "normal")
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="unavailable")
+    def test_unsupported_token_endpoint_only(self):
+        agent = self.token_fixture()
+        daemon = self.lib / "LaunchDaemons/com.apple.ctkd.plist"
+        original = m._read(agent, m._CTK_PINS[0])[3]
+        stamp = m._read(daemon, m._CTK_DAEMON)[3]
+        events = plistlib.loads(m._prepare(self.lib)[1][m._CACHE])
+        job = events["LaunchDaemons"][m._CTK_PATH]
+        self.assertTrue(job["MachServices"].pop(m._TOKEN_CLIENT))
+        self.assertEqual(set(job["MachServices"]), {"com.apple.ctkd.slot-client", "com.apple.ctkd.slot-registry"})
+        with m.selected_events(self.root) as active:
+            self.assertTrue(active)
+            m._read(agent, m._CTK_PINS[1])
+            data = m._read(self.lib / m._CACHE, m._NO_TOKEN_CACHE)[0]
+            self.assertEqual(plistlib.loads(data), events)
+            self.assertEqual(plistlib.loads(m._read(daemon, m._CTK_DAEMON_PINS[1])[0]), job)
+        self.assertEqual(stamp, m._read(daemon, m._CTK_DAEMON)[3])
+        self.assertEqual(original, m._read(agent, m._CTK_PINS[0])[3])
+        self.restored()
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="normal")
+    def test_interrupted_unavailable_cache_restores_in_normal_mode(self):
+        agent = self.token_fixture()
+        current, new = m._prepare(self.lib)
+        cache = self.lib / m._CACHE
+        pins = (m._PINS[m._CACHE][0], m._NO_TOKEN_CACHE)
+        daemon = self.lib / m._CTK_JOB
+        before = m._read(daemon, m._CTK_DAEMON)
+        output, job = m._without_token_client(new[m._CACHE], before[0])
+        m._stage(cache, pins, current[m._CACHE], output)
+        m._stage(daemon, m._CTK_DAEMON_PINS, before, job)
+        with m.selected_events(self.root) as active:
+            self.assertTrue(active)
+            m._read(cache, m._PINS[m._CACHE][1])
+            m._read(agent, m._CTK_PINS[0])
+            self.assertEqual(before[3], m._read(daemon, m._CTK_DAEMON)[3])
+        self.restored()
+
+    @mock.patch.dict(os.environ, TUX_CTK_MODE="unavailable")
+    def test_unknown_daemon_leaves_registration_unchanged(self):
+        agent = self.token_fixture()
+        daemon = self.lib / "LaunchDaemons/com.apple.ctkd.plist"
+        daemon.chmod(0o600)
+        daemon.write_bytes(b"other firmware")
+        with m.selected_events(self.root) as active:
+            self.assertTrue(active)
+            m._read(self.lib / m._CACHE, m._PINS[m._CACHE][1])
+            m._read(agent, m._CTK_PINS[0])
+        self.restored()
 
     @mock.patch.dict(os.environ, TUX_CTK_MODE="system")
     def test_unknown_token_agent_is_untouched(self):

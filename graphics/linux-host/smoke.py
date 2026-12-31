@@ -53,7 +53,8 @@ def exercise(address, surfaces):
         _, _, device, _ = exchange(plain, 1)
         magic, wire, size, features, taken, ext, info_size, video_size, _ = RECORD.unpack_from(device)
         assert (magic,wire) == (0x56444749, 3) and size > 4 << 20
-        assert size & (size - 1) == 0 and (features & taken) == taken
+        assert 1 << 30 <= size <= 32 << 30 and size % (1 << 20) == 0
+        assert (features & taken) == taken
         assert len(device) == RECORD.size + info_size + video_size
         info = device[RECORD.size:RECORD.size+info_size]
         version, name_len = struct.unpack_from('<II', info)
@@ -101,7 +102,11 @@ def exercise(address, surfaces):
             qid, bid, cbid = ctx[1]+8, ctx[1]+9, ctx[1]+10
             # A real GPU blit into a second region block. Check the returned bytes
             # independently of the driver's status or advertised feature bits.
-            _, (dest,), _, _ = exchange(sock, 4, 65536, 65536, selector=0x101, outputs=1)
+            # High-end grants exercise the full 64-bit path on larger devices.
+            grant, (dest,), _, _ = exchange(sock, 4, 1 << 20, 65536, selector=0x101, outputs=1)
+            assert grant[6] == dest and grant[7] == 1 << 20 and dest + grant[7] <= size
+            if size >= 5 << 30:
+                assert dest >= 1 << 32
             backing = stack.enter_context(mmap.mmap(region_fd, 65536, offset=dest))
             backing[:4096] = bytes(4096)
             buffer = struct.pack('<IIQQQQQII', 517, 56, 0, bid, 0, dest, 65536, 0, 0)

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: Intel AppleSystemInfo has neither a PC family nor an AMD CPU
+// Tuxintosh: Intel AppleSystemInfo has neither a PC family nor an AMD CPU
 // entry. Only the About extension can read this optional display resource.
 // Keep the original bundle sealed, including its normal write protections.
 #include <cstdio>
@@ -11,7 +11,7 @@
 #include <unistd.h>
 #include "path.h"
 
-namespace apfelkern::about {
+namespace tuxintosh::about {
 inline constexpr char program[] =
     "/System/Library/ExtensionKit/Extensions/AboutExtension.appex/Contents/MacOS/AboutExtension";
 inline constexpr char resource[] =
@@ -29,7 +29,7 @@ inline int table(const char* exe, const char* host, int flags, struct stat* disp
   const char* leaf = strrchr(dir, '/');
   if (!leaf || strcmp(leaf, "/.ikernel-shm")) return -1;
   char name[path::kMax];
-  int n = snprintf(name, sizeof name, "%.*s/apfelkern-about.loctable", int(leaf - dir), dir);
+  int n = snprintf(name, sizeof name, "%.*s/tuxintosh-about.loctable", int(leaf - dir), dir);
   if (n < 0 || n >= static_cast<int>(sizeof name)) return -1;
   int fd = open(name, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC);
   if (fd < 0) return -1;
@@ -44,4 +44,4 @@ inline int table(const char* exe, const char* host, int flags, struct stat* disp
   if (display) display->st_size = st.st_size;
   return fd;
 }
-}  // namespace apfelkern::about
+}  // namespace tuxintosh::about

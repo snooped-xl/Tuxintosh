@@ -54,7 +54,7 @@ int resolve(const char* guest, bool follow_last, char* host_out, char* guest_out
 int resolve_stat(const char* guest, bool follow_last, char* host_out, struct stat* st_out,
                  bool* have_st, const char* base_guest = nullptr);
 
-// Apfelkern: the shared folder. One folder of the host is a folder of the guest, as a
+// Tuxintosh: the shared folder. One folder of the host is a folder of the guest, as a
 // mounted volume is: the guest path `guest` and all below it name `host_dir` and what is
 // in it. resolve walks the links of the folder as guest paths, so a link in it does not
 // lead to another place of the host. Returns false, with the reason in the log, if the

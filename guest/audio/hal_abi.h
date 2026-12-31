@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: x86_64 Darwin ABI for just this HAL plug-in. Names, sizes and
+// Tuxintosh: x86_64 Darwin ABI for just this HAL plug-in. Names, sizes and
 // values from the public CoreAudio AudioHardware, AudioServerPlugIn and
 // CoreAudioTypes interfaces, CoreFoundation CFPlugInCOM, Darwin fcntl, socket,
 // mach_time and pthread. Selector values cross-checked against the public

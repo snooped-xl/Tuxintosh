@@ -734,8 +734,6 @@ var macDisabledDaemons = map[string]bool{
 	"com.apple.wifid":                         true,
 	"com.apple.wifiFirmwareLoader":            true,
 	"com.apple.bluetoothd":                    true,
-	"com.apple.audiomxd":                      true,
-	"com.apple.AirPlayXPCHelper":              true,
 	"com.apple.CommCenter":                    true,
 	"com.apple.locationd":                     true,
 	"com.apple.cloudd":                        true,
@@ -793,6 +791,7 @@ var macCoreAgents = map[string]bool{
 	"com.apple.controlcenter.PreloginSystemBannerRenderer":   true,
 	"com.apple.notificationcenterui":                         true,
 	"com.apple.notificationcenterui.agent":                   true,
+	"com.apple.chronod":                                      true, // WidgetKit gallery previews and desktop timelines
 	"com.apple.UserEventAgent-Aqua":                          true,
 	"com.apple.UserEventAgent-LoginWindow":                   true,
 	"com.apple.cfprefsd.xpc.agent":                           true,
@@ -858,7 +857,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.AppSSOAgent":                                 true,
 	"com.apple.CoreLocationAgent":                           true,
 	"com.apple.AirPlayUIAgent":                              true,
-	"com.apple.chronod":                                     true,
 	"com.apple.rapportd":                                    true,
 	"com.apple.audioaccessoryd":                             true,
 	"com.apple.routined":                                    true,
@@ -896,8 +894,6 @@ var macDisabledAgents = map[string]bool{
 	"com.apple.appleseed.seedusaged.postinstall":            true,
 	"com.apple.StatusKitAgent":                              true,
 	"com.apple.PowerUIAgent":                                true,
-	"com.apple.btsa":                                        true,
-	"com.apple.bluetoothUIServer":                           true,
 }
 
 func macJobProgram(job map[string]any) string {
@@ -1238,6 +1234,34 @@ func sealMacSystemFiles(root string) error {
 	return nil
 }
 
+const macAppsPath = "System/Applications/Apps.app"
+
+// Apps is Tahoe's Spotlight launcher. Leave the old Dock defaults alone on
+// images without Apple's launcher, including partial installations.
+func hasMacAppsLauncher(root string) bool {
+	system, err := os.OpenRoot(root)
+	if err != nil {
+		return false
+	}
+	defer system.Close()
+	const contents = macAppsPath + "/Contents/"
+	exe, err := system.Stat(contents + "MacOS/Apps")
+	if err != nil || !exe.Mode().IsRegular() || exe.Size() == 0 || exe.Mode()&0o111 == 0 {
+		return false
+	}
+	meta, err := system.Stat(contents + "Info.plist")
+	if err != nil || !meta.Mode().IsRegular() || meta.Size() > 1<<20 {
+		return false
+	}
+	raw, err := system.ReadFile(contents + "Info.plist")
+	if err != nil {
+		return false
+	}
+	var app struct{ CFBundleIdentifier, CFBundleExecutable string }
+	_, err = plist.Unmarshal(raw, &app)
+	return err == nil && app.CFBundleIdentifier == "com.apple.apps.launcher" && app.CFBundleExecutable == "Apps"
+}
+
 // prepareMacOSData initializes a macOS root extracted from an IPSW so it boots directly to the
 // macOS LoginWindow and Aqua desktop for user "darwin" (password "darwin").
 func prepareMacOSData(root string) error {
@@ -1432,6 +1456,9 @@ func prepareMacOSData(root string) error {
 		{"Calculator", "file:///System/Applications/Calculator.app"},
 		{"Activity Monitor", "file:///System/Applications/Utilities/Activity%20Monitor.app"},
 		{"System Settings", "file:///System/Applications/System%20Settings.app"},
+	}
+	if hasMacAppsLauncher(root) {
+		dockApps = append(dockApps, [2]string{"Apps", "file:///" + macAppsPath})
 	}
 	tiles := make([]any, 0, len(dockApps))
 	for i, a := range dockApps {

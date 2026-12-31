@@ -6,7 +6,7 @@
 
 namespace idroid::memobj {
 
-// Apfelkern: Linux maps can be streamed. Preserve independent per-thread
+// Tuxintosh: Linux maps can be streamed. Preserve independent per-thread
 // buffers for nested callers and each parser's existing line/overlap limits.
 inline constexpr size_t kMapsBlock = 4u << 10;
 

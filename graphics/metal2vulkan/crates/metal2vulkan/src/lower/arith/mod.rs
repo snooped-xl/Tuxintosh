@@ -58,7 +58,8 @@
 //!
 //! A NaN result's bits are the device's ([`nan`]): where Metal answers one (its canonical
 //! `0x7FC00000` or `0x7E00`, or a NaN that carries an operand's sign or bits), the module records
-//! `PrecisionNote::NativeNanEncoding`.
+//! `PrecisionNote::NativeNanEncoding`. Direct widening of a `half` vertex input to `float`
+//! uses Metal's canonical NaN without changing the attribute itself.
 
 pub mod aggregate;
 pub mod chunk;
@@ -207,6 +208,8 @@ pub enum ArithStrategy {
         from: Form,
         to: Form,
     },
+    /// `fpext` or `air.convert` of a `half` vertex input. The destination is `float`.
+    WidenVertexHalf(Form),
     Bitcast {
         plan: BitcastPlan,
         from: Form,
@@ -417,6 +420,7 @@ impl FamilyStrategy for ArithStrategy {
             S::FastDivide { .. } => FAST_DIVIDE,
             S::NativeDivide { .. } => divide::NATIVE,
             S::Cast { .. } => "arith.cast",
+            S::WidenVertexHalf(_) => "arith.convert",
             S::Bitcast {
                 plan: BitcastPlan::Packed { .. },
                 ..
@@ -530,6 +534,9 @@ impl FamilyStrategy for ArithStrategy {
             // The bits' two conversions, the operation, and the mask's and its types' share.
             S::FNeg { .. } | S::Select => 8,
             S::Cast { from, to, .. } => 64 + conversion_words(*from, *to),
+            // At most a bitcast, mask, comparison and select, three splat
+            // constants and the unsigned and Boolean types.
+            S::WidenVertexHalf(_) => 80,
             S::Bitcast {
                 plan: BitcastPlan::Packed { .. } | BitcastPlan::Words { .. } | BitcastPlan::Lanes,
                 from,
@@ -1464,6 +1471,19 @@ fn select_in(
     })
 }
 
+/// A `half` is held in a 32-bit lane, so the usual widening emits no operation.
+/// Metal's vertex fetch preserves a half's own bits on a direct store, but its
+/// explicit widening answers the positive quiet NaN for either sign and every
+/// payload (the `vertex-format-half4` recording). Fix only that use of the input.
+fn widens_vertex_half(cx: &SelectCx<'_>, v: Value, from: Form, to: Form) -> bool {
+    from.float_fmt() == Some(FloatFmt::Half)
+        && to.float_fmt() == Some(FloatFmt::F32)
+        && matches!(
+            cx.param(v).map(|p| &p.role),
+            Some(crate::air::abi::ParamRole::VertexInput { .. })
+        )
+}
+
 /// Select the cast `op` of `v`, instruction `inst`; with `chunk`, for one chunk (as
 /// [`select_in`]).
 fn select_cast(
@@ -1480,6 +1500,9 @@ fn select_cast(
         CastOp::ZExt => CastKind::ZExt,
         CastOp::SExt => CastKind::SExt,
         CastOp::FPTrunc | CastOp::FPExt => {
+            if widens_vertex_half(cx, v, from, to) {
+                return Ok(ArithStrategy::WidenVertexHalf(to));
+            }
             // Between `float` and `double` a denormal (and a NaN's payload) is the device's.
             if from.bits() == 64 || to.bits() == 64 {
                 device_float(cx, from, true, true);
@@ -2496,6 +2519,9 @@ fn select_convert(
     if !consistent || from.lanes != to.lanes {
         return Err(cx.invariant("an air.convert whose kinds disagree with its types"));
     }
+    if widens_vertex_half(cx, x, from, to) {
+        return Ok(ArithStrategy::WidenVertexHalf(to));
+    }
     let s = ArithStrategy::Convert { kind, from, to };
     // Metal's widening of a `half` NaN, as `fpext`'s.
     let nan = match (kind, from.float_fmt(), to.float_fmt()) {
@@ -2644,6 +2670,7 @@ fn arity(s: &ArithStrategy) -> Option<usize> {
         // A constant element index is a literal, never materialized.
         S::Copy
         | S::Freeze(_)
+        | S::WidenVertexHalf(_)
         | S::Convert { .. }
         | S::Pack { .. }
         | S::ExtractConst(_)
@@ -2764,6 +2791,13 @@ fn value(
         S::Cast { kind, from, to } => {
             let p = a(cx, 0)?;
             ops::cast(fb, *kind, *from, *to, p)?
+        }
+        S::WidenVertexHalf(to) => {
+            let x = a(cx, 0)?;
+            let test = nan::NanTest::for_width(&cx.plan.families.arith.modes, 32);
+            let is_nan = nan::is_nan(fb, *to, test, x)?;
+            let canonical = ops::splat(fb, *to, 0x7FC0_0000)?;
+            fb.select(is_nan, canonical, x)?
         }
         S::Bitcast { plan, from, to } => {
             let p = a(cx, 0)?;

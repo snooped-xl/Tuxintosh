@@ -34,7 +34,7 @@ protocol() {
     local name="$1" xml="$protocols/$2.xml"
     wayland-scanner server-header "$xml" "$obj/$name.h"
     wayland-scanner private-code "$xml" "$obj/$name.c"
-    "${CC:-cc}" -O3 -march=native -fPIC "${cflags[@]}" -c "$obj/$name.c" -o "$obj/$name.o"
+    "${CC:-cc}" -O2 -fPIC "${cflags[@]}" -c "$obj/$name.c" -o "$obj/$name.o"
 }
 for feature in relative-pointer pointer-constraints; do
     protocol "$feature" "unstable/$feature/$feature-unstable-v1"
@@ -44,7 +44,7 @@ protocol dmabuf-protocol stable/linux-dmabuf/linux-dmabuf-v1
 protocol presentation-time stable/presentation-time/presentation-time
 
 # The compositor's custom buffer importer uses Qt's versioned private API.
-common=(-std=c++20 -O3 -march=native -Wall -Wextra -fPIC)
+common=(-std=c++20 -O2 -Wall -Wextra -fPIC)
 cxx="${CXX:-c++}"
 # Resolve wl_shm_interface from libwayland-server first. Some Qt 6 builds
 # also export an older copy that breaks shared-memory clients at startup.
@@ -60,7 +60,7 @@ read -r -a qtflags <<<"$(pkg-config --cflags "${qt[@]}")"
 read -r -a qtlibs <<<"$(pkg-config --libs "${qt[@]}")"
 "$cxx" "${common[@]}" "${private[@]}" "${qtflags[@]}" -I"$obj" \
     "$src/wayland/compositor.cpp" "$obj"/{dmabuf-protocol,relative-pointer,pointer-constraints,xdg-activation,presentation-time}.o \
-    -o "$stage/apfelkern-wayland" "${qtlibs[@]}"
+    -o "$stage/tuxintosh-wayland" "${qtlibs[@]}"
 
 read -r -a gpuflags <<<"$(pkg-config --cflags libdrm vulkan)"
 read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
@@ -70,12 +70,12 @@ read -r -a gpulibs <<<"$(pkg-config --libs vulkan)"
     "$src/layer/layer.cpp" "$src/receive.cpp" -o "$stage/libportal_layer.so" -ldl
 
 "${CLANG:-clang}" -target x86_64-apple-macos12.0 -isysroot "$sdk" -fobjc-arc \
-    -fno-modules -fblocks -O3 -Wall -Wextra -Wno-deprecated-declarations \
+    -fno-modules -fblocks -O2 -Wall -Wextra -Wno-deprecated-declarations \
     -c "$src/mac/SurfaceHost.m" -o "$obj/SurfaceHost.o"
 "$ld" -arch x86_64 -platform_version macos 12.0 "$sdk_version" -syslibroot "$sdk" \
     -adhoc_codesign -no_fixup_chains -o "$stage/SurfaceHost" "$obj/SurfaceHost.o" \
-    -lSystem -lobjc -framework AppKit -framework Foundation -framework QuartzCore \
-    -framework CoreGraphics -framework Metal -framework CoreFoundation -framework ImageIO
+    -lSystem -lobjc -framework AppKit -framework Foundation -framework CoreGraphics \
+    -framework ImageIO -framework CoreFoundation -framework CoreAudio -framework QuartzCore -framework Metal
 
 # Stable archive digest and Cargo.lock keep the X11 helper in sync with our patch.
 version=0.8.2
@@ -95,13 +95,13 @@ fi
 tar -xzf "$archive" -C "$obj" --no-same-owner
 satellite="$obj/xwayland-satellite-$version"
 patch --batch --fuzz=0 -d "$satellite" -p1 < "$src/satellite-output-focus.patch"
-RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=native" cargo build --locked --release --manifest-path "$satellite/Cargo.toml" \
+cargo build --locked --release --manifest-path "$satellite/Cargo.toml" \
     --bin xwayland-satellite --target-dir "$cache/target"
 
 install -d "$out"
-install -m755 "$stage"/{apfelkern-wayland,linux-portal-broker,libportal_layer.so,SurfaceHost} \
+install -m755 "$stage"/{tuxintosh-wayland,linux-portal-broker,libportal_layer.so,SurfaceHost} \
     "$cache/target/release/xwayland-satellite" "$out/"
-install -m644 "$src/layer/VK_LAYER_APFELKERN_portal.json" "$out/"
+install -m644 "$src/layer/VK_LAYER_TUXINTOSH_portal.json" "$out/"
 install -m644 "$satellite/LICENSE" "$out/xwayland-satellite.LICENSE"
 
 # Optional and loaded only by bridged Serein. Never install into GStreamer's

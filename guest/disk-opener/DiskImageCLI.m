@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Read-only hdiutil operations for the Apfelkern disk image service.
+// Read-only hdiutil operations for the Tuxintosh disk image service.
 // No AppKit, subprocesses, mounted application launch or automatic download.
 #import "DiskImageQueue.h"
 
@@ -20,7 +20,7 @@ static int usage(void) {
 
 static NSString *request(NSString *payload, unsigned seconds) {
     int dir = queueFD();
-    if (dir < 0) return @"ERR\nThe Apfelkern disk image service is unavailable.";
+    if (dir < 0) return @"ERR\nThe Tuxintosh disk image service is unavailable.";
     NSString *token = uniqueID();
     if (!submit(dir, token, payload)) {
         close(dir);
@@ -133,7 +133,7 @@ static int command(int argc, const char **argv) {
         } else if (op == Attach && [@[@"-readonly", @"-noverify", @"-noautoopen"] containsObject:arg]) {
             // This service only mounts read-only and never opens a viewer from the CLI.
         } else {
-            return fail([NSString stringWithFormat:@"Unsupported option %@ for %@. Apfelkern supports read-only DMG volumes.", arg, verb]);
+            return fail([NSString stringWithFormat:@"Unsupported option %@ for %@. Tuxintosh supports read-only DMG volumes.", arg, verb]);
         }
     }
     if (op != Info && !path) return usage();

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: guest credentials differ from the Linux account owning the volume.
+// Tuxintosh: guest credentials differ from the Linux account owning the volume.
 // Return Darwin errors. No truncation or owner changes on an unverified file.
 #include <cerrno>
 #include <cstdint>
@@ -19,7 +19,7 @@
 #include "path.h"
 #include "log.h"
 
-namespace apfelkern::vfs {
+namespace tuxintosh::vfs {
 namespace d = idroid::darwin;
 struct Result { int fd; int error; bool created = false; };
 
@@ -75,7 +75,7 @@ inline Result finish(const char* path, int fd, int flags, mode_t want, bool crea
   return {-1, error};
 }
 
-// Apfelkern: after the guest walk, /dev names switch to the Linux device
+// Tuxintosh: after the guest walk, /dev names switch to the Linux device
 // tree. Some namespaces expose ptmx through one last, host-only symlink.
 // Accept only its two standard spellings. Never follow the supplied target.
 inline int open_ptmx_alias(int plain) {
@@ -151,7 +151,7 @@ inline Result open_file(const char* path, int flags, mode_t want, uint32_t uid, 
   return finish(path, fd, flags, want, created, uid, gid);
 }
 
-// Apfelkern: pathname truncate must enforce the same write permissions as
+// Tuxintosh: pathname truncate must enforce the same write permissions as
 // O_TRUNC. Pin the regular inode before opening it for writing, so devices and
 // FIFOs are never opened for I/O. The guest resolver already followed links.
 inline int truncate_file(const char* path, off_t length, uint32_t uid, uint32_t gid) {
@@ -184,4 +184,4 @@ inline int truncate_file(const char* path, off_t length, uint32_t uid, uint32_t 
   close(fd);
   return error;
 }
-}  // namespace apfelkern::vfs
+}  // namespace tuxintosh::vfs

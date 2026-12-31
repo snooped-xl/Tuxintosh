@@ -1,9 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Observe the default Mac speaker's controls. No IOProc or PCM capture.
-#import <CoreAudio/CoreAudio.h>
+#include "Speaker.h"
 #include <math.h>
-static const AudioObjectPropertyAddress txDefaultOut={
-    kAudioHardwarePropertyDefaultOutputDevice,kAudioObjectPropertyScopeGlobal,kAudioObjectPropertyElementMain};
 static const AudioObjectPropertyAddress txOutputLevel={
     kAudioDevicePropertyVolumeScalar,kAudioObjectPropertyScopeOutput,kAudioObjectPropertyElementMain};
 static const AudioObjectPropertyAddress txOutputMute={
@@ -15,10 +13,6 @@ static OSStatus txAudioChanged(AudioObjectID device, UInt32 count,
     (void)device;(void)count;(void)addrs;(void)unused;
     dispatch_source_merge_data(txSoundChanges,1);
     return noErr;
-}
-static BOOL txGetControl(AudioObjectID device,const AudioObjectPropertyAddress *addr,void *out,UInt32 bytes) {
-    UInt32 size=bytes;
-    return !AudioObjectGetPropertyData(device,addr,0,NULL,&size,out) && size==bytes;
 }
 static void txSendControls(int box) {
     static AudioDeviceID current=0;

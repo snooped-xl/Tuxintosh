@@ -4,6 +4,7 @@
 #include "panel_link.h"
 
 #include <QCoreApplication>
+#include <QFileInfo>
 #include <QRegularExpression>
 #include <QSettings>
 
@@ -27,6 +28,19 @@ bool validPanel(const QString& panel) {
 
 Configuration Configuration::load() {
   QSettings s;
+  // Import the previous per-user settings once. Leave the original untouched
+  // for rollback, and never merge old values into a new configuration.
+  if (!QFileInfo::exists(s.fileName())) {
+    QSettings previous(QStringLiteral("Apfelkern"), QStringLiteral("Apfelkern"));
+    previous.setFallbacksEnabled(false);
+    const QStringList keys = previous.allKeys();
+    if (previous.status() == QSettings::NoError && !keys.isEmpty()) {
+      for (const auto& key : keys) s.setValue(key, previous.value(key));
+      s.sync();
+      if (s.status() != QSettings::NoError)
+        qWarning("Tuxintosh: could not save imported preferences, using them for this run.");
+    }
+  }
   Configuration c;
   c.root = s.value(QStringLiteral("root")).toString();
   c.panel = s.value(QStringLiteral("panel")).toString();

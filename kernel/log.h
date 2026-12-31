@@ -18,7 +18,7 @@ enum class Log : uint32_t {
   kCaller = 1u << 6,   // with trap: the guest return address of each call
   kFrames = 1u << 7,   // the display: swaps a second and how long each waited for its picture;
                        // a moving finger's samples a second and how they were spaced
-  kAudioVm = 1u << 8,  // Apfelkern: only Mach memory metadata in the audio stack
+  kAudioVm = 1u << 8,  // Tuxintosh: only Mach memory metadata in the audio stack
 };
 
 extern uint32_t g_log_mask;
@@ -27,7 +27,7 @@ extern char g_log_only[256];
 uint32_t g_log_full_mask();
 // Called when a process takes on a program: applies --only.
 void log_program(const char* base);
-// Apfelkern: a fixed role label while this program has diagnostic budget left.
+// Tuxintosh: a fixed role label while this program has diagnostic budget left.
 const char* audio_vm_role(bool unusual);
 // The kernel's own log descriptor (a dup of the host stderr at a high number); the guest
 // cannot close or replace it.
@@ -48,7 +48,7 @@ void vlogf(const char* fmt, va_list ap);
     if (::idroid::log_on(::idroid::Log::kind)) ::idroid::logf(__VA_ARGS__); \
   } while (0)
 
-// Apfelkern: no paths, guest addresses or buffer contents in these messages.
+// Tuxintosh: no paths, guest addresses or buffer contents in these messages.
 #define AUDIO_VM_LOG(unusual, fmt, ...)                                                        \
   do {                                                                                         \
     if (::idroid::log_on(::idroid::Log::kAudioVm)) {                                           \

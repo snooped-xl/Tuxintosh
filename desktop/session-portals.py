@@ -22,18 +22,10 @@ ACTIVATE=('DISPLAY','WAYLAND_DISPLAY','XAUTHORITY','XDG_CURRENT_DESKTOP',
 XDPH='org.freedesktop.impl.portal.desktop.hyprland'
 GTK='org.freedesktop.impl.portal.desktop.gtk'
 FRONT='org.freedesktop.portal.Desktop'
-NOTIF='org.freedesktop.Notifications'
-def _portal_bin(name):
-    for base in ('/usr/libexec', '/usr/lib'):
-        path = os.path.join(base, name)
-        if os.access(path, os.X_OK):
-            return path
-    return os.path.join('/usr/libexec', name)
-
-BINS={XDPH:_portal_bin('xdg-desktop-portal-hyprland'),
-      GTK:_portal_bin('xdg-desktop-portal-gtk'),
-      FRONT:_portal_bin('xdg-desktop-portal')}
+BINS={XDPH:'/usr/libexec/xdg-desktop-portal-hyprland',
+      GTK:'/usr/libexec/xdg-desktop-portal-gtk', FRONT:'/usr/libexec/xdg-desktop-portal'}
 SILENT=dict(stdin=subprocess.DEVNULL,stderr=subprocess.DEVNULL,close_fds=True)
+PORTAL_FILES=Path('/usr/share/xdg-desktop-portal/portals')
 
 def private_dir(p):
     s=p.lstat()
@@ -45,6 +37,14 @@ def owned_socket(path):
 
 def parent_pid(pid):
     return int(Path('/proc',str(pid),'stat').read_text().rsplit(') ',1)[1].split()[1])
+
+def ancestor(pid):
+    here=os.getpid()
+    for _ in range(40):
+        here=parent_pid(here)
+        if here<=1:return False
+        if here==pid:return True
+    return False
 
 def private_bus(env):
     """Check both the address and process ancestry before any bus operation."""
@@ -63,11 +63,7 @@ def private_bus(env):
         if not Path('/proc',str(pid),'exe').samefile('/usr/bin/dbus-daemon'):return False
         owner=parent_pid(pid)
         if owner<=1 or not Path('/proc',str(owner),'exe').samefile('/usr/bin/dbus-run-session'):return False
-        here=os.getpid()
-        for _ in range(40):
-            here=parent_pid(here)
-            if here==owner:return True
-            if here<=1:break
+        return ancestor(owner)
     except (OSError,ValueError,IndexError,RuntimeError):pass
     return False
 
@@ -82,6 +78,8 @@ def clean(source):
 
 def activation(env):
     # Never --systemd/--all. Empty values erase a previous boot's display.
+    if not BUS.fullmatch(env.get(ADDRESS,'')):
+        raise ValueError('refusing to update a non-private bus')
     args=['/usr/bin/dbus-update-activation-environment',*(k+'='+env.get(k,'') for k in ACTIVATE)]
     subprocess.run(args,env=env,stdout=subprocess.DEVNULL,timeout=.65,check=True,**SILENT)
 
@@ -98,16 +96,22 @@ def stop(p):
 def sole_login(env):
     """Only route an exclusive, local Tuxintosh graphical login this way."""
     sid = env.get('XDG_SESSION_ID', '')
-    if not re.fullmatch('[A-Za-z0-9_-]+', sid):
+    if not re.fullmatch('[A-Za-z0-9][A-Za-z0-9_-]{0,63}', sid):
         return False
     uid = str(os.getuid())
     def query(*parts):
         return subprocess.check_output(['/usr/bin/loginctl', '--no-pager', *parts],
             stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1, text=True)
-    props = dict(s.split('=',1) for s in query('show-session','self','-p','Id','-p','User',
-        '-p','Type','-p','Remote','-p','Class','-p','Active').splitlines() if '=' in s)
+    # The launcher moves the Mac into a user-manager scope for memory
+    # accounting. loginctl's "self" then has no session. Verify the inherited
+    # ID against logind and the actual login leader above dbus-run-session.
+    props = dict(s.split('=',1) for s in query('show-session',sid,'-p','Id','-p','User',
+        '-p','Type','-p','Remote','-p','Class','-p','Active','-p','Leader').splitlines() if '=' in s)
     if any(props.get(k) != v for k,v in dict(Id=sid,User=uid,Type='wayland',
                                              Remote='no',Class='user',Active='yes').items()):
+        return False
+    leader=props.get('Leader','')
+    if not leader.isdecimal() or int(leader)<=1 or not ancestor(int(leader)):
         return False
     rows = [line.split() for line in query('list-sessions','--no-legend').splitlines()]
     return [row[0] for row in rows if len(row)>1 and row[1]==uid] == [sid]
@@ -138,8 +142,32 @@ def login_bus(env):
         if 'org.freedesktop.DBus' not in names or any(n in names for n in BINS):
             return None
         return address
-    except (OSError,KeyError,ValueError,subprocess.SubprocessError):
+    except (OSError,IndexError,KeyError,ValueError,subprocess.SubprocessError):
         return None
+
+
+def portal_registry(directory):
+    """Resolve chooser and activation backends only for our own frontend.
+
+    A per-user *-portals.conf can launch a different file chooser on the
+    outer display. Keep the normal profile and XDG config for child apps.
+    """
+    registry=directory/'portals'
+    registry.mkdir(mode=0o700)
+    for name in ('gtk','hyprland','gnome-keyring'):
+        descriptor=PORTAL_FILES/(name+'.portal')
+        if descriptor.is_file():
+            (registry/descriptor.name).symlink_to(descriptor)
+    config=('[preferred]\ndefault=hyprland;gtk\n'
+            'org.freedesktop.impl.portal.FileChooser=gtk\n'
+            'org.freedesktop.impl.portal.AppChooser=gtk\n'
+            'org.freedesktop.impl.portal.ScreenCast=hyprland\n'
+            'org.freedesktop.impl.portal.Screenshot=hyprland\n')
+    if (registry/'gnome-keyring.portal').exists():
+        config+='org.freedesktop.impl.portal.Secret=gnome-keyring\n'
+    for name in ('hyprland-portals.conf','portals.conf'):
+        (registry/name).write_text(config,encoding='ascii')
+    return str(registry)
 
 
 class SessionPortals:
@@ -153,6 +181,7 @@ class SessionPortals:
         self.probe=None
         self.active=False
         self.ready=False
+        self.retry_after={}
         self.reason='idle'
         self.shared_login=False
 
@@ -173,7 +202,10 @@ class SessionPortals:
         self.nested.pop('XAUTHORITY',None)
         self.nested.pop('DISPLAY',None)
         if display:self.nested['DISPLAY']=display
-        self.nested.update(WAYLAND_DISPLAY=str(way),GDK_BACKEND='wayland',QT_QPA_PLATFORM='wayland',
+        # Helpers started by OpenURI inherit these settings. Confined clients
+        # can still use the nested X server if the Wayland path is hidden.
+        self.nested.update(WAYLAND_DISPLAY=str(way),GDK_BACKEND='wayland,x11' if display else 'wayland',
+                           QT_QPA_PLATFORM='wayland;xcb' if display else 'wayland',
                            XDG_RUNTIME_DIR=str(runtime),XDG_CURRENT_DESKTOP='Hyprland',
                            XDG_SESSION_TYPE='wayland',XDG_SESSION_DESKTOP='Tuxintosh')
         # Keep the picker path a single safe token even when the bundle or
@@ -191,22 +223,32 @@ class SessionPortals:
         # Only the backend sees the original display and PipeWire instance.
         # The wrapper changes display for the picker, preserving source lists.
         self.ui=dict(self.nested,GTK_USE_PORTAL='0')
+        self.front=dict(self.ui,XDG_DESKTOP_PORTAL_DIR=portal_registry(self.directory))
         for key in ('GDK_BACKEND','QT_QPA_PLATFORM'):
             if not self.host.get(key):self.host[key]='wayland'
 
     def _spawn(self,name):
-        if name==NOTIF:
-            helper=HERE/'session-notifications.py'
-            if not helper.is_file():return
-            proc=subprocess.Popen(['/usr/bin/python3','-I',str(helper)],env=self.ui,
-                                  stdout=subprocess.DEVNULL,start_new_session=True,**SILENT)
-            self.children[name]=proc
-            return
         args=[BINS[name]]
         if name!=XDPH and not self.shared_login:args.append('--replace')
-        proc=subprocess.Popen(args,env=self.capture if name==XDPH else self.ui,
+        env={XDPH:self.capture, GTK:self.ui, FRONT:self.front}[name]
+        proc=subprocess.Popen(args,env=env,
                               stdout=subprocess.DEVNULL,start_new_session=True,**SILENT)
         self.children[name]=proc
+
+    def _start_backends(self,address):
+        # An explicit environment per child avoids importing a display into
+        # the global user manager, including on a failed login-bus attempt.
+        self.shared_login=bool(address)
+        for env in (self.ui,self.capture,self.nested,self.front):
+            env[ADDRESS]=address or self.host[ADDRESS]
+        self._spawn(XDPH)
+        self._spawn(GTK)
+        self.active=True
+        self.ready=False
+        self.pending=[GTK,XDPH,FRONT]
+        self.reason='waiting for portal ownership'
+        self.until=time.monotonic()+5.
+        self.next_check=0.
 
     def start(self):
         if self.active:return True
@@ -216,79 +258,112 @@ class SessionPortals:
         try:
             self._prepare()
             address = login_bus(self.host)
-            self.shared_login = bool(address)
-            if address:
-                # Start our own UI and picker with explicit per-process display
-                # variables. Do not send an environment update to the user bus.
-                for env in (self.ui,self.capture,self.nested):
-                    env[ADDRESS] = address
-            else:
-                self.changed=True
-                activation(self.nested)
-            self._spawn(NOTIF)
-            self._spawn(XDPH)
-            self._spawn(GTK)
-            self.active=True
-            self.ready=False
-            self.reason='waiting for private backends'
-            self.until=time.monotonic()+5.
-            self.next_check=0.
+            # Keep private D-Bus activation on the nested display even when
+            # sandboxed clients need the login bus for their systemd scopes.
+            self.changed=True
+            activation(self.nested.copy())
+            self._start_backends(address)
             return True
         except (OSError,ValueError,subprocess.SubprocessError,RuntimeError) as exc:
             self.close()
             self.reason='startup failed: '+type(exc).__name__
             return False
 
+    def _clear_probe(self):
+        stop(self.probe)
+        if self.probe is not None:self.probe.stdout.close()
+        self.probe=None
+
+    def _fallback(self):
+        self._clear_probe()
+        if self.shared_login:
+            # The bus was free at the initial check, but another service may
+            # have won activation since then. Never replace or signal it.
+            for child in reversed(tuple(self.children.values())):stop(child)
+            self.children.clear()
+            try:
+                self._start_backends(None)
+                return
+            except OSError:pass
+        # Even without an optional capture backend, use our chooser registry.
+        if FRONT not in self.children and GTK in self.children and self.children[GTK].poll() is None:
+            try:
+                self._spawn(FRONT)
+                self.pending=[FRONT]
+                self.until=time.monotonic()+5.
+                self.next_check=0.
+                return
+            except OSError:pass
+        # Private activation already points to the auxiliary display. Don't
+        # hold app requests indefinitely if an optional backend is missing.
+        self.ready=True
+        self.reason='private portal activation fallback'
+
     def tick(self):
-        # A short asynchronous bus check prevents a frontend activation race.
-        # Do not wait on app startup or on Xwayland in the app manager loop.
-        if not self.active or self.ready:return
+        # Check actual ownership without auto-activation. The frontend must
+        # also own its name before a client can issue its first OpenURI.
+        if not self.active:return
         now=time.monotonic()
+        if self.ready:
+            # A chooser crash must not tear down an unrelated live share.
+            # Retry only the failed child. A competing login service keeps
+            # its name since we never use --replace on the shared bus.
+            for name,child in self.children.items():
+                if child.poll() is None or now<self.retry_after.get(name,0.):continue
+                self.retry_after[name]=now+30.
+                try:self._spawn(name)
+                except OSError:pass
+            return
         try:
+            name=self.pending[0]
+            child=self.children[name]
+            if child.poll() is not None or now>=self.until:
+                self._fallback()
+                return
             if self.probe is not None:
                 if self.probe.poll() is None:
                     if now<self.probe_expiry:return
                     stop(self.probe)
-                data=self.probe.stdout.read(65536) or b''
-                self.probe.stdout.close()
-                self.probe=None
-                names=data.split()
-                if XDPH.encode() in names and GTK.encode() in names:
-                    self._spawn(FRONT)
-                    self.ready=True
-                    self.reason='session backends registered'
-                    return
-            if now>=self.until:
-                # Keep successful services. The private bus can still activate
-                # missing ones, and a timed-out startup gets no busy retry loop.
-                self.ready=True
-                self.reason='partial portal registration'
-                return
+                data=self.probe.stdout.read(256).split()
+                self._clear_probe()
+                if data:
+                    if data!=[b'uint32',str(child.pid).encode()]:
+                        self._fallback()
+                        return
+                    self.pending.pop(0)
+                    if not self.pending:
+                        self.ready=True
+                        self.reason='session portals registered'
+                        return
+                    name=self.pending[0]
+                    if name==FRONT:
+                        self._spawn(FRONT)
+                        self.until=now+5.
+                    self.next_check=0.
             if now>=self.next_check:
                 self.probe=subprocess.Popen(['/usr/bin/dbus-send','--bus='+self.nested[ADDRESS],
                   '--print-reply=literal','--reply-timeout=450','--dest=org.freedesktop.DBus',
-                  '/org/freedesktop/DBus','org.freedesktop.DBus.ListNames'],
+                  '/org/freedesktop/DBus','org.freedesktop.DBus.GetConnectionUnixProcessID',
+                  'string:'+name],
                   env=self.host,stdout=subprocess.PIPE,**SILENT)
-                self.next_check=now+.25
+                self.next_check=now+.15
                 self.probe_expiry=now+.8
         except (OSError,subprocess.SubprocessError):
-            self.ready=True
-            self.reason='portal activation fallback'
+            self._fallback()
 
     def close(self):
         self.active=False
         self.ready=False
-        stop(self.probe)
-        if self.probe is not None:self.probe.stdout.close()
-        self.probe=None
+        self._clear_probe()
         if self.changed and private_bus(self.host):
             try:activation(self.host)
-            except (OSError,subprocess.SubprocessError):pass
+            except (OSError,ValueError,subprocess.SubprocessError):pass
         self.changed=False
         self.nested[ADDRESS]=self.host[ADDRESS]
         self.shared_login=False
         for child in reversed(tuple(self.children.values())):stop(child)
         self.children.clear()
+        self.retry_after.clear()
         if self.directory:
             shutil.rmtree(self.directory,ignore_errors=True)
             self.directory=None

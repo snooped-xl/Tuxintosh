@@ -14090,10 +14090,9 @@ impl<P: Platform> Circulation<P> {
     }
 }
 
-/// The bytes of the staged copies' kept pieces ([`Spares`]): sixteen whole pieces (256 MiB),
-/// preventing synchronous repeat vkAllocateMemory/vkFreeMemory stalls and submit-vs-free
-/// contention during fullscreen transitions, concurrent multi-app launches, and 3D streaming.
-const SPARE_BYTES: u64 = 16 * PIECE;
+/// The bytes of the staged copies' kept pieces ([`Spares`]): two whole pieces, what the steady
+/// state's repeated copies take, where a copy longer than they hold makes the rest.
+const SPARE_BYTES: u64 = 2 * PIECE;
 
 /// The staged copies' kept pieces (the module doc, "Staged copies"): `cap` bytes of whole pieces,
 /// `piece` bytes each, which circulate. A copy takes an idle one for each piece it needs, of any

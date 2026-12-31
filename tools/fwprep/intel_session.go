@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: the program that opens the user's graphical session in an Intel root, in the
+// Tuxintosh: the program that opens the user's graphical session in an Intel root, in the
 // place of loginwindow (guest/session). launchd lets only its job com.apple.loginwindow
 // turn a domain into a user's login, so the program is made that job's program: in the
 // job cache, which launchd loads the system's jobs from, and in the job's file, which

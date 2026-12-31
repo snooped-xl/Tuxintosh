@@ -320,7 +320,7 @@ func (e *extractor) file(r *apfs.Reader, buf []byte, job fileJob) error {
 	if err != nil {
 		return fmt.Errorf("%s: %w", job.rel, err)
 	}
-	// Apfelkern: an image unpacked over another (the Rosetta cryptex over the OS cryptex) can
+	// Tuxintosh: an image unpacked over another (the Rosetta cryptex over the OS cryptex) can
 	// have a file where the first has a link. Never write through the link.
 	if st, lerr := os.Lstat(job.path); lerr == nil && st.Mode()&os.ModeSymlink != 0 {
 		os.Remove(job.path)

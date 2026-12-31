@@ -8,7 +8,7 @@ trap 'rm -rf "$out"' EXIT
 unset TUX_SESSION_DIR DISPLAY WAYLAND_DISPLAY XAUTHORITY DBUS_SESSION_BUS_ADDRESS
 export TMPDIR="$out" HOME="$out" XDG_RUNTIME_DIR="$out" XDG_CACHE_HOME="$out/cache"
 export XDG_CONFIG_HOME="$out/config" QT_QPA_PLATFORM=offscreen QT_SCALE_FACTOR=1
-export APFELKERN_SOFTWARE=1 QT_ACCESSIBILITY=0
+export TUXINTOSH_SOFTWARE=1 QT_ACCESSIBILITY=0
 moc="$(pkg-config --variable=libexecdir Qt6Core)/moc"
 for name in PanelView PanelLink GpuPanel; do
     "$moc" "shell/$name.h" -o "$out/moc_$name.cpp"

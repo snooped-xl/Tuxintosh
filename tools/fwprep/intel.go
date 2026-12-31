@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: the full installer of macOS for Intel Macs (InstallAssistant.pkg), read in place.
+// Tuxintosh: the full installer of macOS for Intel Macs (InstallAssistant.pkg), read in place.
 //
 // Apple ships the last macOS release for Intel Macs as an installer package, not as an
 // IPSW. The system is inside four containers, and none of them is unpacked to disk here:
@@ -907,7 +907,7 @@ func intelCmd(args []string) error {
 	powerRollback := fl.String("power-rollback", "", "restore the previous launchd cache of this stopped Intel root")
 	hearing := fl.String("hearing", "", "check only the hearing accessory job of an existing offline Intel root")
 	registry := fl.String("registry", "", "write the registry, the identity and the storage classes of this Intel root again")
-	session := fl.String("session", "", "the session program (build/guest-session/apfelkern-session): with -root, or with -desktop")
+	session := fl.String("session", "", "the session program (build/guest-session/tuxintosh-session): with -root, or with -desktop")
 	desktop := fl.String("desktop", "", "install the session program in this Intel root")
 	cryptex := fl.String("cryptex", "", "unpack the files of a cryptex into this directory")
 	patch := fl.String("patch", "payloadv2/image_patches/cryptex-system-x86_64", "with -cryptex: the member that makes its image")

@@ -29,7 +29,7 @@ const char* known_path(uint64_t dev, uint64_t ino);
 // The guest directory of the firmware's shared cache (the OS cryptex's, or the System
 // volume's where the firmware has no cryptex).
 const char* shared_cache_dir();
-// Apfelkern: the subtype of the processor that the guest is told it runs on (host_info,
+// Tuxintosh: the subtype of the processor that the guest is told it runs on (host_info,
 // hw.cpusubtype), which is how dyld chooses the cache's name.
 int guest_cpu_subtype();
 void map_shared_cache(const char* guest_dir);
@@ -44,7 +44,8 @@ void reset_and_map_shared_cache(const char* guest_dir);
 bool executable_slice(int fd, uint64_t& base, uint64_t& length);
 
 struct Image {
-  bool accounting_login = false;  // Apfelkern: measured executable, never a process name
+  uint8_t media_link = 0;  // strongest media dependency of this Mach-O slice
+  bool accounting_login = false;  // Tuxintosh: measured executable, never a process name
   uint64_t mh = 0;  // address of the image's mach_header_64
   uint64_t entry = 0;  // LC_UNIXTHREAD pc, slid
   bool loads_dyld = false;  // LC_LOAD_DYLINKER, including pre-LC_MAIN executables
@@ -57,13 +58,13 @@ int map_dylinker(const char* guest_path, Image* out);
 // Rewrites `mrs xN, tpidrro_el0` to `mov xN, x18` in a writable code range.
 void rewrite_tpidrro(uint64_t addr, uint64_t len);
 #ifdef __x86_64__
-// Apfelkern: the guest mapped code from a file at addr (len bytes, file offset off). If it is
+// Tuxintosh: the guest mapped code from a file at addr (len bytes, file offset off). If it is
 // the shared cache of the iOS simulator, rewrites its system call stubs (loader.cpp).
 void note_code_mapping(uint64_t addr, uint64_t len, uint64_t off);
 #endif
 // Maps a thin or fat arm64/arm64e MH_EXECUTE. Returns 0 or a Darwin errno.
 int map_executable(const char* guest_path, Image* out);
-// Apfelkern: before execve or posix_spawn, reject unrecognized images (ENOEXEC)
+// Tuxintosh: before execve or posix_spawn, reject unrecognized images (ENOEXEC)
 // and incompatible Mach-O architectures (EBADARCH). Script lines are checked
 // separately by read_script_line. Full mapping validation remains in map_macho.
 int bad_arch(const char* host_path);

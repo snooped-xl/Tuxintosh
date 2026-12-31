@@ -73,6 +73,7 @@ class MainWindow : public QMainWindow {
   bool eventFilter(QObject* object, QEvent* event) override;
 
  private:
+  void kernelFailure(const QString& reason, int exitCode);
   void checkShutdown();
   bool closing_ = false;
   void apply(const struct Configuration& configuration);
@@ -84,6 +85,7 @@ class MainWindow : public QMainWindow {
 
   Options options_;
   QProcess process_;
+  int requestedSignal_ = 0;
   QFile kernelLog_;  // the log of the kernel as a file in the scratch folder (boot.log)
   ClipboardShare* clipboard_;
   PanelLink* link_;

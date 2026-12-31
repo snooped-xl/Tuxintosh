@@ -6,20 +6,17 @@
 #include <QGuiApplication>
 #include <QOffscreenSurface>
 #include <QOpenGLContext>
-#include <QOpenGLFunctions>
 #include <QtMath>
-#include <algorithm>
-#include <cstring>
+#include "PanelImports.h"
 #include "PanelView.h"
-
-#ifndef GL_MAP_PERSISTENT_BIT
-#define GL_MAP_PERSISTENT_BIT 0x0040
-#endif
-#ifndef GL_MAP_COHERENT_BIT
-#define GL_MAP_COHERENT_BIT 0x0080
-#endif
+#include "PanelUpload.h"
 
 namespace {
+// Old launcher overrides remain valid until explicitly replaced, even by 0.
+bool rendererOption(const char* name, const char* previous) {
+  return qEnvironmentVariableIntValue(qEnvironmentVariableIsSet(name) ? name : previous) != 0;
+}
+
 constexpr auto vertex = R"(#version 330 core
 out vec2 uv;
 void main() {
@@ -31,53 +28,79 @@ constexpr auto fragment = R"(#version 330 core
 in vec2 uv;
 out vec4 color;
 uniform sampler2D picture;
+uniform int bgrx;
 void main() {
-  color = vec4(texture(picture, uv).rgb, 1.0);
+  vec3 s = texture(picture, uv).rgb;
+  color = vec4(bgrx != 0 ? s.bgr : s, 1.0);
 })";
-constexpr size_t kPboThresholdBytes = 128 * 1024;
-}
 
-GpuPanel* GpuPanel::create(PanelView* view) {
-  if (qEnvironmentVariableIntValue("APFELKERN_SOFTWARE") ||
-      QGuiApplication::platformName() == "offscreen" || QGuiApplication::platformName() == "minimal")
-    return nullptr;
-  const bool waylandNoVsync = qEnvironmentVariableIsSet("WAYLAND_DISPLAY") &&
-                              qEnvironmentVariable("TUX_VSYNC") != QLatin1String("1");
-  const bool immediateFlush = view->unpaced_ || waylandNoVsync ||
-                              qEnvironmentVariable("TUX_VSYNC") == QLatin1String("0");
+constexpr auto directFragment = R"(#version 330 core
+uniform samplerBuffer picture;
+uniform int base;
+uniform int width;
+uniform int height;
+out vec4 color;
+void main() {
+  ivec2 p = ivec2(gl_FragCoord.xy);
+  color = vec4(texelFetch(picture, base + (height - 1 - p.y)*width + p.x).bgr, 1.0);
+})";
+QSurfaceFormat panelFormat(bool unpaced) {
   QSurfaceFormat format;
   format.setRenderableType(QSurfaceFormat::OpenGL);
   format.setVersion(3, 3);
   format.setProfile(QSurfaceFormat::CoreProfile);
-  format.setSwapInterval(immediateFlush ? 0 : 1);
+  format.setSwapInterval(panel::swapInterval(unpaced));
+  return format;
+}
+
+QByteArray rendererName(const QSurfaceFormat& format, bool requireEgl) {
   QOpenGLContext probe;
   probe.setFormat(format);
-  if (!probe.create() || probe.isOpenGLES() || probe.format().version() < qMakePair(3, 3)) return nullptr;
+  if (!probe.create() || probe.isOpenGLES() || probe.format().version() < qMakePair(3, 3)) return {};
+#if QT_CONFIG(egl)
+  if (requireEgl && !probe.nativeInterface<QNativeInterface::QEGLContext>()) return {};
+#else
+  if (requireEgl) return {};
+#endif
   QOffscreenSurface surface;
   surface.setFormat(probe.format());
   surface.create();
-  if (!surface.isValid() || !probe.makeCurrent(&surface)) return nullptr;
+  if (!surface.isValid() || !probe.makeCurrent(&surface)) return {};
   const QByteArray name(reinterpret_cast<const char*>(probe.functions()->glGetString(GL_RENDERER)));
   probe.doneCurrent();
-  const bool software = name.contains("llvmpipe") || name.contains("softpipe") ||
-                        name.contains("Software Rasterizer");
-  if (name.isEmpty() || (software && !qEnvironmentVariableIntValue("APFELKERN_ALLOW_SOFTWARE_GL")))
-    return nullptr;
-  // Benchmarks on AMD Radeon 780M (Mesa radeonsi) vs NVIDIA RTX 5050 show PBO
-  // orphaning is ~2.6x faster on NVIDIA discrete VRAM but ~5x slower on Mesa
-  // unified-memory radeonsi (where direct BGRA glTexSubImage2D is fast).
-  const bool usePbo = name.contains("NVIDIA");
-  return new GpuPanel(view, format, immediateFlush, usePbo);
+  return name;
+}
 }
 
-GpuPanel::GpuPanel(PanelView* view, const QSurfaceFormat& format, bool immediateFlush, bool usePbo)
-    : QOpenGLWidget(view), view_(view), immediateFlush_(immediateFlush), usePbo_(usePbo) {
+bool GpuPanel::supportsNvidiaEgl() {
+  return QGuiApplication::platformName() == "xcb" &&
+         rendererName(panelFormat(false), true).startsWith("NVIDIA ");
+}
+
+GpuPanel* GpuPanel::create(PanelView* view) {
+  if (rendererOption("TUXINTOSH_SOFTWARE", "APFELKERN_SOFTWARE") ||
+      QGuiApplication::platformName() == "offscreen" || QGuiApplication::platformName() == "minimal")
+    return nullptr;
+  const QSurfaceFormat format = panelFormat(view->unpaced_);
+  const QByteArray name = rendererName(format, false);
+  const bool software = name.contains("llvmpipe") || name.contains("softpipe") ||
+                        name.contains("Software Rasterizer");
+  if (name.isEmpty() || (software && !rendererOption("TUXINTOSH_ALLOW_SOFTWARE_GL", "APFELKERN_ALLOW_SOFTWARE_GL")))
+    return nullptr;
+  return new GpuPanel(view, format);
+}
+
+GpuPanel::GpuPanel(PanelView* view, const QSurfaceFormat& format)
+    : QOpenGLWidget(view), view_(view) {
   setFormat(format);
-  // Always draw the full textured triangle from our persistent GPU texture
-  // (only dirty texels are uploaded). Avoids PartialUpdate/scissor artifacts.
-  setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+  // Keep the previous framebuffer between swaps. The guest often changes
+  // just a small rectangle, e.g. a caret or the cursor.
+  setUpdateBehavior(QOpenGLWidget::PartialUpdate);
   setAttribute(Qt::WA_TransparentForMouseEvents);
   setFocusPolicy(Qt::NoFocus);
+  fencePoll_.setSingleShot(true);
+  fencePoll_.setTimerType(Qt::PreciseTimer);
+  connect(&fencePoll_, &QTimer::timeout, this, &GpuPanel::retireGpu);
   hide();
 }
 
@@ -86,193 +109,64 @@ GpuPanel::~GpuPanel() {
   releaseGL();
 }
 
-void GpuPanel::releasePersistentPbos() {
-  for (int i = 0; i < kPboSlots; ++i) {
-    if (pboFence_[i]) {
-      glClientWaitSync(pboFence_[i], GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ULL);
-      glDeleteSync(pboFence_[i]);
-      pboFence_[i] = nullptr;
-    }
-    if (pbo_[i] && pboMap_[i]) {
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[i]);
-      glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-      pboMap_[i] = nullptr;
-    }
-  }
-  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-  if (pbo_[0] || pbo_[1] || pbo_[2]) {
-    glDeleteBuffers(kPboSlots, pbo_);
-    pbo_[0] = pbo_[1] = pbo_[2] = 0;
-  }
-  pboCap_ = 0;
-  persistentPbo_ = false;
-}
-
-bool GpuPanel::ensurePersistentPbos(size_t minBytes) {
-  const size_t canvasBytes = allocated_.isValid()
-                                 ? size_t(allocated_.width()) * size_t(allocated_.height()) * 4
-                                 : 0;
-  const size_t wanted = std::max(minBytes, canvasBytes);
-  if (persistentPbo_ && pboCap_ >= wanted) return true;
-  if (!glBufferStorage_ || wanted == 0) return false;
-
-  releasePersistentPbos();
-  glGenBuffers(kPboSlots, pbo_);
-  while (glGetError() != GL_NO_ERROR) {}
-
-  constexpr GLbitfield kFlags =
-      GL_MAP_WRITE_BIT | GL_MAP_PERSISTENT_BIT | GL_MAP_COHERENT_BIT;
-  bool ok = true;
-  for (int i = 0; i < kPboSlots; ++i) {
-    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[i]);
-    glBufferStorage_(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(wanted), nullptr, kFlags);
-    void* ptr = glMapBufferRange(GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(wanted), kFlags);
-    if (!ptr || glGetError() != GL_NO_ERROR) {
-      ok = false;
-      break;
-    }
-    pboMap_[i] = static_cast<uchar*>(ptr);
-  }
-  glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-  if (!ok) {
-    releasePersistentPbos();
-    glGenBuffers(kPboSlots, pbo_);
-    glBufferStorage_ = nullptr;
-    return false;
-  }
-  pboCap_ = wanted;
-  pboIndex_ = 0;
-  persistentPbo_ = true;
-  qInfo() << "Apfelkern persistent-coherent triple PBO ready"
-          << (wanted / 1024) << "KiB x" << kPboSlots;
-  return true;
-}
-
 void GpuPanel::releaseGL() {
-  clearPendingShm();
+  stopGpu();
   if (!context()) return;
   makeCurrent();
-  releasePersistentPbos();
-  glBufferStorage_ = nullptr;
+  if (imports_) {
+    imports_->release(QOpenGLContext::currentContext() == context() ? context()->extraFunctions() : nullptr);
+    imports_.reset();
+  }
   if (texture_) glDeleteTextures(1, &texture_);
-  texture_ = 0;
+  if (spare_) glDeleteTextures(1, &spare_);
+  texture_ = spare_ = 0;
   allocated_ = {};
   redraw_ = true;
   ready_ = false;
   vao_.destroy();
   program_.reset();
+  texel_.reset();
+  directPicture_ = savedDirect_ = false;
   doneCurrent();
 }
 
-void GpuPanel::uploadPacked(const QRect& area, const uchar* data, GLenum glFormat, GLenum glType) {
-  const size_t bytes = size_t(area.width()) * size_t(area.height()) * 4;
-  glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-  if (usePbo_ && bytes >= kPboThresholdBytes) {
-    if (glBufferStorage_ && ensurePersistentPbos(bytes)) {
-      const int slot = pboIndex_;
-      pboIndex_ = (pboIndex_ + 1) % kPboSlots;
-      if (pboFence_[slot]) {
-        // Non-blocking poll first; with 3 slots the GPU upload from 3 frames ago is almost always complete.
-        const GLenum status = glClientWaitSync(pboFence_[slot], 0, 0);
-        if (status == GL_TIMEOUT_EXPIRED) {
-          glClientWaitSync(pboFence_[slot], GL_SYNC_FLUSH_COMMANDS_BIT, 50000000ULL);
-        }
-        glDeleteSync(pboFence_[slot]);
-        pboFence_[slot] = nullptr;
-      }
-      std::memcpy(pboMap_[slot], data, bytes);
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo_[slot]);
-      glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
-                      glFormat, glType, nullptr);
-      pboFence_[slot] = glFenceSync(GL_SYNC_GPU_COMMANDS_COMPLETE, 0);
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-      return;
-    }
-    if (pbo_[0] && pbo_[1]) {
-      const GLuint pbo = pbo_[pboIndex_];
-      pboIndex_ = (pboIndex_ + 1) % kPboSlots;
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, pbo);
-      glBufferData(GL_PIXEL_UNPACK_BUFFER, static_cast<GLsizeiptr>(bytes), nullptr, GL_STREAM_DRAW);
-      void* mapped = glMapBufferRange(
-          GL_PIXEL_UNPACK_BUFFER, 0, static_cast<GLsizeiptr>(bytes),
-          GL_MAP_WRITE_BIT | GL_MAP_INVALIDATE_BUFFER_BIT | GL_MAP_UNSYNCHRONIZED_BIT);
-      if (mapped) {
-        std::memcpy(mapped, data, bytes);
-        glUnmapBuffer(GL_PIXEL_UNPACK_BUFFER);
-        glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
-                        glFormat, glType, nullptr);
-        glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-        return;
-      }
-      glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
-    }
-  }
-  glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
-                  glFormat, glType, data);
+void GpuPanel::stopGpu() {
+  fencePoll_.stop();
+  if (auto owner = gpuOwner_.lock()) owner->disableGpu();
+  if (incoming_) incoming_->owner->disableGpu();
+  incoming_.reset();
 }
 
-void GpuPanel::clearPendingShm() {
-  for (const auto& entry : std::as_const(pendingShm_)) {
-    if (entry.consumedSeq) __atomic_store_n(entry.consumedSeq, entry.seq, __ATOMIC_RELEASE);
+void GpuPanel::retireGpu() {
+  if (!imports_) return;
+  if (isValid()) makeCurrent();
+  if (!isValid() || QOpenGLContext::currentContext() != context()) {
+    stopGpu();
+    imports_->release(nullptr);
+    imports_.reset();
+    return;
   }
-  pendingShm_.clear();
+  if (imports_->poll(context()->extraFunctions())) fencePoll_.start(2);
+  doneCurrent();
 }
 
-void GpuPanel::drainPendingShmCurrent() {
-  if (pendingShm_.isEmpty()) return;
-  QElapsedTimer timer;
-  timer.start();
-  glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, texture_);
-  const int count = pendingShm_.size();
-  for (int i = 0; i < count; ++i) {
-    const auto& entry = pendingShm_[i];
-    bool superseded = false;
-    for (int j = i + 1; j < count; ++j) {
-      const auto& later = pendingShm_[j];
-      if (later.area == QRect(QPoint(), later.canvas) ||
-          (later.canvas == entry.canvas && later.area.contains(entry.area))) {
-        superseded = true;
-        break;
-      }
-    }
-    if (superseded) {
-      if (entry.consumedSeq) __atomic_store_n(entry.consumedSeq, entry.seq, __ATOMIC_RELEASE);
-      continue;
-    }
-    if (allocated_ != entry.canvas) {
-      glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-      glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
-      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, entry.canvas.width(), entry.canvas.height(), 0,
-                   GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV, nullptr);
-      allocated_ = entry.canvas;
-      redraw_ = true;
-    }
-    uploadPacked(entry.area, entry.pixels, GL_BGRA, GL_UNSIGNED_INT_8_8_8_8_REV);
-    if (entry.consumedSeq) __atomic_store_n(entry.consumedSeq, entry.seq, __ATOMIC_RELEASE);
-  }
-  pendingShm_.clear();
-  view_->recordUploadNs(timer.nsecsElapsed());
-}
-
-bool GpuPanel::queueShm(QSize canvas, const QRect& area, const uchar* packedBgrx,
-                        quint32 seq, quint32* consumedSeq) {
-  if (!ready_ || !isVisible() || !context()) return false;
-  // Never let more than 2 slots stay queued (3-slot SHM ring): if 2 are already
-  // waiting before paintGL ran, upload them now so ikernel never stalls waiting for a slot.
-  if (pendingShm_.size() >= 2) {
-    makeCurrent();
-    drainPendingShmCurrent();
-    glBindTexture(GL_TEXTURE_2D, 0);
-    doneCurrent();
-  }
-  pendingShm_.push_back({canvas, area, packedBgrx, seq, consumedSeq});
+void GpuPanel::receiveGpu(const std::shared_ptr<PanelGpuFrame>& frame) {
+  // Keep the CPU image only for geometry. The next CPU packet must replace
+  // it in full. A skipped GPU packet has no submitted read to wait for.
+  if (!ready_ || !isValid() || !isVisible() || !view_->on_ ||
+      view_->image_.size() != QSize(int(frame->width), int(frame->height))) return;
+  frame->accepted = true;
+  incoming_ = frame;
+  dirty_ = view_->image_.rect();
+  view_->timing_.received();
+  if (view_->sampleTimer_.isActive()) ++view_->delivered_;
   update();
-  return true;
 }
 
 void GpuPanel::changed(const QRect& area) {
+  incoming_.reset();
+  gpuOwner_.reset();
+  gpuPicture_ = directPicture_ = savedDirect_ = false;
   // Separate small updates can be far apart. Bound the number of driver
   // calls if many packets arrive before Qt gets to paint.
   if (area == view_->image_.rect()) dirty_ = area;
@@ -281,57 +175,101 @@ void GpuPanel::changed(const QRect& area) {
     if (dirty_.rectCount() > 8) dirty_ = dirty_.boundingRect();
   }
   update();
-}
-
-void GpuPanel::flushUpdate() {
-  if (immediateFlush_ && ready_ && isVisible()) {
-    // Flush once per drained socket batch so high-refresh Wayland/XWayland
-    // frames present immediately without blocking intermediate packet reads.
+  // The host can service a complete image immediately without unpacing
+  // the guest. Keep ordinary damage coalesced, especially cursor motion.
+  static const bool eager = qEnvironmentVariableIntValue("TUX_PANEL_EAGER") == 1;
+  if ((view_->unpaced_ || (eager && area == view_->image_.rect())) &&
+      ready_ && isVisible()) {
+    // Limit this to the existing top-level paint request. Never pump
+    // unrelated input or process other windows' events recursively.
     QCoreApplication::sendPostedEvents(window(), QEvent::UpdateRequest);
   }
 }
 
 void GpuPanel::initializeGL() {
-  if (!initializeOpenGLFunctions()) {
-    emit failed();
-    return;
-  }
+  initializeOpenGLFunctions();
   connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &GpuPanel::releaseGL,
           Qt::DirectConnection);
   program_ = std::make_unique<QOpenGLShaderProgram>();
   if (!program_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex) ||
       !program_->addShaderFromSourceCode(QOpenGLShader::Fragment, fragment) ||
       !program_->link() || !vao_.create()) {
-    qWarning() << "Apfelkern display shader failed" << program_->log();
+    qWarning() << "Tuxintosh display shader failed" << program_->log();
     emit failed();
     return;
   }
-  glGenTextures(1, &texture_);
-  glBindTexture(GL_TEXTURE_2D, texture_);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-  if (usePbo_) {
-    glGenBuffers(kPboSlots, pbo_);
-    const bool hasStorage = (context()->format().version() >= qMakePair(4, 4)) ||
-                            context()->hasExtension("GL_ARB_buffer_storage");
-    if (hasStorage) {
-      glBufferStorage_ =
-          reinterpret_cast<PfnBufferStorage>(context()->getProcAddress("glBufferStorage"));
+  GLint limit = 0;
+  glGetIntegerv(GL_MAX_TEXTURE_BUFFER_SIZE, &limit);
+  if (limit >= 64 * 1024 * 1024 / 4 && qEnvironmentVariableIntValue("TUX_PANEL_GPU") == 1 &&
+      !qEnvironmentVariableIntValue("TUX_PANEL_SKIP_TEXEL")) {
+    texel_ = std::make_unique<QOpenGLShaderProgram>();
+    if (!texel_->addShaderFromSourceCode(QOpenGLShader::Vertex, vertex) ||
+        !texel_->addShaderFromSourceCode(QOpenGLShader::Fragment, directFragment) ||
+        !texel_->link()) texel_.reset();
+    else {
+      texelOffset_ = texel_->uniformLocation("base");
+      texelWidth_ = texel_->uniformLocation("width");
+      texelHeight_ = texel_->uniformLocation("height");
     }
   }
+  texture_ = createTexture();
+  bgrxLocation_ = program_->uniformLocation("bgrx");
   // The sampler's default texture unit is zero.
   redraw_ = true;
   ready_ = true;
 }
 
+GLuint GpuPanel::createTexture() {
+  GLuint texture = 0;
+  glGenTextures(1, &texture);
+  glBindTexture(GL_TEXTURE_2D, texture);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+  glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+  return texture;
+}
+
+void GpuPanel::saveDirect() {
+  // Save the current opaque widget only on a transition that destroys its FBO.
+  // Normal direct draws retain the widget's real framebuffer for Qt capture.
+  if (!directPicture_ || !isValid() || !defaultFramebufferObject()) return;
+  makeCurrent();
+  if (QOpenGLContext::currentContext() != context()) return;
+  auto* gl = context()->extraFunctions();
+  const GLuint src = defaultFramebufferObject();
+  GLuint dst = 0;
+  glGenFramebuffers(1, &dst);
+  if (dst) {
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, src);
+    glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dst);
+    glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture_, 0);
+    if (glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE) {
+      glDisable(GL_SCISSOR_TEST);
+      const int w = allocated_.width(), h = allocated_.height();
+      gl->glBlitFramebuffer(0, 0, w, h, 0, h, w, 0, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+      if (glGetError() == GL_NO_ERROR) {
+        directPicture_ = false;
+        savedDirect_ = true;
+      }
+    }
+    glBindFramebuffer(GL_FRAMEBUFFER, src);
+    glDeleteFramebuffers(1, &dst);
+  }
+  doneCurrent();
+}
+void GpuPanel::resizeEvent(QResizeEvent* event) {
+  saveDirect();
+  QOpenGLWidget::resizeEvent(event);
+}
+
 void GpuPanel::paintGL() {
+  view_->timing_.beginPaint();
   glDisable(GL_SCISSOR_TEST);
   glDisable(GL_BLEND);
   glDisable(GL_DEPTH_TEST);
   const QImage& image = view_->image_;
-  if (!ready_ || !view_->on_ || (image.isNull() && !allocated_.isValid())) {
+  if (!ready_ || !view_->on_ || image.isNull()) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
     redraw_ = true;
@@ -341,67 +279,142 @@ void GpuPanel::paintGL() {
   const qreal dpr = devicePixelRatioF();
   const int x = qRound(r.left()*dpr), y = qRound((height()-r.bottom())*dpr);
   const QRect viewport(x, y, qRound(r.right()*dpr)-x, qRound((height()-r.top())*dpr)-y);
-  const QSize fullSize(qRound(width()*dpr), qRound(height()*dpr));
-  if (viewport.topLeft() != QPoint(0, 0) || viewport.size() != fullSize) {
+  const bool reset = redraw_ || viewport != viewport_ || allocated_ != image.size();
+  if (!reset && dirty_.isEmpty()) return;
+  if (reset) {
     glClearColor(0, 0, 0, 1);
     glClear(GL_COLOR_BUFFER_BIT);
   }
   glActiveTexture(GL_TEXTURE0);
-  glBindTexture(GL_TEXTURE_2D, texture_);
-  bool resizedAlloc = false;
-  if (!pendingShm_.isEmpty()) {
-    const QSize prev = allocated_;
-    drainPendingShmCurrent();
-    resizedAlloc = (allocated_ != prev);
-  }
-  const bool bgrx = image.format() == QImage::Format_RGB32;
-  const GLenum glFormat = bgrx ? GL_BGRA : GL_RGBA;
-  const GLenum glType = bgrx ? GL_UNSIGNED_INT_8_8_8_8_REV : GL_UNSIGNED_BYTE;
   glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
-  if (!image.isNull() && allocated_ != image.size()) {
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
+  view_->timing_.beginUpload();
+  const bool resized = allocated_ != image.size();
+  if (resized && spare_) {
+    glDeleteTextures(1, &spare_);
+    spare_ = 0;
+  }
+  bool rotated = !incoming_ && panel::canRotate(rotate_, allocated_, image.size(), dirty_);
+  bool initialized = false;
+  if (rotated && !spare_) {
+    spare_ = createTexture();
     glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0,
-                 glFormat, glType, image.constBits());
-    allocated_ = image.size();
-    resizedAlloc = true;
-  } else if (!dirty_.isEmpty() && !image.isNull()) {
-    glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(image.bytesPerLine() / 4));
-    for (const QRect& area : std::as_const(dirty_)) {
-      if (area.width() == image.width() &&
-          size_t(area.width()) * size_t(area.height()) * 4 >= kPboThresholdBytes) {
-        uploadPacked(area, image.constScanLine(area.y()), glFormat, glType);
-        glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(image.bytesPerLine() / 4));
-      } else {
-        glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
-                        glFormat, glType, image.constScanLine(area.y()) + 4 * area.x());
-      }
+                 GL_RGBA, GL_UNSIGNED_BYTE, image.constBits());
+    // If optional storage is unavailable, update the original as usual.
+    if (glGetError() != GL_NO_ERROR) {
+      if (spare_) glDeleteTextures(1, &spare_);
+      spare_ = 0;
+      rotate_ = rotated = false;
+    } else {
+      initialized = true;
     }
+  }
+  if (rotated) std::swap(texture_, spare_);
+  glBindTexture(GL_TEXTURE_2D, texture_);
+  std::shared_ptr<PanelGpuFrame> direct;
+  if (incoming_) {
+    auto packet = std::move(incoming_);
+    bool exact = texel_ && viewport == QRect(0, 0, image.width(), image.height()) && dpr == 1 && size() == image.size();
+    if (resized)
+      glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+    if (!imports_) imports_ = std::make_unique<PanelImports>();
+    if (!imports_->upload(packet, context(), exact)) {
+      qWarning() << "Tuxintosh display GPU import unavailable, requesting full CPU picture";
+      packet->owner->disableGpu();
+      glBindTexture(GL_TEXTURE_2D, 0);
+      dirty_ = {};
+      view_->timing_.clear();
+      return;
+    }
+    if (exact) direct = packet;
+    directPicture_ = exact;
+    savedDirect_ = false;
+    if (!importLogged_) {
+      importLogged_ = true;
+      qInfo() << "Tuxintosh display GPU import active" << image.size();
+    }
+    gpuOwner_ = packet->owner;
+    gpuPicture_ = true;
+    allocated_ = image.size();
+    if (!fencePoll_.isActive()) fencePoll_.start(7);
+  } else if (directPicture_ && reset) {
+    // Unexpected surface loss. The CPU baseline is obsolete.
+    if (auto owner = gpuOwner_.lock()) owner->disableGpu();
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return;
+  } else if (gpuPicture_ && resized) {
+    // The context was lost. Never substitute the earlier CPU picture.
+    glBindTexture(GL_TEXTURE_2D, 0);
+    return;
+  } else if (resized) {
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0,
+                 GL_RGBA, GL_UNSIGNED_BYTE, image.constBits());
+    allocated_ = image.size();
+  } else if (!gpuPicture_ && !initialized && !dirty_.isEmpty()) {
+    glPixelStorei(GL_UNPACK_ROW_LENGTH, static_cast<GLint>(image.bytesPerLine() / 4));
+    for (const QRect& area : std::as_const(dirty_))
+      glTexSubImage2D(GL_TEXTURE_2D, 0, area.x(), area.y(), area.width(), area.height(),
+                      GL_RGBA, GL_UNSIGNED_BYTE, image.constScanLine(area.y()) + 4 * area.x());
     glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
   }
+  const bool full = dirty_.rectCount() == 1 && dirty_.boundingRect() == image.rect();
+  view_->timing_.endUpload(resized || full, rotated);
   glViewport(x, y, viewport.width(), viewport.height());
   QOpenGLVertexArrayObject::Binder binding(&vao_);
-  program_->bind();
-  glDrawArrays(GL_TRIANGLES, 0, 3);
+  auto* shader = direct ? texel_.get() : program_.get();
+  shader->bind();
+  if (direct) {
+    shader->setUniformValue(texelOffset_, int(direct->info.offset / 4));
+    shader->setUniformValue(texelWidth_, image.width());
+    shader->setUniformValue(texelHeight_, image.height());
+  } else {
+    shader->setUniformValue(bgrxLocation_, !savedDirect_ && (gpuPicture_ || image.format() == QImage::Format_RGB32) ? 1 : 0);
+  }
+  if (reset || full) {
+    glDrawArrays(GL_TRIANGLES, 0, 3);
+  } else {
+    // Expand by one source texel for GL_LINEAR, round outwards in physical
+    // pixels and flip the top-down panel coordinates to GL's bottom origin.
+    const qreal sx = qreal(viewport.width()) / image.width();
+    const qreal sy = qreal(viewport.height()) / image.height();
+    glEnable(GL_SCISSOR_TEST);
+    for (QRect area : std::as_const(dirty_)) {
+      area = area.adjusted(-1, -1, 1, 1).intersected(image.rect());
+      const int left = qFloor(area.x()*sx), top = qFloor(area.y()*sy);
+      const int right = qCeil((area.x()+area.width())*sx);
+      const int bottom = qCeil((area.y()+area.height())*sy);
+      glScissor(x+left, y+viewport.height()-bottom, right-left, bottom-top);
+      glDrawArrays(GL_TRIANGLES, 0, 3);
+    }
+    glDisable(GL_SCISSOR_TEST);
+  }
+  if (direct) {
+    glBindTexture(GL_TEXTURE_BUFFER, 0);
+    if (!imports_->finish(direct,context()->extraFunctions())) {
+      direct->owner->disableGpu();
+      qWarning() << "Tuxintosh texel fetch fence unavailable";
+    } else if (!directLogged_) {
+      qInfo() << "Tuxintosh direct texel fetch active";
+      directLogged_ = true;
+    }
+  }
+  if (flush_) glFlush();
   dirty_ = QRegion();
   redraw_ = false;
   viewport_ = viewport;
-  program_->release();
+  shader->release();
   glBindTexture(GL_TEXTURE_2D, 0);
-  // Only check glGetError() on texture allocation/resize or first frame; calling
-  // glGetError() every frame forces a synchronous GL pipeline flush on Mesa.
-  if (resizedAlloc || !reported_) {
-    if (glGetError() != GL_NO_ERROR) {
-      ready_ = false;
-      emit failed();
-      return;
-    }
+  if (glGetError() != GL_NO_ERROR) {
+    stopGpu();
+    ready_ = false;
+    emit failed();
+    return;
   }
   view_->framePainted();
   if (!reported_) {
     reported_ = true;
     const auto name = QString::fromLatin1(reinterpret_cast<const char*>(glGetString(GL_RENDERER)));
-    qInfo().noquote() << "Apfelkern OpenGL display" << name << allocated_;
-    qInfo() << "Apfelkern swap interval requested" << (immediateFlush_ ? 0 : 1)
+    qInfo().noquote() << "Tuxintosh OpenGL display" << name << image.size();
+    qInfo() << "Tuxintosh swap interval requested" << panel::swapInterval(view_->unpaced_)
             << "context" << context()->format().swapInterval()
             << "Qt default" << QSurfaceFormat::defaultFormat().swapInterval();
     emit renderer(name);

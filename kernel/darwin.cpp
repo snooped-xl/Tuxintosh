@@ -3,7 +3,7 @@
 #include "darwin.h"
 
 #include <fcntl.h>
-#include <sys/file.h>  // Apfelkern: persist the volume ID high-water mark.
+#include <sys/file.h>  // Tuxintosh: persist the volume ID high-water mark.
 #include <sys/stat.h>
 #include <sys/xattr.h>
 #include <cerrno>
@@ -15,7 +15,7 @@
 
 #include "path.h"
 #include "socket_owner.h"
-#include "intel_applications.h"  // Apfelkern: local admin group on the Mac
+#include "intel_applications.h"  // Tuxintosh: local admin group on the Mac
 
 namespace idroid::darwin {
 
@@ -92,7 +92,7 @@ int open_flags_to_linux(int d, const char* host_path) {
     // Keep O_NOFOLLOW even if a link replaces the file between lstat and open.
     l |= O_NOFOLLOW;
     struct stat st;
-    // Apfelkern: a directory too, as XNU opens it. The copy code of Foundation opens the source
+    // Tuxintosh: a directory too, as XNU opens it. The copy code of Foundation opens the source
     // folder with O_SYMLINK and lists it with getattrlistbulk, which finds nothing through an
     // O_PATH descriptor. The simulator's installd then got an app folder with no Info.plist.
     if (!host_path || lstat(host_path, &st) != 0 || !(S_ISREG(st.st_mode) || S_ISDIR(st.st_mode)))
@@ -160,9 +160,9 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow) {
 
 using socket_owner::kOwnerAttr;
 constexpr const char* kFlagsAttr = "user.idroid.flags";
-constexpr const char* kDocumentAttr = "user.idroid.docid";  // Apfelkern: legacy ID.
+constexpr const char* kDocumentAttr = "user.idroid.docid";  // Tuxintosh: legacy ID.
 
-// Apfelkern: the Mac's top-level Applications directory belongs to root:admin.
+// Tuxintosh: the Mac's top-level Applications directory belongs to root:admin.
 // Its contents have individual owners and modes on the Data volume.
 bool mac_applications_dir(const char* host_path, int fd) {
   if (!g_macos_ssv) return false;
@@ -190,7 +190,7 @@ bool mac_applications_dir(const char* host_path, int fd) {
   return !*rel;
 }
 
-// Apfelkern: the emulated credential has only a primary group. For this
+// Tuxintosh: the emulated credential has only a primary group. For this
 // directory, also check the prepared login's actual local admin membership.
 uint32_t guest_access_bits(const struct ::stat& st, const char* host_path, int fd,
                            uint32_t uid, uint32_t gid) {
@@ -198,7 +198,7 @@ uint32_t guest_access_bits(const struct ::stat& st, const char* host_path, int f
   const bool owner = st.st_uid == uid;
   const bool group = st.st_gid == gid ||
       (!owner && uid == 501 && st.st_gid == 80 && S_ISDIR(st.st_mode) &&
-       mac_applications_dir(host_path, fd) && apfelkern::applications::session_member());
+       mac_applications_dir(host_path, fd) && tuxintosh::applications::session_member());
   return (st.st_mode >> (owner ? 6 : group ? 3 : 0)) & 7;
 }
 
@@ -217,7 +217,7 @@ bool is_immutable_system_path(const char* host_path) {
   auto match = [&](const char* prefix, size_t n) {
     return strncmp(rel, prefix, n) == 0 && (rel[n] == 0 || rel[n] == '/');
   };
-  // Apfelkern: only the sealed Mac tree is guaranteed to lack virtual
+  // Tuxintosh: only the sealed Mac tree is guaranteed to lack virtual
   // ownership. Data locations such as /Applications and /usr/local can carry it.
   if (g_macos_ssv) return (match("/System", 7) || match("/usr", 4) ||
                            match("/bin", 4) || match("/sbin", 5)) && is_macos_sealed_guest_path(rel);
@@ -225,7 +225,7 @@ bool is_immutable_system_path(const char* host_path) {
          match("/bin", 4) || match("/sbin", 5);
 }
 
-// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // An inode can be reused immediately after unlink. A new document must
 // never inherit the old one's revision history. Allocate IDs only when
 // tracking starts, under a lock shared even between independent boots of
@@ -249,7 +249,7 @@ static int new_document_id(uint32_t* document) {
     else {
       ++id;
       if (fsetxattr(root, last, &id, sizeof id, 0)) e = err(errno);
-      // Apfelkern: persist the allocator before publishing an ID on another inode.
+      // Tuxintosh: persist the allocator before publishing an ID on another inode.
       // A writeback error can leave a gap but must never make a duplicate.
       else if (fsync(root)) e = err(errno);
       else *document = id;
@@ -347,7 +347,7 @@ bool is_macos_sealed_guest_path(const char* guest_path) {
   auto pfx = [&](const char* s, size_t len) {
     return strncmp(guest_path, s, len) == 0 && (guest_path[len] == 0 || guest_path[len] == '/');
   };
-  // Apfelkern: a firmlink is a folder of the system volume that is on the Data volume, so
+  // Tuxintosh: a firmlink is a folder of the system volume that is on the Data volume, so
   // it takes writes. The list is /usr/share/firmlinks of macOS 26, the entries under the
   // sealed folders. The installer of macOS writes to the one in CoreTypes.bundle.
   static constexpr const char* kFirmlinks[] = {
@@ -380,7 +380,7 @@ bool is_macos_sealed_fd(int fd) {
   return is_macos_sealed_host_path(buf);
 }
 
-// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 int read_guest_flags(const char* host_path, int fd, bool follow, uint32_t* flags,
                      uint32_t* document, bool finish, bool* readable) {
   if (readable) *readable = true;
@@ -491,7 +491,7 @@ uint32_t default_owner(const char* host_path, int fd) {
     buf[n] = 0;
     host_path = buf;
   }
-  if (path::in_share(host_path)) return 501;  // Apfelkern: the shared folder is the user's
+  if (path::in_share(host_path)) return 501;  // Tuxintosh: the shared folder is the user's
   const char* m = strstr(host_path, "/private/var/mobile");
   if (m && (m[19] == 0 || m[19] == '/')) return 501;
   const char* u = strstr(host_path, "/Users/");
@@ -515,7 +515,7 @@ int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool fo
       return socket_owner::set(host_path, fd, follow, &st, uid, gid) ? 0 : ENOTSUP_;
   }
   uint32_t v[2] = {uid, gid};
-  // Apfelkern: an explicit chown to root:wheel must override root:admin.
+  // Tuxintosh: an explicit chown to root:wheel must override root:admin.
   const bool apps = mac_applications_dir(host_path, fd);
   uint32_t def = apps ? 0 : default_owner(host_path, fd);
   int r;
@@ -562,7 +562,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
     if (need_owner) st.st_uid = st.st_gid = 0;
     return;
   }
-  // Apfelkern: an event-only Darwin handle is O_PATH. Only retry the
+  // Tuxintosh: an event-only Darwin handle is O_PATH. Only retry the
   // unsupported fd operation, with the same inode and without opening data.
   auto read_metadata = [&](const char* key, void* dest, size_t size) -> ssize_t {
     if (fd < 0) return follow ? getxattr(host_path, key, dest, size)
@@ -594,7 +594,7 @@ void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool fol
       st.st_uid = own[0];
       st.st_gid = own[1];
     } else if (S_ISDIR(st.st_mode) && mac_applications_dir(host_path, fd)) {
-      // Apfelkern: the Mac's top-level Applications folder is root:admin.
+      // Tuxintosh: the Mac's top-level Applications folder is root:admin.
       st.st_uid = 0;
       st.st_gid = 80;
     } else {

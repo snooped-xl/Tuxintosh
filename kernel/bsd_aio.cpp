@@ -482,7 +482,7 @@ bool call(int num, const uint64_t* a, Sys* out, const Ops& ops) {
 
 void reset() {
   g_lock.s_.store(0, std::memory_order_relaxed);
-  // Apfelkern: each reader checks used and reserve_slot assigns every field.
+  // Tuxintosh: each reader checks used and reserve_slot assigns every field.
   // Keep unused pages shared after fork, even when the parent used AIO.
   for (volatile Entry& e : g_entries)
     if (e.used) e.used = false;

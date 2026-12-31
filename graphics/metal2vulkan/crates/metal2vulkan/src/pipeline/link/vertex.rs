@@ -241,7 +241,7 @@ fn resolve<'a>(
         // What fixed function cannot take (a limit or the alignment) is pulled from the buffer's
         // device address instead (item 3): the device always has addresses and 64-bit integers
         // (`identity_domains`), so the pulled form needs nothing more.
-        // Apfelkern: per-bind layouts do not promise alignment,
+        // Tuxintosh: per-bind layouts do not promise alignment,
         // stride or coverage of the last attribute at pipeline creation.
         // Use the existing per-bind shader fetch for these layouts alone.
         // A constant step has an emitted stride of zero and remains fixed.

@@ -16,6 +16,7 @@
 #include <string>
 #include <vector>
 
+namespace idroid::hostlink { struct GpuFrame; }
 namespace idroid::gpu {
 
 // The class of the accelerator's registry entry Metal matches.
@@ -31,11 +32,15 @@ bool use_record(const char* host_path);
 bool use_host(const char* socket_path);
 // Whether there is a device: the registry has the accelerator only then.
 bool present();
-// Apfelkern: a live display client for Intel WindowServer, opt-in during boot.
+// Native x86 H.264 registration requires a verified driver and live host, checked before fork.
+bool native_h264();
+// The Intel GL renderer requires a live Metal device and both guest bundles.
+bool native_opengl();
+// Tuxintosh: a live display client for Intel WindowServer, opt-in during boot.
 void enable_glass();
 bool compositor();
 bool glass();
-// Apfelkern: the active Vulkan device's reporting name and discrete memory.
+// Tuxintosh: the active Vulkan device's reporting name and discrete memory.
 // Empty/zero if unavailable. The Metal device's compatibility name stays intact.
 std::string display_model(uint32_t& vram_mib);
 // --gpu-not NAME: a program (its file's name) that finds no accelerator, so Metal gives it no
@@ -103,18 +108,19 @@ bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns
 // host's device keeps a copy of the surface in the GPU's memory, which meets the pages at a
 // CPU's lock of the surface.
 //
-// Apfelkern: the surface RAM's size and, if fd is not null, an identity-checked
+// Tuxintosh: the surface RAM's size and, if fd is not null, an identity-checked
 // duplicate. The caller closes it after mmap or fallocate, including on failure.
 bool surface_ram(int* fd, uint64_t* size);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
-// Apfelkern: do not show an unconfirmed readback.
-bool scanout_read(uint32_t id);
+// Tuxintosh: do not show an unconfirmed readback.
+bool scanout_read(uint32_t id, unsigned head = 0);
+bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame);
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);
-// Apfelkern: short, conservative check for an already quarantined range.
+// Tuxintosh: short, conservative check for an already quarantined range.
 bool surface_retired(uint32_t id);
 // The bytes IOSurface aligns the bytes per row and the plane offsets it works out to, so that the
 // host's GPU can lie a linear image over a surface's pages in place (kernel/iosurface.cpp). It is
@@ -122,18 +128,5 @@ bool surface_retired(uint32_t id);
 // past 64 and at most a page, else IOSurface's own 64. It is 64 without a device. Set before the
 // first fork, and so the same in every process.
 uint32_t surface_row_alignment();
-
-// Hardware video codec capabilities reported by the host (RgfxVideoCaps), published on
-// RgfxAccelerator in kernel/iokit.cpp so x86-64 AppleGVA / VideoToolbox loads reims-graphics'
-// AVD_CreateAVDAccelerator driver instead of reporting no H.264/HEVC decoder.
-struct VideoCapsSummary {
-  bool decodes_video = false;
-  bool encodes_h264 = false;
-  uint32_t hevc_decode_profiles[3] = {};
-  uint32_t hevc_decode_profile_count = 0;
-  uint32_t hevc_decode_max_level = 0;
-  uint32_t hevc_encode_max_level = 0;
-};
-VideoCapsSummary video_caps();
 
 }  // namespace idroid::gpu

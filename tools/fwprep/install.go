@@ -73,7 +73,7 @@ func install(args []string) error {
 	socket := fl.String("local-ipsw-socket", "", "private Unix socket for IPSW descriptor")
 	keep := fl.Bool("keep", false, "keep the images afterwards")
 	device := fl.String("device", phoneDevice, "the device the firmware is for")
-	arch := fl.String("arch", "arm64e", "Apfelkern: x86_64 prepares the x86_64 cache and leaves the arm64e one as the firmware's")
+	arch := fl.String("arch", "arm64e", "Tuxintosh: x86_64 prepares the x86_64 cache and leaves the arm64e one as the firmware's")
 	fl.Parse(args)
 	if *firmware == "" || *root == "" || *ikernel == "" {
 		usage()
@@ -147,7 +147,7 @@ func install(args []string) error {
 		if *device == macDevice {
 			cryptexRoot := filepath.Join(*root, "System/Volumes/Preboot/Cryptexes/OS")
 			var skip func(string) bool
-			if *arch == "x86_64" { // Apfelkern: no use for the arm64e cache (5 GB)
+			if *arch == "x86_64" { // Tuxintosh: no use for the arm64e cache (5 GB)
 				skip = skipArm64Cache
 			}
 			err = extract(im, "", cryptexRoot, skip, progressBytes)
@@ -166,7 +166,7 @@ func install(args []string) error {
 				}
 			}
 			cacheDir = filepath.Join(cryptexRoot, "System/Library/dyld")
-			if *arch == "x86_64" { // Apfelkern: the x86_64 libraries and cache, over the OS cryptex
+			if *arch == "x86_64" { // Tuxintosh: the x86_64 libraries and cache, over the OS cryptex
 				step("rosetta")
 				if err := installRosettaCryptex(*device, img, cryptexRoot); err != nil {
 					return fmt.Errorf("Rosetta cryptex: %w", err)
@@ -183,7 +183,7 @@ func install(args []string) error {
 	}
 
 	step("cache")
-	if *arch == "x86_64" { // Apfelkern
+	if *arch == "x86_64" { // Tuxintosh
 		if err := prepareX86Cache(cacheDir,
 			func(done, total int) { fmt.Printf("progress %d %d\n", done, total) }); err != nil {
 			return fmt.Errorf("shared cache: %w", err)

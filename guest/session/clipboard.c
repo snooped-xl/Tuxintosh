@@ -3,7 +3,7 @@
 // second time with the argument --clipboard, and that process runs clipboard_run.
 //
 // The text travels through two files in a folder of the user (kClipboardFolder below, under
-// the home folder). The root of the guest is a folder of the host, so the window of Apfelkern
+// the home folder). The root of the guest is a folder of the host, so the window of Tuxintosh
 // (shell/ClipboardShare.cpp) reads and writes the same files.
 //
 //   to-guest   The window writes the text of the host clipboard here. This program puts it
@@ -92,7 +92,7 @@ int clipboard_run(const char* home) {
   void* objc = dlopen("/usr/lib/libobjc.A.dylib", 1);
   void* appkit = dlopen("/System/Library/Frameworks/AppKit.framework/Versions/C/AppKit", 1);
   if (!objc || !appkit) {
-    dprintf(2, "apfelkern-session: clipboard: AppKit did not load\n");
+    dprintf(2, "tuxintosh-session: clipboard: AppKit did not load\n");
     return 1;
   }
   get_class = dlsym(objc, "objc_getClass");
@@ -116,10 +116,10 @@ int clipboard_run(const char* home) {
   id board = send0(get_class("NSPasteboard"), "generalPasteboard");
   id plain = send1(get_class("NSString"), "stringWithUTF8String:", "public.utf8-plain-text");
   if (!board || !plain) {
-    dprintf(2, "apfelkern-session: clipboard: no general pasteboard\n");
+    dprintf(2, "tuxintosh-session: clipboard: no general pasteboard\n");
     return 1;
   }
-  dprintf(2, "apfelkern-session: clipboard: sharing through %s\n", folder);
+  dprintf(2, "tuxintosh-session: clipboard: sharing through %s\n", folder);
   // The count that the pasteboard gives goes up with each change. The text of the guest
   // goes to the host from the first change on, not the text that was there at the start.
   long seen = ((long (*)(id, void*))message)(board, selector("changeCount"));

@@ -47,14 +47,15 @@ with tempfile.TemporaryDirectory(prefix='portal-confine-') as tmp, \
     base = Path(tmp)
     log = base / 'client.log'
     env = dict(PATH=os.environ['PATH'], HOME=tmp, XDG_RUNTIME_DIR=tmp,
-               APFELKERN_SHM_ONLY='1', TUX_SESSION_DIR=tmp, __GL_SHADER_DISK_CACHE='0',
+               FONTCONFIG_FILE=str(Path(__file__).resolve().with_name("fonts.conf")),
+               TUXINTOSH_SHM_ONLY='1', TUX_SESSION_DIR=tmp, __GL_SHADER_DISK_CACHE='0',
                QT_QPA_PLATFORM='offscreen')
     host.bind(tmp + '/capture.sock')
     host.settimeout(.3)
     server = subprocess.Popen([sys.argv[1], tmp], env=env)
     client = None
     try:
-        wait(lambda: (base / 'apfelkern-0').is_socket())
+        wait(lambda: (base / 'tuxintosh-0').is_socket())
         with log.open('wb') as output:
             client = subprocess.Popen([sys.argv[2], 'confine'], env=env, stdout=output)
         wait(lambda: (base / 'win-3.json').is_file())

@@ -1,6 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "gpu.h"
+#include "hostlink.h"
+#include "h264_bundle.h"
+#include "h264_caps.h"
+#include "identity.h"
+#include "path.h"
+#include <cstdlib>
 
 #include <errno.h>
 #include <fcntl.h>
@@ -94,10 +100,12 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
-bool g_glass = false;  // Apfelkern: requested Intel display pipe.
+bool g_native_h264 = false;
+bool g_native_opengl = false;
+bool g_glass = false;  // Tuxintosh: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
-constexpr int kMaxKept = 32;
-char g_kept[kMaxKept][128];
+constexpr int kMaxKept = 16;
+char g_kept[kMaxKept][64];
 int g_nkept = 0;
 Record g_record;
 std::vector<uint8_t> g_info;  // the device info, then the video caps
@@ -113,92 +121,6 @@ constexpr uint32_t kDeviceInfoVersion = 3;
 constexpr size_t kDeviceInfoRowAlignmentAt = 0x454;
 // From the device info, at adopt (before the first fork).
 uint32_t g_surface_rows = kSurfaceRowsLeast;
-VideoCapsSummary g_video_caps;
-
-// RgfxVideoCaps (reims_graphics_wire.h), immediately after RgfxDeviceInfo in g_info.
-constexpr uint32_t kVideoCapsVersion = 1;
-constexpr uint32_t kVideoCapsCodecs = 16;
-constexpr uint32_t kVideoCodecH264 = 1;
-constexpr uint32_t kVideoCodecHevc = 2;
-constexpr uint32_t kVideoDecode = 1;
-constexpr uint32_t kVideoEncode = 2;
-constexpr uint32_t kVideoHevcMain = 1u << 0;
-constexpr uint32_t kVideoHevcMain10 = 1u << 1;
-constexpr uint32_t kVideoFormatNv12 = 1u << 0;
-constexpr uint32_t kVideoFormatP010 = 1u << 1;
-constexpr uint32_t kVideoRateCqpBit = 1u << 1;
-constexpr uint32_t kVideoEncodeCapInPlace = 1u << 0;
-
-struct WireVideoCodecCaps {
-  uint32_t codec, direction, profiles, max_level;
-  uint32_t min_size[2], max_size[2];
-  uint32_t max_dpb_pictures, max_references, formats, bitstream_alignment;
-};
-static_assert(sizeof(WireVideoCodecCaps) == 48);
-
-struct WireVideoOutputLayout {
-  uint32_t granularity[2], alignment, reserved_0c;
-};
-static_assert(sizeof(WireVideoOutputLayout) == 16);
-
-struct WireVideoEncodeCaps {
-  uint32_t rate_controls, max_b_frames, flags, reserved_0c;
-};
-static_assert(sizeof(WireVideoEncodeCaps) == 16);
-
-struct WireVideoDecodeCaps {
-  uint32_t min_tile_width, reserved_04, reserved_08, reserved_0c;
-};
-static_assert(sizeof(WireVideoDecodeCaps) == 16);
-
-struct WireVideoCaps {
-  uint32_t version, codec_count;
-  WireVideoCodecCaps codecs[kVideoCapsCodecs];
-  uint32_t flags, reserved_30c;
-  WireVideoOutputLayout layouts[kVideoCapsCodecs];
-  WireVideoEncodeCaps encode[kVideoCapsCodecs];
-  WireVideoDecodeCaps decode[kVideoCapsCodecs];
-};
-static_assert(sizeof(WireVideoCaps) == 0x610);
-
-VideoCapsSummary video_caps_of(const std::vector<uint8_t>& info, uint32_t info_size,
-                               uint32_t caps_size) {
-  VideoCapsSummary out{};
-  if (caps_size < sizeof(WireVideoCaps) || info.size() < static_cast<size_t>(info_size) + sizeof(WireVideoCaps))
-    return out;
-  WireVideoCaps caps{};
-  memcpy(&caps, info.data() + info_size, sizeof caps);
-  if (caps.version < kVideoCapsVersion) return out;
-  const uint32_t n = std::min(caps.codec_count, kVideoCapsCodecs);
-  for (uint32_t i = 0; i < n; ++i) {
-    const WireVideoCodecCaps& c = caps.codecs[i];
-    if (c.direction == kVideoDecode && c.profiles != 0 &&
-        (c.codec == kVideoCodecH264 || c.codec == kVideoCodecHevc)) {
-      out.decodes_video = true;
-    }
-    if (c.codec == kVideoCodecH264 && c.direction == kVideoEncode && c.profiles != 0 &&
-        caps.encode[i].rate_controls != 0) {
-      out.encodes_h264 = true;
-    }
-    if (c.codec == kVideoCodecHevc && c.direction == kVideoDecode && out.hevc_decode_profile_count == 0) {
-      if (c.profiles & kVideoHevcMain) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 1;
-      if (c.profiles & kVideoHevcMain10) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 2;
-      if (c.profiles & kVideoHevcMain) out.hevc_decode_profiles[out.hevc_decode_profile_count++] = 3;
-      if (out.hevc_decode_profile_count > 0) out.hevc_decode_max_level = c.max_level;
-    }
-    if (c.codec == kVideoCodecHevc && c.direction == kVideoEncode && out.hevc_encode_max_level == 0) {
-      const uint32_t want_profiles = kVideoHevcMain | kVideoHevcMain10;
-      const uint32_t want_formats = kVideoFormatNv12 | kVideoFormatP010;
-      if ((c.profiles & want_profiles) == want_profiles &&
-          (c.formats & want_formats) == want_formats &&
-          (caps.encode[i].rate_controls & kVideoRateCqpBit) &&
-          (caps.encode[i].flags & kVideoEncodeCapInPlace)) {
-        out.hevc_encode_max_level = c.max_level;
-      }
-    }
-  }
-  return out;
-}
 
 // The alignment the device info asks IOSurface for, as the guest kext reads it.
 uint32_t row_alignment_of(const std::vector<uint8_t>& info, uint32_t info_size) {
@@ -237,7 +159,7 @@ void give_back() {
 }
 
 // Takes the device of a record's bytes. `from` names where they came from, for the log.
-bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
+bool adopt(const char* from, const std::vector<uint8_t>& bytes, bool live = false) {
   Record r{};
   bool ok = bytes.size() >= sizeof r;
   if (ok) {
@@ -255,8 +177,15 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
          kRgfxWireVersion);
     return false;
   }
-  if (r.region_size < kRgfxAllocationsOffset || (r.region_size & (r.region_size - 1)) != 0 ||
-      r.region_size > (16ull << 30)) {
+  // The live Linux socket maps sparse, MiB-aligned grants. Only a
+  // recorded PCI device requires a power-of-two BAR of at most 4 GiB.
+  const bool pci = r.region_size <= (4ull << 30) && !(r.region_size & (r.region_size - 1));
+  bool sparse = false;
+#ifdef __x86_64__
+  sparse = live && r.region_size >= (1ull << 30) &&
+           r.region_size <= (32ull << 30) && !(r.region_size & ((1ull << 20) - 1));
+#endif
+  if (r.region_size < kRgfxAllocationsOffset || (!pci && !sparse)) {
     logf("ikernel: %s: a region of %llu bytes", from, (unsigned long long)r.region_size);
     return false;
   }
@@ -264,14 +193,9 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
   g_info.assign(bytes.begin() + sizeof r, bytes.end());
   g_present = true;
   g_surface_rows = row_alignment_of(g_info, r.device_info_size);
-  g_video_caps = video_caps_of(g_info, r.device_info_size, r.video_caps_size);
   if (g_surface_rows > kSurfaceRowsLeast)
     logf("ikernel: IOSurface aligns the bytes per row and plane offsets it works out to %u, as the "
          "GPU's host takes linear images in place", g_surface_rows);
-  if (g_video_caps.decodes_video)
-    logf("ikernel: hardware video ready for AppleGVA (hevc_dec_profiles=%u, h264_enc=%d, hevc_enc_lvl=%u)",
-         g_video_caps.hevc_decode_profile_count, int(g_video_caps.encodes_h264),
-         g_video_caps.hevc_encode_max_level);
   return true;
 }
 
@@ -289,7 +213,7 @@ std::string g_host;
 // flight, kept for the next. A fork's child has none of its parent's.
 std::mutex g_plain_lock;
 std::vector<int> g_plain;
-// Apfelkern: anonymous readback requests that missed a display deadline.
+// Tuxintosh: anonymous readback requests that missed a display deadline.
 // Never reuse them or mistake a late acknowledgement for the next frame.
 // Leave the host its peer until the in-flight download retires normally.
 struct ScanoutLease {
@@ -297,10 +221,12 @@ struct ScanoutLease {
   uint32_t surface = 0;
   bool busy = false;
 };
-ScanoutLease g_reads[2];
+// A pipe and its panel can each have one read in flight. Late replies on
+// one display must never consume the other display's connection slots.
+ScanoutLease g_reads[2][2];
 
 void reset_reads() {
-  for (auto& r : g_reads) {
+  for (auto& display : g_reads) for (auto& r : display) {
     if (r.fd >= 0) ::close(r.fd);
     r = {};
   }
@@ -311,7 +237,7 @@ int g_plain_pid = 0;
 std::mutex g_ram_lock;
 int g_ram_fd = -1;
 uint64_t g_ram_size = 0;
-// Apfelkern: as in iDroid's gpu.cpp (0318f3a), keep the backing above
+// Tuxintosh: as in iDroid's gpu.cpp (0318f3a), keep the backing above
 // posix_spawn's CLOEXEC_DEFAULT sweep. With a low RLIMIT_NOFILE it can
 // still be a low descriptor; file actions can close it and reuse its number.
 constexpr int kPrivateFd = 2000;
@@ -346,7 +272,7 @@ uint32_t g_generation = 0;        // bumped at the client's end: a connection of
 std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the window
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
-// Apfelkern: a full local listen backlog must not stall the panel thread.
+// Tuxintosh: a full local listen backlog must not stall the panel thread.
 int dial(bool bounded = false) {
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | (bounded ? SOCK_NONBLOCK : 0), 0);
   if (fd < 0) return -1;
@@ -364,7 +290,7 @@ int dial(bool bounded = false) {
   return fd;
 }
 
-// Apfelkern: only anonymous surface operations have a transport deadline.
+// Tuxintosh: only anonymous surface operations have a transport deadline.
 // Use one absolute time for all waits so signals cannot keep the worker asleep.
 using PacketClock = std::chrono::steady_clock;
 bool wait_packet(int fd, PacketClock::time_point deadline) {
@@ -390,9 +316,9 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   msg.msg_iov = out;
   msg.msg_iovlen = rq.struct_in_size ? 2 : 1;
   ssize_t n;
-  // Apfelkern: surface_ram() can hold the IOSurface map lock. Its metadata
+  // Tuxintosh: surface_ram() can hold the IOSurface map lock. Its metadata
   // request requires no GPU work, and callers can retry a failed lookup.
-  const bool ram = rq.op == gpulink::kSurfaceRam;
+  const bool ram = rq.op == gpulink::kSurfaceRam || rq.op == gpulink::kPanelCopy;
   PacketClock::time_point deadline{};
   if (ram) deadline = PacketClock::now() + std::chrono::milliseconds(500);
   // A completion wait can depend on the old GPU client being closed by
@@ -428,7 +354,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   int got = -1;
   for (cmsghdr* cm = CMSG_FIRSTHDR(&reply); cm; cm = CMSG_NXTHDR(&reply, cm))
     if (cm->cmsg_level == SOL_SOCKET && cm->cmsg_type == SCM_RIGHTS) memcpy(&got, CMSG_DATA(cm), sizeof got);
-  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & MSG_TRUNC) == 0;
+  bool ok = n >= static_cast<ssize_t>(sizeof rp) && (reply.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) == 0;
   if (ok) {
     memcpy(&rp, recv_buf, sizeof rp);
     ok = sizeof rp + rp.struct_out_size == static_cast<size_t>(n) && rp.scalars_out <= gpulink::kScalars;
@@ -600,9 +526,12 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
     // The window: the region's size of this process's addresses, nothing of it mapped yet.
-    // Place >2 GiB sparse GPU windows above kHeapRangeHi (30 GiB) so the default and heap ranges stay clean.
-    const uint64_t hint = g_record.region_size > (2ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
-    if (!g_window) g_window = vm::allocate(g_record.region_size, hint);
+    // Keep large socket reservations above the application's ordinary
+    // heap and the remote mapping arena. Only live grants map real pages.
+    if (!g_window) {
+      const auto hint = g_record.region_size > (1ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
+      g_window = vm::allocate(g_record.region_size, hint);
+    }
     if (!g_window) return kIOReturnNoMemory;
     if (out.size() > 4) {
       out[3] = g_window;
@@ -641,6 +570,8 @@ bool use_record(const char* host_path) {
 }
 
 bool use_host(const char* socket_path) {
+  g_native_opengl = false;
+  g_native_h264 = false;
   g_host = socket_path;
   if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
@@ -658,22 +589,45 @@ bool use_host(const char* socket_path) {
   rq.op = gpulink::kHello;
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes, true);
   ::close(fd);
   if (!ok) {
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
   }
   if (ok) g_gone = shm::make<GonePorts>();
+#if defined(__x86_64__) && __has_include("../graphics/reims-vgpu/guest/kext/src/RgfxGLSurfaces.hpp")
+  if (ok && identity::mac()) {
+    const std::string ext = std::string(path::root()) + "/System/Library/Extensions/";
+    auto installed = [&](const char* name) {
+      struct stat st{};
+      const std::string file = ext + name + ".bundle/Contents/MacOS/" + name;
+      return stat(file.c_str(), &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0;
+    };
+    g_native_opengl = installed("AppleMetalOpenGLRenderer") && installed("reims-graphics");
+  }
+#endif
+  if (ok && tuxintosh::h264::requested(std::getenv("TUX_NATIVE_H264"))) {
+    const bool eligible = identity::mac() && !kept_from("VTEncoderXPCService") &&
+                          !kept_from("VTDecoderXPCService");
+    const bool caps = eligible && tuxintosh::h264::supports(
+        g_info.data(), g_info.size(), g_record.device_info_size, g_record.video_caps_size);
+    g_native_h264 = caps && tuxintosh::h264::prepared(path::root());
+    logf("ikernel: native H.264 registration: %s",
+         !eligible ? "guest or service excluded" : !caps ? "compatible host caps unavailable" :
+         !g_native_h264 ? "driver or preferences unavailable" : "enabled");
+  }
   return ok;
 }
 
 bool present() { return g_present; }
-// Apfelkern: allow the display pipe only when the Vulkan host is online.
+bool native_opengl() { return g_native_opengl && g_present && !g_host.empty(); }
+bool native_h264() { return g_native_h264 && g_present && !g_host.empty(); }
+// Tuxintosh: allow the display pipe only when the Vulkan host is online.
 void enable_glass() { g_glass = g_present && !g_host.empty(); }
 bool glass() { return g_glass; }
 
-// Apfelkern: Reims RgfxDeviceInfo v3 (reims_graphics_wire.h). The Vulkan
+// Tuxintosh: Reims RgfxDeviceInfo v3 (reims_graphics_wire.h). The Vulkan
 // provider fills sizes[0] with device-local heap bytes on discrete GPUs.
 // On unified GPUs this is a working-set budget, not dedicated video RAM.
 std::string display_model(uint32_t& vram_mib) {
@@ -699,7 +653,7 @@ std::string display_model(uint32_t& vram_mib) {
   return std::string(name, used);
 }
 bool compositor() {
-  // Apfelkern: the display pipe belongs to the system compositor.
+  // Tuxintosh: the display pipe belongs to the system compositor.
   const char* base = strrchr(g_exe_path, '/');
   return g_glass && base && !strcmp(base + 1, "WindowServer");
 }
@@ -718,16 +672,7 @@ bool kept_from(const char* program) {
 
 bool kept_from_here() {
   const char* base = strrchr(g_exe_path, '/');
-  const char* name = base ? base + 1 : g_exe_path;
-  for (int i = 0; i < g_nkept; ++i) {
-    const size_t len = strlen(g_kept[i]);
-    if (len > 1 && g_kept[i][0] == '/' && g_kept[i][len - 1] == '/') {
-      if (strncmp(g_exe_path, g_kept[i], len) == 0) return true;
-    } else if (strcmp(g_kept[i], name) == 0) {
-      return true;
-    }
-  }
-  return false;
+  return kept_from(base ? base + 1 : g_exe_path);
 }
 
 int32_t open(uint32_t type) {
@@ -778,7 +723,7 @@ void reset_after_fork() {
   new (&g_lock) std::mutex();
   new (&g_plain_lock) std::mutex();
   new (&g_ram_lock) std::mutex();
-  // Apfelkern: this runs before spawn file actions. Do not defer closing
+  // Tuxintosh: this runs before spawn file actions. Do not defer closing
   // these sockets until their low numbers might belong to the new image.
   for (int fd : g_plain) ::close(fd);
   g_plain.clear();
@@ -898,8 +843,7 @@ int32_t method(uint32_t type, uint32_t selector, const std::vector<uint64_t>& in
       }
       if (slot < 0) return kIOReturnNoResources;
       g_slot = slot;
-      const uint64_t hint = g_record.region_size > (2ull << 30) ? vm::kHeapRangeHi : vm::kAllocHint;
-      g_window = vm::allocate(g_record.region_size, hint);
+      g_window = vm::allocate(g_record.region_size);
       if (!g_window) {
         give_back();
         return kIOReturnNoMemory;
@@ -1007,7 +951,7 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 }
 
 namespace {
-// Apfelkern: these two anonymous requests carry no structures or file
+// Tuxintosh: these two anonymous requests carry no structures or file
 // descriptors. Keep every attached client, including its completion wait,
 // on the original blocking exchange. No retry after uncertain submission.
 int32_t bounded_surface_call(int fd, gpulink::Op op, std::initializer_list<uint64_t> in,
@@ -1033,10 +977,11 @@ int32_t bounded_surface_call(int fd, gpulink::Op op, std::initializer_list<uint6
 
 // g_plain_lock held. One stalled surface must not occupy both slots.
 // Do not touch replies that still have a waiting reader.
-ScanoutLease* scanout_slot(uint32_t surface) {
+ScanoutLease* scanout_slot(uint32_t surface, unsigned head) {
+  if (head >= 2) return nullptr;
   ScanoutLease* free = nullptr;
   bool blocked = false;
-  for (auto& r : g_reads) {
+  for (auto& r : g_reads[head]) {
     if (r.busy) continue;
     if (r.fd >= 0) {
       char ignored;
@@ -1053,7 +998,8 @@ ScanoutLease* scanout_slot(uint32_t surface) {
   return blocked ? nullptr : free;
 }
 
-int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout_ms = 0) {
+int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout_ms = 0,
+                 unsigned head = 0) {
   const bool scanout = timeout_ms && op == gpulink::kSurfaceLock;
   ScanoutLease* lease = nullptr;
   if (g_host.empty()) return kIOReturnUnsupported;
@@ -1067,7 +1013,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout
       reset_reads();
     }
     if (scanout) {
-      lease = scanout_slot(static_cast<uint32_t>(*in.begin()));
+      lease = scanout_slot(static_cast<uint32_t>(*in.begin()), head);
       if (!lease) return kIOReturnNotReady;
     }
     if (!g_plain.empty()) {
@@ -1108,7 +1054,7 @@ int32_t any_call(gpulink::Op op, std::initializer_list<uint64_t> in, int timeout
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
-  // Apfelkern: never mmap or punch holes through a borrowed descriptor.
+  // Tuxintosh: never mmap or punch holes through a borrowed descriptor.
   // Pin the file before checking its identity. A file action that replaces
   // the cache slot cannot redirect the operation to another file.
   for (int attempt = 0; attempt < 2; ++attempt) {
@@ -1158,10 +1104,58 @@ bool surface_ram(int* fd, uint64_t* size) {
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 
-// Apfelkern: the pipe accepts two pending transactions and waits up to
+#ifdef __x86_64__
+bool scanout_copy(uint32_t id, hostlink::GpuFrame& frame) {
+  if (!id || g_host.empty() || (frame.slot != 0 && frame.slot != 2) ||
+      frame.width < 320 || frame.width > 4095 || frame.height < 320 || frame.height > 4095)
+    return false;
+  int fd = -1;
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (g_plain_pid == getpid() && !g_plain.empty()) {
+      fd = g_plain.back();
+      g_plain.pop_back();
+    }
+  }
+  if (fd < 0) fd = dial(true);
+  if (fd < 0) return false;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kPanelCopy;
+  rq.scalars_in = 4;
+  rq.in[0] = id;
+  rq.in[1] = frame.slot;
+  rq.in[2] = frame.width;
+  rq.in[3] = frame.height;
+  rq.scalars_out = 3;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  int memory = -1;
+  const bool answered = exchange(fd, rq, nullptr, rp, bytes, &memory);
+  {
+    std::lock_guard<std::mutex> hold(g_plain_lock);
+    if (answered && g_plain_pid == getpid() && g_plain.size() < 4) g_plain.push_back(fd);
+    else ::close(fd);
+  }
+  const uint64_t need = uint64_t(frame.width) * uint64_t(frame.height) * 4u;
+  if (!answered || rp.result || memory < 0 || !bytes.empty() || rp.scalars_out != 3 ||
+      rp.out[0] > (128u << 20) || rp.out[1] > rp.out[0] || rp.out[1] % 4 ||
+      rp.out[0] - rp.out[1] < need || !rp.out[2]) {
+    if (memory >= 0) ::close(memory);
+    return false;
+  }
+  frame.fd = prefer_private(memory);
+  frame.size = rp.out[0];
+  frame.offset = rp.out[1];
+  frame.serial = rp.out[2];
+  return frame.fd >= 0;
+}
+#endif
+
+// Tuxintosh: the pipe accepts two pending transactions and waits up to
 // five seconds for progress. Keep a missed readback below that limit.
-bool scanout_read(uint32_t id) {
-  const int32_t result = any_call(gpulink::kSurfaceLock, {id, 1, 1}, 1000);
+bool scanout_read(uint32_t id, unsigned head) {
+  const int32_t result = any_call(gpulink::kSurfaceLock, {id, 1, 1}, 1000, head);
   if (result) {
     static std::atomic<unsigned> failures{0};
     if (failures.fetch_add(1, std::memory_order_relaxed) < 8)
@@ -1173,10 +1167,8 @@ bool scanout_read(uint32_t id) {
 // The host itself waits three seconds. On transport loss, the existing
 // IOSurface retirement path quarantines the pages instead of reusing them.
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}, 3500) == 0; }
-// Apfelkern: the host only queries ownership. A missed response leaves the
+// Tuxintosh: the host only queries ownership. A missed response leaves the
 // slot quarantined, so a later allocator can safely ask again.
 bool surface_retired(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id, 1}, 2) == 0; }
-
-VideoCapsSummary video_caps() { return g_video_caps; }
 
 }  // namespace idroid::gpu

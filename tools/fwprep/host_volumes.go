@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: update our two disk image helpers in a stopped Intel system.
+// Tuxintosh: update our two disk image helpers in a stopped Intel system.
 // Apple's hdiutil, the viewer bundle metadata and LaunchServices are untouched.
 package main
 
@@ -21,7 +21,8 @@ import (
 )
 
 const (
-	volumeOpener = "Applications/Apfelkern Disk Image Opener.app/Contents/MacOS/ApfelkernDiskImageOpener"
+	legacyOpener = "Applications/Apfelkern Disk Image Opener.app/Contents/MacOS/ApfelkernDiskImageOpener"
+	volumeOpener = "Applications/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener"
 	volumeCLI    = "usr/libexec/apfelkern-disk"
 )
 
@@ -29,7 +30,7 @@ func hostVolumesCmd(args []string) error {
 	f := flag.NewFlagSet("host-volumes", flag.ContinueOnError)
 	root := f.String("root", "", "stopped Intel system")
 	cli := f.String("cli", "", "built apfelkern-disk")
-	opener := f.String("opener", "", "built ApfelkernDiskImageOpener executable")
+	opener := f.String("opener", "", "built TuxintoshDiskImageOpener executable")
 	backup := f.String("backup", "", "new backup directory outside the guest root")
 	if err := f.Parse(args); err != nil {
 		return err
@@ -79,7 +80,7 @@ func validateVolumeFile(data []byte, cli, installed bool) error {
 	}
 	for _, marker := range markers {
 		if !bytes.Contains(data, []byte(marker)) {
-			return errors.New("unrecognized Apfelkern disk image helper")
+			return errors.New("unrecognized Tuxintosh disk image helper")
 		}
 	}
 	return nil
@@ -198,6 +199,12 @@ func installHostVolumes(root, cli, opener, backup string, rename volumeRename) (
 			return err
 		}
 		dir, err := openMetal(int(guest.Fd()), filepath.Dir(spec.path), unix.O_DIRECTORY)
+		// This command refreshes executables in place. The guest installer
+		// separately migrates the entire bundle, including Info.plist.
+		if !isCLI && errors.Is(err, unix.ENOENT) {
+			spec.path = legacyOpener
+			dir, err = openMetal(int(guest.Fd()), filepath.Dir(spec.path), unix.O_DIRECTORY)
+		}
 		if err != nil {
 			return err
 		}
@@ -292,7 +299,7 @@ func installHostVolumes(root, cli, opener, backup string, rename volumeRename) (
 		if u.old != nil && bytes.Equal(u.old.data, u.next.data) {
 			continue
 		}
-		name := ".apfelkern-volumes-" + rand.Text()
+		name := ".tuxintosh-volumes-" + rand.Text()
 		if err := writeVolumeFile(int(u.dir.Fd()), name, u.next.data, u.old); err != nil {
 			return err
 		}

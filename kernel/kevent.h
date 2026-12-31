@@ -11,7 +11,7 @@
 namespace idroid::kevent {
 
 trap::Sys kqueue_create();
-// Apfelkern: track guest dup/fcntl aliases of a plain kqueue.
+// Tuxintosh: track guest dup/fcntl aliases of a plain kqueue.
 int queue_duplicated(int from, int to);
 // Register the process's NECP notification source on the existing epoll thread.
 bool watch_network(int fd);
@@ -30,7 +30,7 @@ int fd_closed(int fd);
 // The host file behind fd was replaced (dup3) while its knotes stay: registers the new one.
 void fd_replaced(int fd);
 trap::Sys workloop_ctl(const uint64_t* a);  // kqueue_workloop_ctl
-// Apfelkern: called on the thread receiving a caught guest signal.
+// Tuxintosh: called on the thread receiving a caught guest signal.
 void interrupt_wait();
 // No knotes, kqueues or helper threads. Only a fresh fork child may
 // discard inherited private pages. Exec in place uses the original reset.

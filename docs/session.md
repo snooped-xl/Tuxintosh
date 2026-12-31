@@ -6,6 +6,10 @@ This is experimental. Tests cover simulated monitor reports, installation into t
 
 ## Install
 
+For a guided, one-command setup with prerequisite checks and display manager instructions (SDDM, GDM, LightDM, greetd), see [docs/standalone-de.md](standalone-de.md) or run `./scripts/setup-standalone-de.sh`.
+
+Manual steps:
+
 1. Follow [Build and install](../README.md#build-and-install). Finish setup and verify the Mac opens as an app, then close it. Keep the built checkout in place.
 2. Use a display manager that reads `/usr/share/wayland-sessions`. Install a Lua-capable Hyprland providing `/usr/bin/start-hyprland` and `/usr/bin/hyprctl`, XWayland, libX11, the Qt Wayland plugin, `dbus-run-session`, and Python 3 with PyGObject and GTK 3. Install GTK Layer Shell for the recovery overlay and startup status. The controller calls `/usr/bin/python3`.
 3. For two monitors, also run `./scripts/build-dual.sh` after the base build. A fresh build with `./scripts/build-tuxintosh.sh --dual` includes this step.
@@ -27,17 +31,21 @@ When ready, save work, sign out, choose **Tuxintosh** at the greeter and sign in
 If two builds share an existing guest, each can load its own Finder and menu bar helper without changing the guest installation. After building, copy the single-display helper next to both kernels in that checkout.
 
 ```sh
-install -m755 build/guest-session/apfelkern-session build/metal/kernel/loginwindow-single
-install -m755 build/guest-session/apfelkern-session build/runtime/kernel/loginwindow-single
+install -m755 build/guest-session/tuxintosh-session build/metal/kernel/loginwindow-single
+install -m755 build/guest-session/tuxintosh-session build/runtime/kernel/loginwindow-single
 ```
 
 Repeat after rebuilding the helper. Remove those two copies to use the installed guest helper again. The dual-display build already includes its own `loginwindow-dual`. Helper selection applies only to the Tuxintosh login executable.
 
+## Mouse preferences
+
+At login the private compositor imports compatible per-device speed, acceleration profile, natural scrolling and handedness settings from Plasma’s `kcminputrc`. It keeps compositor defaults for missing settings or unrecognized device names. Other desktops’ settings are not imported.
+
 ## Monitor selection
 
-At each Mac boot the controller reads active outputs from its own compositor. It uses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side and checks their positions before asking for a second guest display. Both physical displays stay on their preferred modes.
+Each time the login controller starts macOS, it reads active outputs from its own compositor. It allows about a second for a second display to appear and chooses the leftmost compatible output first. With exactly two unmirrored, unrotated displays at scale 1 and equal pixel dimensions, it arranges them side by side. It waits for two matching reports of their positions, sizes and refresh rates before enabling both guest displays. The private compositor starts at the preferred resolution and requests the highest advertised refresh rate at that size on each connector. If the pair fails to settle, it retries the preferred timings before falling back to one display. For one screen, the controller also checks the size and refresh rate twice after the mode change. If a second screen appears during this check, it stays out of the current Mac boot. The next boot checks both screens again.
 
-The guest uses the detected size from 320 through 4095 pixels on each axis. The virtual refresh rate rounds to whole hertz and uses the lower rate for a pair. The virtual display clock can cap it below the physical rate, including a ceiling of 300 Hz. With missing or incompatible reports, extra outputs, a missing dual build or failed alignment, the controller requests one guest display. If no supported mode is available it requests 1920×1080 at 60 Hz.
+The guest uses the detected size from 320 through 4095 pixels on each axis. The virtual refresh rate rounds to whole hertz and uses the lower rate for a pair. The guest supports up to 300 Hz. Clocks above the base EDID limit use a DisplayID extension, including 2560×1440 at 180 Hz. The panel timing describes the requested refresh rate. Rendering performance depends on workload and hardware. With missing or incompatible reports, extra outputs, a missing dual build or failed alignment, the controller requests one guest display. If no supported mode is available it requests 1920×1080 at 60 Hz.
 
 Automatic detection needs no connector names. To change the order, first list the connected ports from your regular Linux desktop. This reads the connector status without changing any settings.
 
@@ -59,7 +67,17 @@ To override the order, rerun the user installer with the connector names. The fo
 ./scripts/install-session.py --previous /path/to/another/built/checkout
 ```
 
-A missing requested connector falls back to one available display. **Ctrl + Alt + Home** restores the compositor's automatic layout and requests a single guest display on the next Mac boot in this login. Restart macOS through recovery after changing cables. Live guest reconfiguration is unsupported.
+A missing connector or failed alignment limits only that startup to one display. The next normal startup through the controller tries again. **Ctrl + Alt + Home** restores the compositor's automatic layout and keeps subsequent guest starts on one display until you log out. The installer's `--single` option persists across logins. Changing cables never triggers a restart.
+
+When the right monitor reconnects during a dual-display XWayland login, the shell checks whether both fullscreen windows have landed on the left. If the left monitor stayed connected and both original sizes, positions, scale factors and refresh rates return, the shell can move the second window back. This leaves both guest displays active throughout, so the mouse and windows can still cross onto the disconnected display. A replacement primary, a new layout, an extra monitor or a native Wayland login requires a fresh check. If the windows do not return to the right displays, use **Ctrl + Alt + Escape** and choose **Restart macOS**.
+
+## Display responsiveness under load
+
+The Mac refresh clock keeps running while the GPU finishes a frame. Each display has its own readback worker and connection slots. If one screen is waiting, the other can still draw, and the input control channel can still answer. Updates that arrive during a read are combined for the next refresh. The panel can retry a missed read up to three times even when the picture has stopped changing.
+
+The two screens still share a physical GPU and the connection to the display window. A game can slow both down if it exhausts those resources. See [desktop resource settings](../desktop/README.md#memory-under-load) for CPU and memory behavior.
+
+Run `tests/check-dual.sh` from the source tree to simulate a stalled display and check refresh callbacks, independent screen updates and recovery on private sockets. This test uses no graphical session.
 
 ## Recovery
 

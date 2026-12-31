@@ -2529,7 +2529,7 @@ fn a_render_pipeline_requires_the_portability_features_it_uses() {
     let (features, vi) = compile(&without(beyond), &d).expect("withheld");
     assert!(!features.contains(&beyond) && !fixed(&vi));
 
-    // Apfelkern: a per-bind layout reads in the shader. It does not use
+    // Tuxintosh: a per-bind layout reads in the shader. It does not use
     // vertexAttributeAccessBeyondStride, even on a profile offering it.
     let mut per_bind = d.clone();
     if let Some(vd) = per_bind.vertex_descriptor.as_mut() {

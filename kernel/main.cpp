@@ -23,12 +23,12 @@
 #include "commpage.h"
 #include "loader.h"
 #include "log.h"
-#include "intel_activation.h"  // Apfelkern: private launchd fileport queues.
+#include "intel_activation.h"  // Tuxintosh: private launchd fileport queues.
 #include "path.h"
 #ifdef __x86_64__
-#include "arch/x86_64/session_accounting.h"  // Apfelkern
+#include "arch/x86_64/session_accounting.h"  // Tuxintosh
 #endif
-#include "arch/x86_64/image_volume.h"  // Apfelkern
+#include "arch/x86_64/image_volume.h"  // Tuxintosh
 #include "signals.h"
 #include "threads.h"
 #include "ipc.h"
@@ -40,16 +40,16 @@
 #include "memobj.h"
 #include "vm.h"
 #if defined(__x86_64__) && defined(__linux__)
-#include "arch/x86_64/nano_hint.h"  // Apfelkern
+#include "arch/x86_64/nano_hint.h"  // Tuxintosh
 #endif
 #ifdef __x86_64__
-#include "pc_hardware.h"  // Apfelkern
-#include "hostnet.h"  // Apfelkern
-#include "hosttime.h"  // Apfelkern
-#include "halt_protocol.h"  // Apfelkern
+#include "pc_hardware.h"  // Tuxintosh
+#include "hostnet.h"  // Tuxintosh
+#include "hosttime.h"  // Tuxintosh
+#include "halt_protocol.h"  // Tuxintosh
 #endif
 
-namespace idroid::trap { void init_document_tracking(); }  // Apfelkern
+namespace idroid::trap { void init_document_tracking(); }  // Tuxintosh
 using namespace idroid;
 
 namespace idroid {
@@ -72,7 +72,7 @@ uint32_t parse_log(const char* s) {
   struct { const char* n; Log l; } kNames[] = {
       {"trap", Log::kTrap}, {"missing", Log::kMissing}, {"load", Log::kLoad},
       {"vm", Log::kVm}, {"path", Log::kPath}, {"enter", Log::kEnter}, {"caller", Log::kCaller},
-      {"frames", Log::kFrames}, {"audiovm", Log::kAudioVm}};  // Apfelkern: bounded Core Audio diagnostics
+      {"frames", Log::kFrames}, {"audiovm", Log::kAudioVm}};  // Tuxintosh: bounded Core Audio diagnostics
   char buf[256];
   snprintf(buf, sizeof buf, "%s", s);
   for (char* tok = strtok(buf, ","); tok; tok = strtok(nullptr, ","))
@@ -94,7 +94,7 @@ void host_rejects_syscall(int, siginfo_t* si, void*) {
 
 int main(int argc, char** argv) {
 #ifdef __x86_64__
-  apfelkern::pc::identify();  // Apfelkern: once, before guest programs start
+  tuxintosh::pc::identify();  // Tuxintosh: once, before guest programs start
 #endif
   {
     struct sigaction sa{};
@@ -106,10 +106,10 @@ int main(int argc, char** argv) {
   const char* display = nullptr;
   const char* gpu_record = nullptr;
   const char* gpu_host = nullptr;
-  bool gpu_glass = false;  // Apfelkern: opt-in Intel display pipe.
+  bool gpu_glass = false;  // Tuxintosh: opt-in Intel display pipe.
   const char* scratch = nullptr;
   const char *linux_view = nullptr;
-  const char *share_host = nullptr, *share_guest = nullptr;  // Apfelkern
+  const char *share_host = nullptr, *share_guest = nullptr;  // Tuxintosh
   const char* battery_socket = nullptr;
   const char* torch_socket = nullptr;
   int first_pid = -1;
@@ -149,18 +149,18 @@ int main(int argc, char** argv) {
     else if (!strcmp(argv[i], "--phone-display") && i + 1 < argc) display = argv[++i];
 #ifdef __x86_64__
     else if (!strcmp(argv[i], "--pc-vram") && i + 1 < argc) {
-      if (!apfelkern::pc::video_memory(argv[++i])) usage();
+      if (!tuxintosh::pc::video_memory(argv[++i])) usage();
     }
     else if (!strcmp(argv[i], "--pc-monitor") && i + 1 < argc) {
-      if (!apfelkern::pc::monitor(argv[++i])) usage();
+      if (!tuxintosh::pc::monitor(argv[++i])) usage();
     }
     else if (!strcmp(argv[i], "--pc-hardware") && i + 1 < argc) {
-      if (!apfelkern::pc::configure(argv[++i])) usage();
+      if (!tuxintosh::pc::configure(argv[++i])) usage();
     }
 #endif
     else if (!strcmp(argv[i], "--panel-port") && i + 1 < argc) hostlink::g_port = atoi(argv[++i]);
     else if (!strcmp(argv[i], "--speaker-socket") && i + 1 < argc) {
-      // Apfelkern: requesting a private socket must never enable TCP as a fallback.
+      // Tuxintosh: requesting a private socket must never enable TCP as a fallback.
       if (!hostlink::set_speaker_socket(argv[++i])) usage();
     }
     else if (!strcmp(argv[i], "--panel") && i + 1 < argc) {
@@ -172,7 +172,10 @@ int main(int argc, char** argv) {
         if (n == 3 && ppi >= 120 && ppi <= 1000) iokit::g_panel_ppi = ppi;
       }
     }
-    else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) battery_socket = argv[++i];
+    else if (!strcmp(argv[i], "--battery-socket") && i + 1 < argc) {
+      battery_socket = argv[++i];
+      iokit::g_enable_battery = true;
+    }
     else if (!strcmp(argv[i], "--touch-rotate") && i + 1 < argc) {
       const int deg = atoi(argv[++i]);
       if (deg == 0 || deg == 90 || deg == 180 || deg == 270) iokit::g_touch_rotate = deg;
@@ -192,13 +195,15 @@ int main(int argc, char** argv) {
     }
     else if (!strcmp(argv[i], "--gpu-glass")) gpu_glass = true;
     else if (!strcmp(argv[i], "--unpaced")) hostlink::g_unpaced = true;
+    else if (!strcmp(argv[i], "--prepare-scanout")) hostlink::g_prepare_scanout = true;
+    else if (!strcmp(argv[i], "--early-readback")) hostlink::g_early_readback = true;
     else if (!strcmp(argv[i], "--gpu-record") && i + 1 < argc) gpu_record = argv[++i];
     else if (!strcmp(argv[i], "--gpu") && i + 1 < argc) gpu_host = argv[++i];
-    else if (!strcmp(argv[i], "--image-volumes")) apfelkern::disk::enabled = true;  // Apfelkern
+    else if (!strcmp(argv[i], "--image-volumes")) tuxintosh::disk::enabled = true;  // Tuxintosh
     else if (!strcmp(argv[i], "--gpu-not") && i + 1 < argc) gpu::keep_from(argv[++i]);
     else if (!strcmp(argv[i], "--scratch") && i + 1 < argc) scratch = argv[++i];
     else if (!strcmp(argv[i], "--linux-volume") && i + 1 < argc) linux_view = argv[++i];
-    // Apfelkern: --share HOSTDIR GUESTPATH, the shared folder (path.h).
+    // Tuxintosh: --share HOSTDIR GUESTPATH, the shared folder (path.h).
     else if (!strcmp(argv[i], "--share") && i + 2 < argc) { share_host = argv[i + 1]; share_guest = argv[i + 2]; i += 2; }
     else if (!strcmp(argv[i], "--only") && i + 1 < argc) snprintf(g_log_only, sizeof g_log_only, "%s", argv[++i]);
     else usage();
@@ -210,17 +215,17 @@ int main(int argc, char** argv) {
 
   log_init();
 #ifdef __x86_64__
-  // Apfelkern: no core dumps. A guest program that crashes ends its host process with the same
+  // Tuxintosh: no core dumps. A guest program that crashes ends its host process with the same
   // signal, and on a Linux desktop that signal starts a core dump (systemd-coredump). The
   // process cannot be collected while the dump runs, 14 seconds for one program on the
   // development machine, and launchd waits for it in wait4 all that time. A limit of 1 byte
   // stops both kinds of dump: Linux skips a piped handler at exactly 1, and a core file
   // that small is not written. The guest processes inherit the limit.
-  // APFELKERN_CORE_DUMPS=1 keeps the dumps, to find a crash of the kernel side with
+  // TUXINTOSH_CORE_DUMPS=1 keeps the dumps, to find a crash of the kernel side with
   // coredumpctl. launchd then waits for each crashed program, as the comment above says.
   const struct rlimit no_core = {1, 1};
-  if (!getenv("APFELKERN_CORE_DUMPS")) setrlimit(RLIMIT_CORE, &no_core);
-  // Apfelkern: the number of open files. The soft limit goes up to the hard limit. A program that the
+  if (!getenv("TUXINTOSH_CORE_DUMPS")) setrlimit(RLIMIT_CORE, &no_core);
+  // Tuxintosh: the number of open files. The soft limit goes up to the hard limit. A program that the
   // desktop starts gets a soft limit of 1024 (systemd's default), and the kernel side keeps
   // its own descriptors at numbers from 900 and from 2000 (fileport_makeport). Below 2000 no
   // descriptor could pass in a message: launchd gave diagnosticd no socket, biomed threw an
@@ -237,13 +242,13 @@ int main(int argc, char** argv) {
 #endif
   if (scratch) path::set_shm_parent(scratch);
   path::set_root(root);
-  if (share_host) path::set_share(share_host, share_guest);  // Apfelkern: without it the boot goes on
+  if (share_host) path::set_share(share_host, share_guest);  // Tuxintosh: without it the boot goes on
 #ifdef __x86_64__
   if (linux_view && !path::set_linux_volume(linux_view))
     fprintf(stderr, "ikernel: Linux volume unavailable or mount point occupied\n");
-  apfelkern::halt::protocol.boot(scratch, path::root(), path::share_host());  // Apfelkern
-  apfelkern::write_host_network(root);  // Apfelkern: for the session program (arch/x86_64/hostnet.cpp)
-  apfelkern::set_host_time_zone(root);  // Apfelkern: the zone links of the root (arch/x86_64/hosttime.cpp)
+  tuxintosh::halt::protocol.boot(scratch, path::root(), path::share_host());  // Tuxintosh
+  tuxintosh::write_host_network(root);  // Tuxintosh: for the session program (arch/x86_64/hostnet.cpp)
+  tuxintosh::set_host_time_zone(root);  // Tuxintosh: the zone links of the root (arch/x86_64/hosttime.cpp)
 #endif
   if (display) {
     if (!identity::configure_display(display)) usage();
@@ -262,7 +267,7 @@ int main(int argc, char** argv) {
   hostlink::g_dual_panel = gpu_glass && identity::mac() && dual && !strcmp(dual, "1");
 #endif
 #if defined(__x86_64__) && defined(__linux__)
-  // Apfelkern: one host page-size check for the entire macOS process tree.
+  // Tuxintosh: one host page-size check for the entire macOS process tree.
   vm::nano_hint::configure(identity::mac());
 #endif
   {
@@ -287,10 +292,9 @@ int main(int argc, char** argv) {
     }
   }
   shm::init();
-  if (darwin::g_macos_ssv) trap::init_document_tracking();  // Apfelkern
+  if (darwin::g_macos_ssv) trap::init_document_tracking();  // Tuxintosh
   iokit::init_panel_power();
   battery::init();  // before the first fork: every guest process reads the same report
-  iokit::g_enable_battery = battery_socket != nullptr;
   iokit::init();
   if (battery_socket && hostlink::serve_battery(battery_socket) && !battery::wait_for_report())
     logf("ikernel: battery link: no initial reading");
@@ -301,17 +305,17 @@ int main(int argc, char** argv) {
   if (first_pid < 0) first_pid = strcmp(program, "/sbin/launchd") == 0 ? 1 : 100;
   ipc::init(first_pid);
   proc::init_first(first_pid);
-  if (first_pid == 1) {  // Apfelkern: before any guest fork.
-    if (!strcmp(program, "/sbin/launchd")) apfelkern::accounting::init();  // Apfelkern
-    apfelkern::activation::init();
-    apfelkern::channels::init();
+  if (first_pid == 1) {  // Tuxintosh: before any guest fork.
+    if (!strcmp(program, "/sbin/launchd")) tuxintosh::accounting::init();  // Tuxintosh
+    tuxintosh::activation::init();
+    tuxintosh::channels::init();
   }
   memobj::init();
   iosurface::init();
   iokit::init_input();
   // A GPU device recorded on a host: the accelerator Metal finds answers for it.
   if (gpu_host ? !gpu::use_host(gpu_host) : gpu_record && !gpu::use_record(gpu_record)) exit(2);
-  // Apfelkern: no display pipe with a recorded device or software composition.
+  // Tuxintosh: no display pipe with a recorded device or software composition.
   if (gpu_glass) {
     if (!gpu_host || gpu::kept_from("WindowServer")) {
       logf("ikernel: --gpu-glass requires a live --gpu and Metal access for WindowServer");

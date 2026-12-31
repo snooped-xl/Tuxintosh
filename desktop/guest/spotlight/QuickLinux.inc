@@ -12,10 +12,10 @@ NSArray *LinuxNames(NSString *term){
     NSDictionary *msg=@{@"id":token,@"v":@1,@"scope":LinuxVolume,@"panel":@YES,@"query":term};
     if(!atomicWrite(d,request,msg)){close(d);return @[];}
     NSData *data=nil;
-    for(int i=0;i<60;i++){
+    for(int i=0;i<36;i++){
         data=readFile(d,response,128*1024,YES);
         if(data)break;
-        usleep(i<16?400:1500);
+        usleep(i<8?1500:4000);
     }
     unlinkat(d,request.UTF8String,0);
     BOOL enabled=enabledAt(d);

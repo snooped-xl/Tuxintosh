@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: the storage class of a protected folder.
+// Tuxintosh: the storage class of a protected folder.
 //
 // macOS protects some folders of the system. Each of them has a storage class, a name that
 // says which programs can write to it. The installer of macOS takes the classes from
@@ -26,7 +26,7 @@
 
 #include "path.h"
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 constexpr const char* kClassAttr = "user.com.apple.rootless";
 constexpr uint64_t kFilterPath = 1;
@@ -48,4 +48,4 @@ bool has_storage_class(uint64_t type, uint64_t target, const char* storage_class
   value[n] = 0;
   return strcmp(value, storage_class) == 0;
 }
-}  // namespace apfelkern
+}  // namespace tuxintosh

@@ -5,8 +5,8 @@ import os,socket,stat,secrets,select,subprocess
 class Satellite:
     def __init__(self,binary,env):
         self.process=None;self.listener=None;self.binary=binary;self.path=None
-        self.env=dict(env,WAYLAND_DISPLAY='apfelkern-0',RUST_LOG='warn',_JAVA_AWT_WM_NONREPARENTING='1')
-        for k in ('TUX_SESSION_DIR','APFELKERN_GPU_SOCKET','DISPLAY','XAUTHORITY','WAYLAND_SOCKET'):self.env.pop(k,None)
+        self.env=dict(env,WAYLAND_DISPLAY='tuxintosh-0',RUST_LOG='warn',_JAVA_AWT_WM_NONREPARENTING='1')
+        for k in ('TUX_SESSION_DIR','TUXINTOSH_GPU_SOCKET','DISPLAY','XAUTHORITY','WAYLAND_SOCKET'):self.env.pop(k,None)
         parent=Path('/tmp/.X11-unix')
         if not binary.is_file() or not (parent.is_dir() and parent.resolve()==parent and parent.stat().st_mode&stat.S_ISVTX):return
         for _ in range(16):

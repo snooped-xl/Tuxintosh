@@ -4,18 +4,18 @@
 #include "arch/x86_64/voice_cpu.h"
 #endif
 
-#include "arch/x86_64/memory_pressure.h"  // Apfelkern
-#include "script.h"  // Apfelkern
+#include "arch/x86_64/memory_pressure.h"  // Tuxintosh
+#include "script.h"  // Tuxintosh
 #include "proc.h"
 #include "audit_table.h"
 #include "desktop_pressure.h"
 #include "spawn_cwd.h"
-#include "app_exit_scope.h"  // Apfelkern: lab-only primary lifecycle diagnostics
-#include "proc_activity.h"  // Apfelkern
+#include "app_exit_scope.h"  // Tuxintosh: lab-only primary lifecycle diagnostics
+#include "proc_activity.h"  // Tuxintosh
 #ifdef __x86_64__
-#include "halt_protocol.h"  // Apfelkern
+#include "halt_protocol.h"  // Tuxintosh
 #endif
-#include "arch/x86_64/host_pid.h"  // Apfelkern
+#include "arch/x86_64/host_pid.h"  // Tuxintosh
 
 #include "battery.h"
 #include "bsd_aio.h"
@@ -23,6 +23,7 @@
 #include "guest_tcp.h"
 #include "socket_owner.h"
 #include "gpu.h"
+#include "window_backdrop.h"
 #include "hostlink.h"
 #include "identity.h"
 #include "iokit.h"
@@ -32,7 +33,6 @@
 #include <fcntl.h>
 #include <signal.h>
 #include <sys/prctl.h>
-#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -52,20 +52,21 @@
 #include "darwin.h"
 #include "ipc.h"
 #include "kevent.h"
+#include "image_signature.h"
 #include "loader.h"
 #include "log.h"
 #include "path.h"
 #ifdef __x86_64__
-#include "arch/x86_64/session_accounting.h"  // Apfelkern
+#include "arch/x86_64/session_accounting.h"  // Tuxintosh
 #endif
-#include "snapshot_reclaim.h"  // Apfelkern
-#include "arch/x86_64/image_volume.h"  // Apfelkern
+#include "snapshot_reclaim.h"  // Tuxintosh
+#include "arch/x86_64/image_volume.h"  // Tuxintosh
 #include "shm.h"
 #include "signals.h"
 #include "threads.h"
 #include "vm.h"
-#include "cloexec.h"  // Apfelkern
-#include "intel_activation.h"  // Apfelkern: kernel-private file transfer queues
+#include "cloexec.h"  // Tuxintosh
+#include "intel_activation.h"  // Tuxintosh: kernel-private file transfer queues
 
 namespace idroid {
 extern char g_exe_path[1024];
@@ -80,28 +81,29 @@ namespace {
 
 namespace d = idroid::darwin;
 
-pid_t fork_guest(apfelkern::host_pid::Identity& binding) {  // Apfelkern
+pid_t fork_guest(tuxintosh::host_pid::Identity& binding) {  // Tuxintosh
+  trap::signatures_before_fork();
   battery::before_fork();
   hostlink::battery_before_fork();
   hostlink::volume_before_fork();
   torch::before_fork();
   hostlink::torch_before_fork();
   trap::necp_before_fork();
-  // Apfelkern: do not inherit a page map mid-update or a vanished thread's lock.
-  memobj::snapshot::before_fork();  // Apfelkern
+  // Tuxintosh: do not inherit a page map mid-update or a vanished thread's lock.
+  memobj::snapshot::before_fork();  // Tuxintosh
   pid_t child;
   {
-    apfelkern::host_pid::Guard guard;  // Apfelkern: no temporary pidfd crosses a fork
+    tuxintosh::host_pid::Guard guard;  // Tuxintosh: no temporary pidfd crosses a fork
     child = vm::fork_with_map_lock();
-    // Apfelkern: pin the observed identity while even a second fork by
+    // Tuxintosh: pin the observed identity while even a second fork by
     // this same parent is excluded. Never resolve the number at publication.
     if (child >= 0)
-      binding = apfelkern::host_pid::bind(guard, child ? child : getpid(), child > 0);
+      binding = tuxintosh::host_pid::bind(guard, child ? child : getpid(), child > 0);
   }
   const int saved_errno = errno;
-  memobj::snapshot::after_fork(child == 0);  // Apfelkern
+  memobj::snapshot::after_fork(child == 0);  // Tuxintosh
   if (child == 0) {
-    // Apfelkern: GPU teardown calls vm::release and memobj::on_unmap before
+    // Tuxintosh: GPU teardown calls vm::release and memobj::on_unmap before
     // exec, so the child's private region and memory-object locks must be ready.
     trap::reset_sync_after_fork();
     path::fork_child();
@@ -112,6 +114,7 @@ pid_t fork_guest(apfelkern::host_pid::Identity& binding) {  // Apfelkern
   hostlink::volume_after_fork(child == 0);
   hostlink::battery_after_fork(child == 0);
   battery::after_fork(child == 0);
+  trap::signatures_after_fork();
   errno = saved_errno;
   return child;
 }
@@ -124,7 +127,7 @@ struct Proc {
   int32_t pgid;
   int32_t sid;
   int32_t host_pid;
-  apfelkern::host_pid::Identity host_identity;  // Apfelkern: stable for this guest process
+  tuxintosh::host_pid::Identity host_identity;  // Tuxintosh: stable for this guest process
   int32_t host_pgid;
   int32_t task;
   int32_t status;
@@ -134,10 +137,11 @@ struct Proc {
   uint8_t app_role, service_role;
   bool app_on_exit, app_terminal;
   uint32_t app_image;
-  Activity activity;              // Apfelkern: per-process, reset on spawn/fork
+  Activity activity;              // Tuxintosh: per-process, reset on spawn/fork
   uint32_t execs;                 // EVFILT_PROC: images entered (NOTE_EXEC)
   uint32_t forks;                 // children created (NOTE_FORK)
-  uint64_t self_kill;             // Apfelkern: outstanding self-KILL token, under table lock
+  uint64_t self_kill;             // Tuxintosh: outstanding self-KILL token, under table lock
+  ImageSignature signature;
   char path[512];
   char comm[17];                  // the executable's name (p_comm, MAXCOMLEN), from its full path
   Cred cred;                      // inherited by spawned children
@@ -146,18 +150,18 @@ struct Proc {
   bool task_gone;                 // its task (port space) has been destroyed
   bool sandboxed;                 // a sandbox profile was applied to it (inherited); see set_sandboxed
   uint32_t child_exited;          // nonzero when a child exited (for lock-free SIGCHLD autoreap)
-  uint32_t child_exits;           // Apfelkern: counts the children that ended (EVFILT_SIGNAL, SIGCHLD)
+  uint32_t child_exits;           // Tuxintosh: counts the children that ended (EVFILT_SIGNAL, SIGCHLD)
   char container[512];            // sandbox data container path, if containerized
-  int32_t responsible;            // Apfelkern: pid of its responsible process (inherited), 0: itself
+  int32_t responsible;            // Tuxintosh: pid of its responsible process (inherited), 0: itself
   char pending_container[512];    // issued to this pid, not inherited on fork or spawn
   uint64_t start_abstime;         // mach_absolute_time when this process started
   uint64_t tcp_rx_bytes, tcp_tx_bytes, tcp_rx_packets, tcp_tx_packets;
   uint64_t udp_rx_bytes, udp_tx_bytes, udp_rx_packets, udp_tx_packets;
 };
 
-// Apfelkern: use the first successful identity from this fork, whether
+// Tuxintosh: use the first successful identity from this fork, whether
 // captured by the parent or child. Never refresh a valid binding.
-void publish_host(Proc& p, int32_t pid, pid_t host, const apfelkern::host_pid::Identity& binding) {
+void publish_host(Proc& p, int32_t pid, pid_t host, const tuxintosh::host_pid::Identity& binding) {
   if (!p.used || p.pid != pid || p.exited) return;
   if (!p.host_pid || (p.host_pid == host && p.host_identity.error && !binding.error)) {
     p.host_identity = binding;
@@ -173,21 +177,15 @@ struct Table {
   int32_t next_pid;
   std::atomic<int32_t> mem_level;  // host memory pressure for every guest process (in the arena,
                                    // so forks and other processes read pid 1's live value)
-  // Apfelkern: share one notification sample across all the guest's processes.
+  // Tuxintosh: share one notification sample across all the guest's processes.
   std::atomic<uint64_t> next_pressure_ns;
   std::atomic<uint32_t> pressure_notice;
-  shm::Lock pressure_lock;  // Apfelkern: history and publication only
+  shm::Lock pressure_lock;  // Tuxintosh: history and publication only
   pressure::SwapHistory pressure_history;
-  std::atomic<int32_t> will_shutdown;  // Apfelkern: the IOPM shutdown latch for this boot
-  // Apfelkern: pre-exit focus handoff so abrupt GUI exits (e.g. System Settings)
-  // keep their menu bar alive while Finder or the next app takes ownership.
-  std::atomic<int32_t> front_watch_pid;
-  std::atomic<int32_t> front_exiting_pid;
-  std::atomic<uint32_t> front_exit_seq;
-  std::atomic<uint32_t> front_handoff_seq;
-  bool subreaper;  // Apfelkern: true only for a verified PID 1 host reaper.
-  bool terminal_reboot;  // Apfelkern: set only after an accepted reboot, under the table lock.
-  // Apfelkern: the reaper may beat another process's EVFILT_PROC
+  std::atomic<int32_t> will_shutdown;  // Tuxintosh: the IOPM shutdown latch for this boot
+  bool subreaper;  // Tuxintosh: true only for a verified PID 1 host reaper.
+  bool terminal_reboot;  // Tuxintosh: set only after an accepted reboot, under the table lock.
+  // Tuxintosh: the reaper may beat another process's EVFILT_PROC
   // worker. Keep a bounded record for existing watches only. A miss is
   // an unknown outcome and cannot turn into a successful exit.
   struct Reaped { int32_t pid; uint32_t execs, forks; int32_t status; };
@@ -195,7 +193,7 @@ struct Table {
   Reaped reaped[kMaxProcs];
   bool app_trace, service_trace;
   uint32_t service_serial, join_serial;
-  uint64_t kill_serial;  // Apfelkern: independent of optional event tracing
+  uint64_t kill_serial;  // Tuxintosh: independent of optional event tracing
   uint32_t app_serial, app_epoch, app_phase;
   Proc procs[kMaxProcs];  // a slot stays taken until the process is reaped
 };
@@ -205,7 +203,7 @@ int g_self = 0;  // slot (== task) of this process
 
 Proc& self() { return g->procs[g_self]; }
 
-// Apfelkern: private opt-in lab only. Keep the process table unlocked during every log write.
+// Tuxintosh: private opt-in lab only. Keep the process table unlocked during every log write.
 struct AppEvent {
   uint64_t born = 0, at = 0;
   int32_t pid = 0, source = 0, guest_status = -1;
@@ -252,7 +250,7 @@ AppEvent app_terminal(Proc& p) {
   return app_event(&p, !p.app_role);
 }
 
-// Apfelkern: only numeric categories leave the kernel, never image paths.
+// Tuxintosh: only numeric categories leave the kernel, never image paths.
 // Classify once on entry under the table lock. A fork with no exec stays 0.
 uint8_t service_class(int32_t pid, std::string_view path) {
   if (pid == 1 && path == "/sbin/launchd") return 6;
@@ -333,7 +331,7 @@ void app_result(AppEvent e, int route, int sig, int rc) {
   app_log(e, "result", route, sig, rc, -1, attempt);
 }
 
-// Apfelkern: an on_exit notification precedes the actual Linux exit. Keep
+// Tuxintosh: an on_exit notification precedes the actual Linux exit. Keep
 // already announced app images observable until an eligible parent has a
 // terminal status. Never notify the guest or release any resources here.
 bool app_pending(const Proc& p) {
@@ -344,9 +342,9 @@ bool app_pending(const Proc& p) {
 
 // Only the verified Linux child may supply evidence. Both the transient
 // handle and its fork guard go out of scope before reacquiring g->lock.
-bool read_verified_child(pid_t host, const apfelkern::host_pid::Identity& expected, siginfo_t& si,
+bool read_verified_child(pid_t host, const tuxintosh::host_pid::Identity& expected, siginfo_t& si,
                          bool retry_interrupts = true) {
-  namespace hp = apfelkern::host_pid;
+  namespace hp = tuxintosh::host_pid;
   if (hp::mode != hp::Mode::Verified || expected.error || !expected.inode ||
       host <= 1 || host == getpid()) return false;
   hp::Guard guard;
@@ -367,7 +365,7 @@ bool read_verified_child(pid_t host, const apfelkern::host_pid::Identity& expect
 // Return true only if a verified child is still running. A concurrent wait
 // can collect it at any point and wins if it records its evidence first.
 bool app_observe_ended(int slot, int32_t pid, pid_t host) {
-  apfelkern::host_pid::Identity expected{};
+  tuxintosh::host_pid::Identity expected{};
   uint64_t born;
   uint32_t image;
   uint8_t role;
@@ -400,7 +398,7 @@ bool app_observe_ended(int slot, int32_t pid, pid_t host) {
 }
 
 
-// Apfelkern: the first observation of an exit transfers direct children,
+// Tuxintosh: the first observation of an exit transfers direct children,
 // including unreaped zombies, to launchd. Called under the table lock both
 // on ordinary exits and on host signal / wait paths. Only waitpid owns
 // reclamation. Linux delivers the actual SIGCHLD to the new parent.
@@ -455,7 +453,7 @@ void note_exec() {
   {
     shm::Hold h(g->lock);
     self().execs++;
-    self().self_kill = 0;  // Apfelkern: a new image never joins its predecessor
+    self().self_kill = 0;  // Tuxintosh: a new image never joins its predecessor
   }
   shm::wake_all(&g->events);
 }
@@ -496,10 +494,10 @@ bool only_matches(const char* gpath) {
   return false;
 }
 
-// The strings added to a program's environment, into `out` (room for 17): the --system-env
-// ones, the --guest-env ones unless --only names other programs (some daemons do not survive
-// a changed environment), and the panel's, which every program gets. Returns how many.
-int guest_env(const char* gpath, const char** out) {
+// One slot per environment option, one for the panel, one for the
+// compositor. Keep both exec paths sized for the full option table.
+using AddedEnvironment = const char*[sizeof(g_guest_env) / sizeof(g_guest_env[0]) + 2];
+int guest_env(const char* gpath, AddedEnvironment& out) {
   int n = 0;
   const bool traced = only_matches(gpath);
   for (int i = 0; i < g_nguest_env; ++i) {
@@ -514,6 +512,9 @@ int guest_env(const char* gpath, const char** out) {
     if (!replaced) out[n++] = g_guest_env[i];
   }
   if (g_panel_env) out[n++] = g_panel_env;
+  if (const char* backdrop = tuxintosh::display::backdrop_default(
+          gpath, gpu::glass(), getenv("TUX_REFRESH_BACKDROPS"), out, n))
+    out[n++] = backdrop;
   return n;
 }
 
@@ -552,9 +553,9 @@ ExecStrings copy_strings(const char* const* v, const char* const* extra = nullpt
   return r;
 }
 
-ExecStrings copy_args(uint64_t guest, const apfelkern::ScriptLine& line, const char* script) {
+ExecStrings copy_args(uint64_t guest, const tuxintosh::ScriptLine& line, const char* script) {
   auto args = copy_strings(reinterpret_cast<const char* const*>(guest));
-  if (args && script) args.reset(apfelkern::script_argv(args.release(), line, script));
+  if (args && script) args.reset(tuxintosh::script_argv(args.release(), line, script));
   return args;
 }
 
@@ -570,7 +571,7 @@ int wait_status_to_darwin(int st) {
   return st;
 }
 
-// Apfelkern: both wait paths call this under the process table lock.
+// Tuxintosh: both wait paths call this under the process table lock.
 // Preserve any guest status reported before host teardown. A host signal
 // can instead be first observed by waitpid, before poll_children runs.
 void record_reap(Proc& p, int st) {
@@ -616,16 +617,16 @@ void init_first(int32_t pid) {
   guest_tcp::init();
   socket_owner::init();
   g->next_pid = pid + 1;
-  // Apfelkern: keep detached descendants in the guest's wait hierarchy.
+  // Tuxintosh: keep detached descendants in the guest's wait hierarchy.
   // Linux otherwise adopts them into a host ancestor outside this table.
   g->subreaper = false;
   g->terminal_reboot = false;
   g->app_phase = g->app_epoch = g->app_serial = 0;
-  const char* opt_in = getenv("APFELKERN_OSLAB_APP_EXIT");
+  const char* opt_in = getenv("TUXINTOSH_OSLAB_APP_EXIT");
   g->app_trace = pid == 1 && opt_in && !strcmp(opt_in, "1") &&
                  !strcmp(path::root(), "/mac") && !strcmp(path::shm_dir(), "/scratch/.ikernel-shm") &&
                  !access("/mac/Library/oslab-case", F_OK);
-  const char* service_opt = getenv("APFELKERN_OSLAB_SERVICE_EXIT");
+  const char* service_opt = getenv("TUXINTOSH_OSLAB_SERVICE_EXIT");
   g->service_serial = g->join_serial = 0;
   g->kill_serial = 0;
   g->service_trace = g->app_trace && service_opt && !strcmp(service_opt, "1");
@@ -636,10 +637,10 @@ void init_first(int32_t pid) {
       logf("ikernel: cannot adopt orphaned children (errno %d)", errno);
   }
 #endif
-  g->next_pressure_ns = 0;  // Apfelkern
+  g->next_pressure_ns = 0;  // Tuxintosh
   g->pressure_notice = pressure::kNormal;
-  g->pressure_history.native = pressure::kNormal;  // Apfelkern: separate native hysteresis
-  g->will_shutdown = 0;  // Apfelkern
+  g->pressure_history.native = pressure::kNormal;  // Tuxintosh: separate native hysteresis
+  g->will_shutdown = 0;  // Tuxintosh
   g->mem_level = 80;  // until the first pressure look, as this level always answered
   shared_slot("personas", 32 * 1024);
   shared_slot("fileports", 64 * 1024);
@@ -651,7 +652,7 @@ void init_first(int32_t pid) {
   p.pgid = pid;
   p.sid = pid;
   p.host_pid = getpid();
-  p.host_identity = apfelkern::host_pid::record(p.host_pid, false, true);  // Apfelkern
+  p.host_identity = tuxintosh::host_pid::record(p.host_pid, false, true);  // Tuxintosh
   p.host_pgid = static_cast<int32_t>(getpgrp());
   p.task = 0;
   p.persona = kNoPersona;
@@ -662,7 +663,7 @@ void init_first(int32_t pid) {
   service_boundary("begin");
 }
 
-// Apfelkern: an observed monitor transition is not a successful quit.
+// Tuxintosh: an observed monitor transition is not a successful quit.
 void app_exit_phase(int phase) {
   if (!g || !g->app_trace) return;
   AppEvent e;
@@ -691,7 +692,7 @@ void app_exit_fence() {
 int32_t self_pid() { return self().pid; }
 int self_slot() { return g_self; }
 Transfers& transfers() { return g->transfers; }
-std::atomic<int32_t>& will_shutdown() { return g->will_shutdown; }  // Apfelkern
+std::atomic<int32_t>& will_shutdown() { return g->will_shutdown; }  // Tuxintosh
 
 std::atomic<uint32_t>* events_word() { return g ? &g->events : nullptr; }
 
@@ -699,7 +700,7 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
   if (!p) {
-    // Apfelkern: guest PIDs increase monotonically. Never match a slot,
+    // Tuxintosh: guest PIDs increase monotonically. Never match a slot,
     // host PID, or a new registration against a previous process.
     if (registered && pid > 0) {
       for (const auto& r : g->reaped) {
@@ -730,7 +731,7 @@ int task_of_pid(int32_t pid) {
 // The caller transfers ownership, including any rewritten script arguments.
 [[noreturn]] static void enter_image(const char* path_in, ExecStrings args, ExecStrings env) {
 #ifdef __x86_64__
-  apfelkern::accounting::reset();  // Apfelkern: an exec can never inherit this permission.
+  tuxintosh::accounting::reset();  // Tuxintosh: an exec can never inherit this permission.
 #endif
   char path_buf[1024];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
@@ -739,24 +740,16 @@ int task_of_pid(int32_t pid) {
   int argc = 0;
   while (argv[argc]) ++argc;
 
-  // Apfelkern: opt-in client for the image service, with its own executable
+  // Tuxintosh: opt-in client for the image service, with its own executable
   // identity and no Apple entitlements. The original utility remains intact.
-  if (apfelkern::disk::handles(path_buf, argc, argv)) {
+  if (tuxintosh::disk::handles(path_buf, argc, argv)) {
     char host[path::kMax];
-    if (!path::resolve(apfelkern::disk::helper, true, host) && !access(host, X_OK))
-      snprintf(path_buf, sizeof path_buf, "%s", apfelkern::disk::helper);
-  } else if (!strcmp(path_buf, "/System/Applications/Utilities/Screenshot.app/Contents/MacOS/Screenshot")) {
-    // Official Screenshot.app exits immediately when SystemUIServer is disabled;
-    // hand off to Tuxintosh Screenshot so both apps open Apple's screencapture toolbar.
-    static constexpr const char* kShotHelper =
-        "/Applications/Tuxintosh Screenshot.app/Contents/MacOS/TuxintoshScreenshot";
-    char host[path::kMax];
-    if (!path::resolve(kShotHelper, true, host) && !access(host, X_OK))
-      snprintf(path_buf, sizeof path_buf, "%s", kShotHelper);
+    if (!path::resolve(tuxintosh::disk::helper, true, host) && !access(host, X_OK))
+      snprintf(path_buf, sizeof path_buf, "%s", tuxintosh::disk::helper);
   }
   snprintf(g_exe_path, 1024, "%s", path_buf);
 #ifdef __x86_64__
-  apfelkern::halt::protocol.image(self_pid(), path_buf, argc, argv);  // Apfelkern
+  tuxintosh::halt::protocol.image(self_pid(), path_buf, argc, argv);  // Tuxintosh
 #endif
   // The saved IDs of a new user image must reflect the effective IDs at
   // exec. Do not retain the launch helper's old privileges after a full
@@ -769,7 +762,11 @@ int task_of_pid(int32_t pid) {
       ids.svgid = ids.egid;
     }
   }
-  snprintf(self().path, sizeof self().path, "%s", path_buf);
+  {
+    shm::Hold h(g->lock);
+    self().signature = {};
+    snprintf(self().path, sizeof self().path, "%s", path_buf);
+  }
   set_comm(self(), path_buf);
   if (g->app_trace) {
     AppEvent old, image;
@@ -789,48 +786,17 @@ int task_of_pid(int32_t pid) {
   {
     // The host thread name shows the guest program in ps/top (15 characters).
     const char* base = strrchr(path_buf, '/');
-    const char* name = base ? base + 1 : path_buf;
-    prctl(PR_SET_NAME, name, 0, 0, 0);
-    log_program(name);
-
-    // Tiered Linux nice scheduling inside the guest so heavy macOS app launches
-    // (e.g. Discord/Electron helpers) and background indexers never preempt
-    // WindowServer, HID input, CoreAudio, or Linux SurfaceHost presentation.
-    // Keep interactive ExtensionKit UI panes (e.g. System Settings .appex) at 0.
-    const std::string_view base_sv(name);
-    int target_nice = 0;
-    if (base_sv == "WindowServer" || base_sv == "hidd" || base_sv == "coreaudiod" ||
-        base_sv == "audiomxd" || base_sv == "SurfaceHost") {
-      target_nice = -9;
-    } else if (base_sv == "launchd" || base_sv == "Dock" || base_sv == "SystemUIServer" ||
-               base_sv == "ControlCenter" || base_sv == "NotificationCenter" ||
-               base_sv == "loginwindow" || base_sv == "pboard" || base_sv == "xpcproxy") {
-      target_nice = -5;
-    } else if (base_sv == "mds" || base_sv == "mds_stores" || base_sv == "mdworker" ||
-               base_sv == "mdworker_shared" || base_sv == "corespotlightd" ||
-               base_sv == "corespotlightservice" || base_sv == "iconservicesagent" ||
-               base_sv == "iconservicesd" || base_sv == "backupd" ||
-               base_sv == "photoanalysisd" || base_sv == "mediaanalysisd" ||
-               base_sv == "WallpaperAerialsExtension") {
-      target_nice = 8;
-    }
-    if (target_nice < 0) {
-      struct rlimit rl{};
-      if (getrlimit(RLIMIT_NICE, &rl) == 0 && rl.rlim_cur != RLIM_INFINITY) {
-        const int min_nice = 20 - static_cast<int>(rl.rlim_cur);
-        if (target_nice < min_nice) target_nice = min_nice;
-      }
-    }
-    (void)setpriority(PRIO_PROCESS, 0, target_nice);
+    prctl(PR_SET_NAME, base ? base + 1 : path_buf, 0, 0, 0);
+    log_program(base ? base + 1 : path_buf);
   }
 
-  // Apfelkern: the load of a new program closes the descriptors that the guest marked
+  // Tuxintosh: the load of a new program closes the descriptors that the guest marked
   // close-on-exec, as XNU does in exec (cloexec.h). No host execve does it here.
   {
     int marked[900];
-    const int n = apfelkern::cloexec::take(marked, 900);
+    const int n = tuxintosh::cloexec::take(marked, 900);
     for (int i = 0; i < n; ++i) {
-      if (apfelkern::activation::internal(marked[i])) continue;  // Apfelkern
+      if (tuxintosh::activation::internal(marked[i])) continue;  // Tuxintosh
       kevent::socket_gone(marked[i]);
       trap::net_fd_closed(marked[i]);
       close(marked[i]);
@@ -840,7 +806,7 @@ int task_of_pid(int32_t pid) {
   bsd_aio::reset();
   iosurface::reset();
   gpu::reset();
-  // Apfelkern: a root with no shared cache can still run a static program (one with
+  // Tuxintosh: a root with no shared cache can still run a static program (one with
   // LC_UNIXTHREAD and no dyld, as tests/guest/hello.S): XNU needs no cache for those.
   bool have_cache = false;
   {
@@ -858,7 +824,7 @@ int task_of_pid(int32_t pid) {
     _exit(127);
   }
 #ifdef __x86_64__
-  apfelkern::accounting::enter(exe.accounting_login, self_pid(), envp);  // Apfelkern
+  tuxintosh::accounting::enter(exe.accounting_login, self_pid(), envp);  // Tuxintosh
 #endif
   // The Sandbox policy puts a program into a sandbox as it is entered when its signature
   // names a profile, or when it is an app (those run in containers). "temporary-sandbox"
@@ -889,7 +855,7 @@ int task_of_pid(int32_t pid) {
   th->stopped = 0;
   guest_signals_on_exec(th);
 #if defined(__x86_64__) && defined(__linux__)
-  apfelkern::voice_cpu::exec(path_buf);
+  tuxintosh::voice_cpu::exec(path_buf);
 #endif
   th->thread_port_key = ipc::kobject_key(th->thread_port, mig::Kobj::kThread);
 
@@ -900,7 +866,7 @@ int task_of_pid(int32_t pid) {
   args.reset();
   env.reset();
   loader::Image dyld;
-  // Apfelkern: a static program starts at its own entry point, with argc at the stack pointer
+  // Tuxintosh: a static program starts at its own entry point, with argc at the stack pointer
   // (build_stack puts the program's header under it, for dyld).
   // Older dynamic programs also have an LC_UNIXTHREAD entry. Only dyld can
   // enter those after binding their imports and running their initializers.
@@ -948,40 +914,10 @@ void stay_if_ending() {
   while (true) pause();  // (until the host ends the process)
 }
 
-int32_t front_exit_watch(int32_t watch_pid, int32_t timeout_ms) {
-  if (!g) return 0;
-  if (watch_pid < 0) {
-    g->front_watch_pid.store(0, std::memory_order_release);
-    g->front_exiting_pid.store(0, std::memory_order_release);
-    shm::wake_all(&g->front_handoff_seq);
-    return 0;
-  }
-  const uint32_t seq = g->front_exit_seq.load(std::memory_order_acquire);
-  g->front_watch_pid.store(watch_pid, std::memory_order_release);
-  if (watch_pid > 0 && g->front_exiting_pid.load(std::memory_order_acquire) == watch_pid) {
-    return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
-  }
-  if (timeout_ms > 0) {
-    shm::wait(&g->front_exit_seq, seq, static_cast<int64_t>(timeout_ms) * 1000000ll);
-  }
-  return g->front_exiting_pid.exchange(0, std::memory_order_acq_rel);
-}
-
 void on_exit(int status) {
   int none = 0;
   if (!g_ending.compare_exchange_strong(none, gettid(), std::memory_order_acq_rel)) stay_if_ending();
   if (!g) return;
-  // Notify apfelkern-session BEFORE mark_exited() and ipc::task_destroy() so
-  // WindowServer and LaunchServices keep the menu bar solid while the next
-  // foreground app (Finder or another open window) takes ownership cleanly.
-  if (g->will_shutdown.load(std::memory_order_relaxed) == 0 &&
-      self().pid > 1 &&
-      g->front_watch_pid.load(std::memory_order_acquire) == self().pid) {
-    const uint32_t hseq = g->front_handoff_seq.load(std::memory_order_acquire);
-    g->front_exiting_pid.store(self().pid, std::memory_order_release);
-    shm::wake_all(&g->front_exit_seq);
-    shm::wait(&g->front_handoff_seq, hseq, 140ll * 1000000ll);
-  }
   if (self().pid == 1 || log_on(Log::kLoad))
     logf("ikernel: pid %d (%s) exits, status %#x", self().pid, self().path, status);
   AppEvent announced;
@@ -990,14 +926,14 @@ void on_exit(int status) {
     self().status = status;
     if (g->app_trace) self().app_on_exit = true;
     announced = app_event(&self());
-    // Apfelkern: an unobserved, abruptly terminated parent has already
+    // Tuxintosh: an unobserved, abruptly terminated parent has already
     // lost its host children. Notify the process that can actually wait.
     if (g->subreaper && self().ppid > 1 && ::getppid() == g->procs[0].host_pid)
       self().ppid = 1;
     mark_exited(self());  // its task slot may be reused; the entry waits for the reaper
     if (Proc* parent = by_pid(self().ppid)) {
       __atomic_store_n(&parent->child_exited, 1, __ATOMIC_RELEASE);
-      __atomic_fetch_add(&parent->child_exits, 1, __ATOMIC_RELEASE);  // Apfelkern
+      __atomic_fetch_add(&parent->child_exits, 1, __ATOMIC_RELEASE);  // Tuxintosh
     }
   }
   shm::wake_all(&g->events);
@@ -1020,7 +956,7 @@ void on_exit(int status) {
 // DNS daemons), active camera capture, and foreground apps are never shed.
 int32_t memorystatus_level() { return g ? g->mem_level.load() : 80; }
 
-// Apfelkern: independent of memorystatus_level and the existing low-memory
+// Tuxintosh: independent of memorystatus_level and the existing low-memory
 // policy. Used by subscribers and pressure queries outside the kevent lock.
 // At most one reader per second per boot. A terminated sampler cannot strand
 // the other processes behind a lock.
@@ -1028,7 +964,7 @@ uint32_t pressure_notice(uint64_t now_ns) {
   if (!g) return pressure::kNormal;
   uint64_t next = g->next_pressure_ns.load(std::memory_order_relaxed);
   if (now_ns >= next && g->next_pressure_ns.compare_exchange_strong(next, now_ns + 1000000000ull)) {
-    // Apfelkern: pressure edges are advisory. The existing timer remains
+    // Tuxintosh: pressure edges are advisory. The existing timer remains
     // the sole sampler. A delayed read never overwrites a later decision.
     pressure::SwapSample input{};
     const auto headroom = pressure::observe(&input);
@@ -1044,7 +980,7 @@ uint32_t pressure_notice(uint64_t now_ns) {
   return g->pressure_notice.load();
 }
 
-// Apfelkern: a client may query the level immediately inside its callback,
+// Tuxintosh: a client may query the level immediately inside its callback,
 // or poll it without installing a listener. Reuse the same per-boot sampler
 // in either case and preserve the existing critical host signal.
 int32_t dispatch_pressure_level() {
@@ -1151,7 +1087,7 @@ void shed_under_pressure() {
   if (!pressure::shed_processes(loader::is_macos(), pct)) return;
   const bool severe = pct < 6;
 
-  // Apfelkern: only launchd uses this list. Keep one small process-local
+  // Tuxintosh: only launchd uses this list. Keep one small process-local
   // snapshot instead of 134 KiB of path buffers in every thread's TLS.
   // Serialize the cooldown table too if two slow sweeps overlap.
   static std::atomic_flag sweeping = ATOMIC_FLAG_INIT;
@@ -1200,11 +1136,11 @@ void shed_under_pressure() {
   for (int tier = 0; tier <= 1 && killed < budget; ++tier) {
     for (int i = 0; i < n && killed < budget; ++i) {
       if (victims[i].tier != tier) continue;
-      // Apfelkern: the snapshot is advisory. A service can exit, exec
+      // Tuxintosh: the snapshot is advisory. A service can exit, exec
       // or be reaped between selection and delivery. Recheck its image
       // under the table lock and use the established host PID binding.
       const auto& selected = victims[i];
-      apfelkern::host_pid::Identity identity;
+      tuxintosh::host_pid::Identity identity;
       char path[sizeof(Proc::path)];
       {
         shm::Hold h(g->lock);
@@ -1235,7 +1171,7 @@ void shed_under_pressure() {
       if (recent) continue;
       const AppEvent victim = app_target(victims[i].pid, victims[i].host, SIGKILL);
       app_log(victim, "send", 4, SIGKILL);
-      const int sent_error = apfelkern::host_pid::send(selected.host, identity, SIGKILL, false);
+      const int sent_error = tuxintosh::host_pid::send(selected.host, identity, SIGKILL, false);
       app_result(victim, 4, SIGKILL, sent_error);
       if (sent_error) continue;
       ++killed;
@@ -1263,7 +1199,7 @@ bool poll_children() {
   int n = 0, app_begin = kMaxProcs;
   {
     shm::Hold h(g->lock);
-    // Apfelkern: a process can be killed externally before any observer
+    // Tuxintosh: a process can be killed externally before any observer
     // notices its own parent's death. A non-consuming wait identifies the
     // next adopted zombie even if neither process reached on_exit(). A
     // previously reported exit gains a new observer exactly once. Live
@@ -1313,7 +1249,7 @@ bool poll_children() {
       observed = app_terminal(p);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       mark_exited(p);
-      __atomic_fetch_add(&self().child_exits, 1, __ATOMIC_RELEASE);  // Apfelkern
+      __atomic_fetch_add(&self().child_exits, 1, __ATOMIC_RELEASE);  // Tuxintosh
       task = take_task(p);
     }
     const int host_status = si.si_code == CLD_EXITED ? (si.si_status & 255) << 8 :
@@ -1345,20 +1281,20 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   if (int e = path::resolve(gpath, true, hpath, nullptr, files.base())) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Apfelkern
-  // Apfelkern: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
+  if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Tuxintosh
+  // Tuxintosh: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
   // a program: XNU does not start a script for a script.
-  apfelkern::ScriptLine script_line;
+  tuxintosh::ScriptLine script_line;
   const char* script_path = nullptr;
-  if (int r = apfelkern::read_script_line(hpath, &script_line)) {
+  if (int r = tuxintosh::read_script_line(hpath, &script_line)) {
     if (r != 1) return trap::Sys::fail(r);
     script_path = gpath;
     gpath = script_line.word[0];
     if (int e = path::resolve(gpath, true, hpath, nullptr, files.base())) return trap::Sys::fail(e);
     if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
     if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);
-    apfelkern::ScriptLine nested;
-    if (apfelkern::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
+    tuxintosh::ScriptLine nested;
+    if (tuxintosh::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
   }
 
   short flags = 0;
@@ -1457,7 +1393,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
   auto argv = copy_args(a[3], script_line, script_path);
-  const char* added[17];
+  AddedEnvironment added;
   const int nadded = guest_env(gpath, added);
   auto envp = copy_strings(reinterpret_cast<const char* const*>(a[4]), added, nadded);
   if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
@@ -1500,7 +1436,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (guest_sigchld_autoreap()) reap_auto_reaped_children();
     shm::Hold h(g->lock);
     pslot = -1;
-    // Apfelkern: do not reserve another child after adoption has run.
+    // Tuxintosh: do not reserve another child after adoption has run.
     if (self().exited || g->terminal_reboot) return trap::Sys::fail(d::EAGAIN_);
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
@@ -1569,7 +1505,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     }
   }
 
-  apfelkern::host_pid::Identity binding{};  // Apfelkern
+  tuxintosh::host_pid::Identity binding{};  // Tuxintosh
   pid_t host = setexec ? 0 : fork_guest(binding);
   if (host < 0) {
     int e = errno;
@@ -1580,7 +1516,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     {
       shm::Hold h(g->lock);
       Proc& p = g->procs[pslot];
-      publish_host(p, pid, host, binding);  // Apfelkern
+      publish_host(p, pid, host, binding);  // Tuxintosh
     }
     if (want_setpgroup) {
       trap::Sys pr = proc::setpgid(pid, spawn_pgroup);
@@ -1608,12 +1544,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     const int parent_slot = g_self;
     g_self = pslot;
 #ifdef __x86_64__
-    apfelkern::accounting::reset();  // Apfelkern: never transfer TTY access to the child.
+    tuxintosh::accounting::reset();  // Tuxintosh: never transfer TTY access to the child.
 #endif
-    bool ended;  // Apfelkern: raced the last guest reboot
+    bool ended;  // Tuxintosh: raced the last guest reboot
     {
       shm::Hold h(g->lock);
-      publish_host(g->procs[pslot], pid, getpid(), binding);  // Apfelkern
+      publish_host(g->procs[pslot], pid, getpid(), binding);  // Tuxintosh
       ended = g->terminal_reboot;
     }
     if (ended) _exit(0);
@@ -1634,12 +1570,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     for (int i = 0; i < files.count; ++i) {
       const auto& action = files.actions[i];
       const int type = action.type, fd = action.fd;
-      // Apfelkern: a private queue is not a guest descriptor. Ignore such
+      // Tuxintosh: a private queue is not a guest descriptor. Ignore such
       // actions before changing keep/close-on-exec state or opening any file.
       // Read a DUP2 destination only once, including for an exec in place.
       const int target = type == 2 ? action.argument() : fd;
-      if (type >= 0 && type <= 3 && (apfelkern::activation::internal(fd) ||
-          (type == 2 && apfelkern::activation::internal(target)))) continue;
+      if (type >= 0 && type <= 3 && (tuxintosh::activation::internal(fd) ||
+          (type == 2 && tuxintosh::activation::internal(target)))) continue;
       // CHDIR has no fd. FCHDIR consumes a descriptor, but does not inherit it.
       if (target >= 0 && target < 1024 && (type == 0 || type == 2 || type == 3)) keep[target] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
@@ -1648,9 +1584,9 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
         if (setexec) kevent::socket_gone(fd);
         trap::net_fd_closed(fd);
       }
-      // Apfelkern: an action replaces or keeps its descriptor, which is then not close-on-exec
+      // Tuxintosh: an action replaces or keeps its descriptor, which is then not close-on-exec
       // (cloexec.h). An open of the number itself keeps the flag that it asked for (below).
-      if (type >= 0 && type <= 3) apfelkern::cloexec::note(target, false);
+      if (type >= 0 && type <= 3) tuxintosh::cloexec::note(target, false);
       switch (type) {
         case 0: {  // OPEN
           const int oflag = action.argument();
@@ -1662,7 +1598,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
             int lflags = d::open_flags_to_linux(oflag, hp);
             if (path::has_nofollow_prefix(gpth)) lflags |= O_NOFOLLOW;
             int nfd = open(hp, lflags, mode);
-            if (nfd == fd) apfelkern::cloexec::note(fd, oflag & d::O_CLOEXEC_);  // Apfelkern
+            if (nfd == fd) tuxintosh::cloexec::note(fd, oflag & d::O_CLOEXEC_);  // Tuxintosh
             if (nfd >= 0 && nfd != fd) {
               if (dup2(nfd, fd) >= 0) {
                 if (setexec) kevent::socket_gone(fd);
@@ -1714,7 +1650,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   files.release();  // exec_image never unwinds this frame.
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd && !apfelkern::activation::internal(fd)) {  // Apfelkern
+      if (!keep[fd] && fd != kLogFd && !tuxintosh::activation::internal(fd)) {  // Tuxintosh
         if (setexec) kevent::socket_gone(fd);
         trap::net_fd_closed(fd);
         close(fd);
@@ -1729,7 +1665,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     guest_signals_set_mask(current_thread(), sigmask);
   }
   if (setexec) note_exec();
-  // Apfelkern: an exec in place forgets the work threads of the old image, as execve does.
+  // Tuxintosh: an exec in place forgets the work threads of the old image, as execve does.
   // Without this, a request of the new image wakes an idle work thread of the old image, and
   // that thread writes to its stack, which the exec unmapped. xpcproxy has such a thread
   // after it asks xpcroleaccountd for the place of a service with a role account.
@@ -1750,7 +1686,7 @@ trap::Sys fork() {
   int slot, pslot = -1;
   {
     shm::Hold h(g->lock);
-    // Apfelkern: do not reserve another child after adoption has run.
+    // Tuxintosh: do not reserve another child after adoption has run.
     if (self().exited || g->terminal_reboot) return trap::Sys::fail(d::EAGAIN_);
     for (int k = 0; k < kMaxProcs; ++k)
       if (!g->procs[k].used) { pslot = k; break; }
@@ -1774,12 +1710,13 @@ trap::Sys fork() {
     memcpy(p.container, self().container, sizeof p.container);
     p.responsible = self().responsible;
     p.task = slot;
+    p.signature = self().signature;  // A plain fork keeps the mapped executable.
     snprintf(p.path, sizeof p.path, "%s", self().path);
     memcpy(p.comm, self().comm, sizeof p.comm);
     self().forks++;
     shm::wake_all(&g->events);
   }
-  apfelkern::host_pid::Identity binding{};  // Apfelkern
+  tuxintosh::host_pid::Identity binding{};  // Tuxintosh
   pid_t host = fork_guest(binding);
   if (host < 0) {
     int e = errno;
@@ -1789,19 +1726,19 @@ trap::Sys fork() {
   if (host > 0) {
     shm::Hold h(g->lock);
     Proc& p = g->procs[pslot];
-    publish_host(p, pid, host, binding);  // Apfelkern
+    publish_host(p, pid, host, binding);  // Tuxintosh
     ILOG(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
     return trap::Sys::ok(static_cast<uint64_t>(pid), 0);
   }
   const int parent_slot = g_self;
   g_self = pslot;
 #ifdef __x86_64__
-  apfelkern::accounting::reset();  // Apfelkern: never transfer TTY access to the child.
+  tuxintosh::accounting::reset();  // Tuxintosh: never transfer TTY access to the child.
 #endif
-  bool ended;  // Apfelkern: raced the last guest reboot
+  bool ended;  // Tuxintosh: raced the last guest reboot
   {
     shm::Hold h(g->lock);
-    publish_host(g->procs[pslot], pid, getpid(), binding);  // Apfelkern
+    publish_host(g->procs[pslot], pid, getpid(), binding);  // Tuxintosh
     ended = g->terminal_reboot;
   }
   if (ended) _exit(0);
@@ -1830,25 +1767,25 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
-  if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Apfelkern
-  // Apfelkern: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
+  if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);  // Tuxintosh
+  // Tuxintosh: a script starts its interpreter (arch/x86_64/script.cpp). The interpreter is
   // a program: XNU does not start a script for a script.
-  apfelkern::ScriptLine script_line;
+  tuxintosh::ScriptLine script_line;
   const char* script_path = nullptr;
-  if (int r = apfelkern::read_script_line(hpath, &script_line)) {
+  if (int r = tuxintosh::read_script_line(hpath, &script_line)) {
     if (r != 1) return trap::Sys::fail(r);
     script_path = gpath;
     gpath = script_line.word[0];
     if (int e = path::resolve(gpath, true, hpath)) return trap::Sys::fail(e);
     if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
     if (int e = loader::bad_arch(hpath)) return trap::Sys::fail(e);
-    apfelkern::ScriptLine nested;
-    if (apfelkern::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
+    tuxintosh::ScriptLine nested;
+    if (tuxintosh::read_script_line(hpath, &nested)) return trap::Sys::fail(8 /*ENOEXEC*/);
   }
   char path_copy[1024];
   snprintf(path_copy, sizeof path_copy, "%s", gpath);
   auto argv = copy_args(a[1], script_line, script_path);
-  const char* added[17];
+  AddedEnvironment added;
   const int nadded = guest_env(gpath, added);
   auto envp = copy_strings(reinterpret_cast<const char* const*>(a[2]), added, nadded);
   if (!argv || !envp) return trap::Sys::fail(d::ENOMEM_);
@@ -1856,9 +1793,9 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   stay_if_ending();
   threads::kill_others();
   threads::reset_after_fork(false);
-  kevent::reset_after_fork(false);  // Apfelkern: exec in place
+  kevent::reset_after_fork(false);  // Tuxintosh: exec in place
   gpu::reset_after_fork();
-  iosurface::reset_after_fork(false);  // Apfelkern: exec, unchanged process
+  iosurface::reset_after_fork(false);  // Tuxintosh: exec, unchanged process
   iokit::reset_after_fork();
   trap::reset_sync_after_fork();
   note_exec();
@@ -1933,7 +1870,7 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   return true;
 }
 
-// Apfelkern: the responsible process of a process is the one that the system holds
+// Tuxintosh: the responsible process of a process is the one that the system holds
 // accountable for it (an application, for its XPC services). A process is its own
 // responsible process until one is set, and its children inherit it.
 bool set_responsible(int32_t pid, int32_t responsible) {
@@ -1993,7 +1930,7 @@ int host_pids(int32_t* out, int cap) {
   return n;
 }
 
-// Apfelkern: fork and posix_spawn reserve a monotonically increasing PID
+// Tuxintosh: fork and posix_spawn reserve a monotonically increasing PID
 // under this lock before the host fork. A newly born child may have the
 // only remaining mapping of a backing file by the time its parent is read.
 // Never wait for the child here or hold the process lock over /proc reads.
@@ -2188,10 +2125,10 @@ int32_t guest_pid_of(int32_t host_pid) {
   return p ? p->pid : -1;
 }
 
-// Apfelkern: only a live process in this guest with the same pidfs
+// Tuxintosh: only a live process in this guest with the same pidfs
 // identity as the socket peer may supply a local peer PID or credentials.
 int32_t local_peer_pid(int32_t host_pid, uint64_t device, uint64_t inode, Cred* peer_cred) {
-  if (host_pid <= 0 || !inode || apfelkern::host_pid::mode != apfelkern::host_pid::Mode::Verified)
+  if (host_pid <= 0 || !inode || tuxintosh::host_pid::mode != tuxintosh::host_pid::Mode::Verified)
     return -1;
   shm::Hold h(g->lock);
   Proc* p = by_host_pid(host_pid);
@@ -2215,7 +2152,7 @@ int32_t guest_pid_of_signal_safe(int32_t host_pid) {
   return -1;
 }
 
-// Apfelkern: how many children of this process ended so far.
+// Tuxintosh: how many children of this process ended so far.
 uint32_t child_exit_count() { return g ? __atomic_load_n(&self().child_exits, __ATOMIC_ACQUIRE) : 0; }
 
 bool take_child_exited() {
@@ -2228,7 +2165,7 @@ void reap_auto_reaped_children() {
     pid_t r = waitpid(-1, &st, WNOHANG);
     if (r <= 0) break;
     int32_t out_pid = 0;
-    int reap_task = -1, surface_task = -1;  // Apfelkern
+    int reap_task = -1, surface_task = -1;  // Tuxintosh
     AppEvent observed;
     {
       shm::Hold h(g->lock);
@@ -2237,7 +2174,7 @@ void reap_auto_reaped_children() {
         out_pid = p->pid;
         if (WIFEXITED(st) || WIFSIGNALED(st)) {
           observed = app_terminal(*p);
-          record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
+          record_reap(*p, st);  // Tuxintosh: retain the result for existing watchers.
           surface_task = p->task;
           reap_task = take_task(*p);
         }
@@ -2245,21 +2182,21 @@ void reap_auto_reaped_children() {
     }
     app_log(observed, "autoreap", 0, 0, 0, st);
     if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-    // Apfelkern: ordinary exit already retired IPC. This is the first point
+    // Tuxintosh: ordinary exit already retired IPC. This is the first point
     // where no thread of the old image can still be initializing a surface.
     if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);
     if (WIFEXITED(st) || WIFSIGNALED(st)) {
-      if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
+      if (surface_task >= 0) iosurface::after_wait(out_pid);  // Tuxintosh
       torch::release_process(static_cast<int32_t>(r));
     }
   }
 }
 
-// Apfelkern: PID 1 has already issued its terminal reboot syscall. This
+// Tuxintosh: PID 1 has already issued its terminal reboot syscall. This
 // never runs for a window-close request, a pending save or an IOPM latch.
 // No process group, raw host numeric signal, command or user input here.
 void finish_reboot() {
-  namespace hp = apfelkern::host_pid;
+  namespace hp = tuxintosh::host_pid;
   if (!g || !g->subreaper || g_self != 0 || self().pid != 1 ||
       self().host_pid != getpid() || self().cred.euid || self().cred.ruid ||
       strcmp(g_exe_path, "/sbin/launchd") || hp::mode != hp::Mode::Verified) return;
@@ -2327,10 +2264,10 @@ void finish_reboot() {
 // Resolve a guest child before either wait syscall. Never pass a guest PID
 // directly to Linux. A group may have only an unreaped zombie remaining.
 static bool child_host_pid(int32_t gpid, pid_t& hpid) {
-  // Apfelkern: SIGKILL can orphan this process before any observer
+  // Tuxintosh: SIGKILL can orphan this process before any observer
   // collects its old parent. Establish adoption without reaping either.
   bool check_adoption = false;
-  apfelkern::host_pid::Identity expected{};
+  tuxintosh::host_pid::Identity expected{};
   {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
@@ -2345,7 +2282,7 @@ static bool child_host_pid(int32_t gpid, pid_t& hpid) {
     }
   }
   if (check_adoption) {
-    namespace hp = apfelkern::host_pid;
+    namespace hp = tuxintosh::host_pid;
     if (hp::mode != hp::Mode::Verified || expected.error || !expected.inode)
       return false;
     // record(..., true) checks WNOWAIT on the very same process handle.
@@ -2366,7 +2303,7 @@ static bool child_host_pid(int32_t gpid, pid_t& hpid) {
 // lifetime. A WNOWAIT observation must never reach this function.
 static int32_t collect_wait(pid_t r, int st, const char* source, uint32_t* uid = nullptr) {
   int32_t out_pid = 0;
-  int reap_task = -1, surface_task = -1;  // Apfelkern
+  int reap_task = -1, surface_task = -1;  // Tuxintosh
   AppEvent observed;
   {
     shm::Hold h(g->lock);
@@ -2376,7 +2313,7 @@ static int32_t collect_wait(pid_t r, int st, const char* source, uint32_t* uid =
       if (uid) *uid = p->cred.ruid;
       if (WIFEXITED(st) || WIFSIGNALED(st)) {
         observed = app_terminal(*p);
-        record_reap(*p, st);  // Apfelkern: retain the result for existing watchers.
+        record_reap(*p, st);  // Tuxintosh: retain the result for existing watchers.
         surface_task = p->task;
         reap_task = take_task(*p);
       }
@@ -2384,11 +2321,11 @@ static int32_t collect_wait(pid_t r, int st, const char* source, uint32_t* uid =
   }
   app_log(observed, source, 0, 0, 0, st);
   if (reap_task >= 0) ipc::task_destroy(reap_task, out_pid);
-  // Apfelkern: ordinary exit already retired IPC. This is the first point
+  // Tuxintosh: ordinary exit already retired IPC. This is the first point
   // where no thread of the old image can still be initializing a surface.
   if (surface_task >= 0) iosurface::task_gone(surface_task, out_pid);  // when the child could not (killed)
   if (WIFEXITED(st) || WIFSIGNALED(st)) {
-    if (surface_task >= 0) iosurface::after_wait(out_pid);  // Apfelkern
+    if (surface_task >= 0) iosurface::after_wait(out_pid);  // Tuxintosh
     torch::release_process(static_cast<int32_t>(r));
   }
   return out_pid;
@@ -2508,7 +2445,7 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
   }
 }
 
-// Apfelkern: keep activity and termination under the same lock. Deliver after
+// Tuxintosh: keep activity and termination under the same lock. Deliver after
 // unlocking, using the monotonic guest pid, never a cached slot or a process group.
 trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate, int route) {
   if (pid <= 0) return trap::Sys::fail(terminate ? d::EINVAL_ : d::ESRCH_);
@@ -2549,7 +2486,7 @@ trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t fl
   return trap::Sys::ok(decision.value);
 }
 
-// Apfelkern: one observation budget for a direct KILL, including any
+// Tuxintosh: one observation budget for a direct KILL, including any
 // overlap with a child's own request and the original post-send watcher.
 constexpr uint64_t kKillBudgetNs = 100000000;
 struct ChildKill {
@@ -2558,7 +2495,7 @@ struct ChildKill {
   uint64_t born;
   uint32_t image;
   uint64_t token;
-  apfelkern::host_pid::Identity identity;
+  tuxintosh::host_pid::Identity identity;
 };
 enum class KillPlan { Send, Ended, Gone };
 
@@ -2650,17 +2587,17 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     // Signal a guest process group: gpid == 0 targets self's group; gpid < -1 targets -gpid.
     // Deliver individually to live guest host_pids in the group so host processes are never hit.
     int32_t target_gpgid = (gpid == 0) ? self().pgid : -gpid;
-    // Apfelkern: retain the slot and guest PID. The Linux PID alone
+    // Tuxintosh: retain the slot and guest PID. The Linux PID alone
     // can refer to an unrelated process by the time we send the signal.
     int slots[kMaxProcs];
     int32_t guest_targets[kMaxProcs];
     int ntargets = 0;
-    int zombies = 0;  // Apfelkern: see below
+    int zombies = 0;  // Tuxintosh: see below
     {
       shm::Hold h(g->lock);
       for (auto& p : g->procs) {
         if (!p.used || p.pgid != target_gpgid || p.host_pid <= 0) continue;
-        // Apfelkern: a process that ended and that its parent has not collected yet is still in
+        // Tuxintosh: a process that ended and that its parent has not collected yet is still in
         // its group, as on XNU: the signal reaches nobody, and the call succeeds. launchd_sim
         // asserts this when it ends a job at shutdown, and xcrun simctl shutdown did not return.
         if (p.exited) {
@@ -2672,7 +2609,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
           shm::wake_all(&p.suspend_seq);
         }
         if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&  // Apfelkern: synchronous wait
+            !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&  // Tuxintosh: synchronous wait
             !guest_signal_is_caught(static_cast<int>(a[1])))
           continue;
         guest_targets[ntargets] = p.pid;
@@ -2686,7 +2623,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     for (int i = 0; i < ntargets; ++i) {
       const int32_t pid = guest_targets[i];
       pid_t host;
-      apfelkern::host_pid::Identity identity;
+      tuxintosh::host_pid::Identity identity;
       {
         shm::Hold h(g->lock);
         const Proc& p = g->procs[slots[i]];
@@ -2703,7 +2640,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
       }
       const AppEvent group = app_target(pid, host, sig);
       app_log(group, "send", 2, sig);
-      const int failure = apfelkern::host_pid::send(host, identity, sig, pid == self().pid);
+      const int failure = tuxintosh::host_pid::send(host, identity, sig, pid == self().pid);
       app_result(group, 2, sig, failure);
       if (!failure) ++sent;
       else if (!last_err || failure != ESRCH) last_err = failure;
@@ -2715,7 +2652,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     return trap::Sys::ok();
   }
   pid_t hpid;
-  apfelkern::host_pid::Identity identity{};  // Apfelkern
+  tuxintosh::host_pid::Identity identity{};  // Tuxintosh
   const uint64_t deadline = sig == SIGKILL ? app_now() + kKillBudgetNs : 0;
   ChildKill child{};
   uint64_t ticket = 0;
@@ -2724,14 +2661,14 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     shm::Hold h(g->lock);
     Proc* p = by_pid(gpid);
     if (!p) return trap::Sys::fail(d::ESRCH_);
-    if (p->exited) return trap::Sys::ok();  // Apfelkern: a zombie, as in the group case above
+    if (p->exited) return trap::Sys::ok();  // Tuxintosh: a zombie, as in the group case above
     hpid = p->host_pid;
-    // Apfelkern: zero belongs to a child whose host fork is still pending.
+    // Tuxintosh: zero belongs to a child whose host fork is still pending.
     // Passing zero to Linux kill would instead signal the caller's entire group.
     if (hpid <= 0) return trap::Sys::fail(d::ESRCH_);
     identity = p->host_identity;
     if (sig == SIGKILL && gpid > 1 && hpid > 1 && p->start_abstime &&
-        apfelkern::host_pid::mode == apfelkern::host_pid::Mode::Verified &&
+        tuxintosh::host_pid::mode == tuxintosh::host_pid::Mode::Verified &&
         !identity.error && identity.inode) {
       if (p == &self() && hpid == getpid()) {
         // Record the attempt and marker atomically, without depending on tracing.
@@ -2743,14 +2680,14 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     }
   }
   if (sig && gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-      // Apfelkern: a blocked signal can be consumed synchronously with
+      // Tuxintosh: a blocked signal can be consumed synchronously with
       // sigwait, without ever installing a handler.
       !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&
       !guest_signal_is_caught(static_cast<int>(a[1]))) {
     ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
     return trap::Sys::ok();
   }
-  // Apfelkern: a numeric PID can be reused after the table lookup.
+  // Tuxintosh: a numeric PID can be reused after the table lookup.
   if (child.pid) {
     const auto plan = join_child_kill(child, deadline, route, direct);
     if (plan == KillPlan::Gone) return trap::Sys::fail(d::ESRCH_);
@@ -2760,7 +2697,7 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
     }
   } else if (!ticket) direct = app_target(gpid, hpid, sig);
   app_log(direct, "send", route, sig);
-  const int sent_error = apfelkern::host_pid::send(hpid, identity, sig, gpid == self().pid);
+  const int sent_error = tuxintosh::host_pid::send(hpid, identity, sig, gpid == self().pid);
   if (ticket) {
     {
       shm::Hold h(g->lock);
@@ -2802,6 +2739,20 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
   return trap::Sys::ok();
 }
 
+void publish_signature(const ImageSignature& image) {
+  shm::Hold h(g->lock);
+  self().signature = image;
+}
+
+bool image_of(int32_t pid, char* out, size_t cap, ImageSignature& image) {
+  shm::Hold h(g->lock);
+  Proc* p = by_pid(pid);
+  if (!p) return false;
+  snprintf(out, cap, "%s", p->path);
+  image = p->signature;
+  return true;
+}
+
 bool path_of(int32_t pid, char* out, size_t cap) {
   shm::Hold h(g->lock);
   Proc* p = by_pid(pid);
@@ -2830,7 +2781,7 @@ bool info_of_pid(int32_t pid, Info* out) {
 }
 
 trap::Sys getppid() {
-  shm::Hold h(g->lock);  // Apfelkern: parentage can now change during exit.
+  shm::Hold h(g->lock);  // Tuxintosh: parentage can now change during exit.
   // The former parent need not have been waited for after a fatal signal.
   if (g->subreaper && self().ppid > 1 && ::getppid() == g->procs[0].host_pid)
     self().ppid = 1;

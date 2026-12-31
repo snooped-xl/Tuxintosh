@@ -34,7 +34,7 @@
 
 #include "arch/x86_64/host_pid.h"
 #include "commpage.h"
-#include "necp_dns.h"  // Apfelkern: real Linux DNS state for NECP clients.
+#include "necp_dns.h"  // Tuxintosh: real Linux DNS state for NECP clients.
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "guest_tcp.h"
@@ -42,7 +42,7 @@
 #include "identity.h"
 #include "kevent.h"
 #include "log.h"
-#include "intel_activation.h"  // Apfelkern: private launchd fileport queues.
+#include "intel_activation.h"  // Tuxintosh: private launchd fileport queues.
 #include "proc.h"
 #include "torch.h"
 #include "memobj.h"
@@ -986,7 +986,7 @@ constexpr uint32_t kDarwinCmsgHeader = 12;
 constexpr uint32_t kMaxPassedFds = 253;  // Linux's SCM_MAX_FD
 constexpr uint32_t darwin_cmsg_align(uint32_t n) { return (n + 3) & ~3u; }
 
-// Apfelkern: receive interface metadata on Darwin datagrams.
+// Tuxintosh: receive interface metadata on Darwin datagrams.
 #include "intel_packet_info.h"
 
 // The guest's control messages as Linux's, into `out` (room for kMaxPassedFds). Returns
@@ -1009,7 +1009,7 @@ int control_to_host(uint64_t addr, uint32_t len, std::vector<uint8_t>& out) {
     for (uint32_t i = 0; i < count; ++i) {
       int fd;
       memcpy(&fd, p + at + kDarwinCmsgHeader + 4 * i, 4);
-      if (apfelkern::activation::internal(fd)) return d::EBADF_;  // Apfelkern: kernel-private.
+      if (tuxintosh::activation::internal(fd)) return d::EBADF_;  // Tuxintosh: kernel-private.
       if (torch::is_writable_fd(fd)) return d::EPERM_;
       fds.push_back(fd);
     }
@@ -1140,9 +1140,9 @@ Sys socket_message(int fd, uint64_t addr, int flags, bool receive) {
     peer.len = msg.msg_namelen;
     peer.write(gp<void>(h.name), &h.name_len);
   }
-  bool truncated = (msg.msg_flags & MSG_CTRUNC) != 0;  // Apfelkern: also without a buffer.
+  bool truncated = (msg.msg_flags & MSG_CTRUNC) != 0;  // Tuxintosh: also without a buffer.
   h.control_len = control_room ? control_to_guest(msg, gp<uint8_t>(h.control), control_room, &truncated) : 0;
-  // Apfelkern: preserve SCM_RIGHTS and append only requested IP metadata.
+  // Tuxintosh: preserve SCM_RIGHTS and append only requested IP metadata.
   if (control_room)
     h.control_len = packet_info::receive(fd, msg, gp<uint8_t>(h.control), control_room, h.control_len, &truncated);
   h.flags = ((msg.msg_flags & MSG_OOB) ? 0x1u : 0u) |
@@ -1386,7 +1386,7 @@ Sys tcp_info_option(int fd, const uint64_t* a, bool public_info) {
   return option_result(a, info);
 }
 
-// Apfelkern: the hop limits and the multicast options of IPv4 and IPv6. Darwin gives them other
+// Tuxintosh: the hop limits and the multicast options of IPv4 and IPv6. Darwin gives them other
 // numbers than Linux (bsd/netinet/in.h, bsd/netinet6/in6.h), and the values have the same
 // layout. An interface index in a value is the guest's: en0 becomes 0, so that the host picks
 // the interface of the route, and lo0 becomes the loopback of the host. Node sets these options
@@ -1471,7 +1471,7 @@ struct LocalPeer {
   uint64_t device, inode;
 };
 int local_peer(int fd, LocalPeer* result) {
-  apfelkern::host_pid::Guard guard;  // no transient descriptor crosses a fork
+  tuxintosh::host_pid::Guard guard;  // no transient descriptor crosses a fork
   struct Pins {
     int socket, peer = -1;
     ~Pins() {
@@ -1556,7 +1556,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     const DarwinXucred result{0, cred.euid, 1, 0, {cred.egid}};
     return option_result(a, result);
   }
-  // Apfelkern: real local sockets have a type. Preserve the advisory
+  // Tuxintosh: real local sockets have a type. Preserve the advisory
   // behavior of synthetic PF_SYSTEM descriptors, but never answer a type
   // query on a stream or datagram socket pair with a zero-filled buffer.
   if (domain == AF_UNIX && get && level == 0xffff && opt == 0x1008 && !is_inert_ctl(fd)) {
@@ -1565,7 +1565,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     if (getsockopt(fd, SOL_SOCKET, SO_TYPE, &type, &size)) return Sys::fail(d::err(errno));
     return option_result(a, type);
   }
-  // Apfelkern: Linux has one IP_PKTINFO switch for two Darwin options.
+  // Tuxintosh: Linux has one IP_PKTINFO switch for two Darwin options.
   if (level == IPPROTO_IP && (opt == packet_info::dst || opt == packet_info::iface || opt == packet_info::ttl)
       && (domain == AF_INET || (domain == AF_UNIX && lo_bound_port(fd) >= 0))) {
     if (static_cast<unsigned>(fd) >= packet_info::limit) return Sys::fail(d::EINVAL_);
@@ -1595,7 +1595,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
     return Sys::ok();
   }
-  // Apfelkern: the hop limits and the multicast options (multicast_option).
+  // Tuxintosh: the hop limits and the multicast options (multicast_option).
   if (int lopt; multicast_number(level, opt, &lopt)) return multicast_option(fd, a, get, level, lopt);
   const bool out_if = get && level == IPPROTO_IP && opt == kIpOutIf;
   bool nosigpipe = false;
@@ -1689,14 +1689,14 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
         bytes_policy = true;
         break;
       default:
-        ILOG(kMissing, "socket option level 0xffff name 0x%x (%s)", opt, g_exe_path);  // Apfelkern
+        ILOG(kMissing, "socket option level 0xffff name 0x%x (%s)", opt, g_exe_path);  // Tuxintosh
         return Sys::fail(d::ENOPROTOOPT_);
     }
   } else if (level == IPPROTO_IP && opt == 3) {
     opt = IP_TOS;
   } else if (level == IPPROTO_TCP) {
     if (opt == 1) opt = TCP_NODELAY;
-    // Apfelkern: the keep-alive options of Darwin (TCP_KEEPALIVE, TCP_KEEPINTVL, TCP_KEEPCNT).
+    // Tuxintosh: the keep-alive options of Darwin (TCP_KEEPALIVE, TCP_KEEPINTVL, TCP_KEEPCNT).
     // Node sets them on each connection that it keeps open.
     else if (opt == 0x10) opt = TCP_KEEPIDLE;
     else if (opt == 0x101) opt = TCP_KEEPINTVL;
@@ -1723,13 +1723,13 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       return option_result(a, value);
     } else return Sys::fail(d::ENOPROTOOPT_);
   } else if (level == IPPROTO_IPV6 && (opt == 61 || opt == 37 || opt == 35 || opt == 36)) {
-    // Apfelkern: IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT and traffic class.
+    // Tuxintosh: IPV6_RECVPKTINFO, IPV6_RECVHOPLIMIT and traffic class.
     opt = opt == 61 ? IPV6_RECVPKTINFO : opt == 37 ? IPV6_RECVHOPLIMIT :
           opt == 35 ? IPV6_RECVTCLASS : IPV6_TCLASS;
   } else if (level == IPPROTO_IPV6 && opt == 27) {
     opt = IPV6_V6ONLY;
   } else if (!out_if) {
-    ILOG(kMissing, "socket option level %d name 0x%x (%s)", level, opt, g_exe_path);  // Apfelkern
+    ILOG(kMissing, "socket option level %d name 0x%x (%s)", level, opt, g_exe_path);  // Tuxintosh
     return Sys::fail(d::ENOPROTOOPT_);
   }
   if (uuid_policy) {
@@ -1800,7 +1800,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       sockaddr_storage peer{};
       socklen_t size = sizeof peer;
       if (!getpeername(fd, reinterpret_cast<sockaddr*>(&peer), &size))
-        value = loopback(peer) ? 1 : kInterfaceIndex;  // Apfelkern: report the actual local interface
+        value = loopback(peer) ? 1 : kInterfaceIndex;  // Tuxintosh: report the actual local interface
       else if (errno != ENOTCONN) return Sys::fail(d::err(errno));
     } else {
       if (getsockopt(fd, level, opt, &value, len) < 0) return Sys::fail(d::err(errno));
@@ -1816,7 +1816,7 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
 // The process's NECP descriptors. Like XNU's necp_fd_data (bsd/net/necp_client.c),
 // each open description owns its clients and flows. Its eventfd stays readable
 // as long as any client has an unread result.
-// Apfelkern: a path to a literal loopback endpoint remains usable when
+// Tuxintosh: a path to a literal loopback endpoint remains usable when
 // there is no default route. Darwin TLV and sockaddr layouts from the
 // public XNU bsd/net/necp.h and bsd/sys/socket.h interfaces. Keep ordinary
 // Internet path monitors independent from this per-client result.
@@ -1841,7 +1841,7 @@ uint32_t local_endpoint_flags(const uint8_t* data, size_t size) {
     if ((type == 101 || type == 111) && (n != 1 || (type == 111) != (v[0] == 1)))
       return 0;  // incompatible prohibited or required interface type
     if (type != 201 && type != 13) continue;
-    // Apfelkern: Network.framework supplies both a policy address
+    // Tuxintosh: Network.framework supplies both a policy address
     // and a remote endpoint. Route only if the addresses agree.
     const unsigned bit = type == 13 ? 1u : 2u;
     if (seen & bit) return 0;
@@ -1889,7 +1889,7 @@ uint32_t local_endpoint_flags(const uint8_t* data, size_t size) {
 }
 
 struct NecpClient {
-  uint32_t local_flags;  // Apfelkern: per-endpoint, never a global route
+  uint32_t local_flags;  // Tuxintosh: per-endpoint, never a global route
   uint8_t id[16];
   bool read;
 };
@@ -1905,7 +1905,7 @@ struct NecpState {
   std::atomic<size_t> nclients{0};  // also sampled to decide whether to watch
   size_t nflows = 0;
   bool signalled = false;
-  apfelkern::necp::Route route;  // Apfelkern: source and DNS state last presented to this descriptor
+  tuxintosh::necp::Route route;  // Tuxintosh: source and DNS state last presented to this descriptor
   NecpClient client[4096];
   NecpFlow flow[16384];
   std::span<NecpClient> clients() { return {client, nclients.load()}; }
@@ -1988,8 +1988,8 @@ void stop_unused_route_watch() {
 
 void refresh_route() {
   const uint32_t source = net_ipv4_source();
-  // Apfelkern: a DNS-only change must invalidate existing path monitors.
-  const auto servers = source ? apfelkern::necp::host_servers() : apfelkern::necp::Servers{};
+  // Tuxintosh: a DNS-only change must invalidate existing path monitors.
+  const auto servers = source ? tuxintosh::necp::host_servers() : tuxintosh::necp::Servers{};
   for (auto& desc : g_necp) {
     auto& state = *desc.state;
     shm::Hold hold(state.lock);
@@ -2022,9 +2022,9 @@ Sys necp_open() {
 // A client's result in XNU's order (necp_update_client_result): its flags, its id, the
 // policy result, then, with a route, the interface it routes through, the effective MTU and
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
-size_t necp_result(const uint8_t* id, const apfelkern::necp::Route& route, uint32_t local_flags, uint8_t* out) {
+size_t necp_result(const uint8_t* id, const tuxintosh::necp::Route& route, uint32_t local_flags, uint8_t* out) {
   const bool up = route.source != 0;
-  // Apfelkern: use the guest lo0 index and MTU for local destinations.
+  // Tuxintosh: use the guest lo0 index and MTU for local destinations.
   const uint32_t index = local_flags ? 1 : kInterfaceIndex;
   size_t n = 0;
   auto put = [&](uint8_t type, const void* value, uint32_t length) {
@@ -2040,11 +2040,11 @@ size_t necp_result(const uint8_t* id, const apfelkern::necp::Route& route, uint3
   if (local_flags || up) {
     put32(5, index);  // INTERFACE_INDEX
     put32(10, local_flags ? 16384 : 1500);            // EFFECTIVE_MTU
-    // Apfelkern: NECP_CLIENT_RESULT_NETAGENT for routed en0 only. A loopback
+    // Tuxintosh: NECP_CLIENT_RESULT_NETAGENT for routed en0 only. A loopback
     // endpoint is locally reachable but has no default DNS agent of its own.
     if (!local_flags && route.has_dns()) {
-      apfelkern::necp::AgentRef ref{route.generation, {}};
-      memcpy(ref.id, apfelkern::necp::kAgentId, sizeof ref.id);
+      tuxintosh::necp::AgentRef ref{route.generation, {}};
+      memcpy(ref.id, tuxintosh::necp::kAgentId, sizeof ref.id);
       put(6, &ref, sizeof ref);
     }
     const uint32_t iface[2] = {local_flags ? 1u : route.generation, index};
@@ -2053,7 +2053,7 @@ size_t necp_result(const uint8_t* id, const apfelkern::necp::Route& route, uint3
   return n;
 }
 constexpr size_t kNecpResultMax = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8
-                                  + 5 + sizeof(apfelkern::necp::AgentRef);
+                                  + 5 + sizeof(tuxintosh::necp::AgentRef);
 
 Sys necp_action(const uint64_t* a) {
   const int fd = static_cast<int>(a[0]);
@@ -2065,10 +2065,10 @@ Sys necp_action(const uint64_t* a) {
   size_t size = a[5];
   if (a[3] && !vm::range_in_guest(a[2], a[3])) return Sys::fail(d::EFAULT_);
   if (size && !vm::range_in_guest(a[4], size)) return Sys::fail(d::EFAULT_);
-  // Apfelkern: NECP_CLIENT_ACTION_COPY_AGENT. No synthetic fallback resolver.
+  // Tuxintosh: NECP_CLIENT_ACTION_COPY_AGENT. No synthetic fallback resolver.
   // See tiann/iDroid ca2915208c09509a937cadf853dd00339ddb4754 (kernel/bsd_net.cpp).
   if (a[1] == 8) {
-    using namespace apfelkern::necp;
+    using namespace tuxintosh::necp;
     if (!a[2] || a[3] != sizeof kAgentId || !a[4] || !size) return Sys::fail(d::EINVAL_);
     AgentHeader header{};
     if (!copy_in(header.id, a[2], sizeof header.id)) return Sys::fail(d::EFAULT_);
@@ -2120,7 +2120,7 @@ Sys necp_action(const uint64_t* a) {
   const uint8_t* want = a[2] ? id : wildcard;
 
   auto& state = *owner->state;
-  // Apfelkern: walk a bounded snapshot. The client may concurrently
+  // Tuxintosh: walk a bounded snapshot. The client may concurrently
   // change or release the original variable-length parameters.
   uint32_t local_flags = 0;
   if (action == 1 && size && size <= 65536) {
@@ -2435,7 +2435,7 @@ Sys net_ctl_write(int fd, const void* buf, size_t len) {
 
 void net_fd_closed(int fd) {
   guest_tcp::closing(fd);
-  packet_info::assign(fd, 0);  // Apfelkern: forget datagram flags on reuse.
+  packet_info::assign(fd, 0);  // Tuxintosh: forget datagram flags on reuse.
   set_inert_ctl(fd, false);
   ctl_close(fd);
   if (!g_has_necp) return;
@@ -2457,7 +2457,7 @@ void net_fd_closed(int fd) {
 
 void necp_duplicated(int from, int to, bool clofork) {
   guest_tcp::duplicated(from, to);
-  packet_info::assign(to, packet_info::flags(from));  // Apfelkern: preserve receive flags.
+  packet_info::assign(to, packet_info::flags(from));  // Tuxintosh: preserve receive flags.
   if (!g_has_necp || from == to) return;
   std::lock_guard<std::mutex> lock(g_necp_lock);
   if (auto* desc = necp_descriptor(from)) desc->fds.push_back({to, clofork});
@@ -2636,7 +2636,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       if ((ep.srcif && ep.srcif != kInterfaceIndex && ep.srcif != 1) || a[5]) { *out = Sys::fail(d::ENOTSUP_); return true; }
       Address dst, src;
       int e = dst.read(ep.dst, ep.dst_len);
-      // Apfelkern: a lo0-scoped connect must not escape onto a default route.
+      // Tuxintosh: a lo0-scoped connect must not escape onto a default route.
       if (!e && ep.srcif == 1 && !loopback(dst.storage)) e = d::err(ENETUNREACH);
       // WebKit retries QUIC path migration indefinitely without NECP flow
       // registrations. Let its TCP candidate win before it starts migrating.
@@ -2716,7 +2716,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
       *out = host(r);
       return true;
     }
-    // Apfelkern: sendfile(fd, s, offset, off_t* len, hdtr, flags) sends a file to a socket.
+    // Tuxintosh: sendfile(fd, s, offset, off_t* len, hdtr, flags) sends a file to a socket.
     // XNU answers ENOTSOCK for another target. libuv copies a file with this call first and
     // takes its own copy loop after that answer (Node: fs.copyFileSync).
     case B_sendfile: {
@@ -2767,7 +2767,7 @@ bool net_call(int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      // Apfelkern: with --log trap, the text of a short message. A program that writes its
+      // Tuxintosh: with --log trap, the text of a short message. A program that writes its
       // errors to the system log (os_log_simple of libsystem) sends them this way.
       if (log_on(Log::kTrap) && a[2] && a[2] < 1024 && vm::range_in_guest(a[1], a[2])) {
         char t[400];

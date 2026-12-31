@@ -168,21 +168,11 @@ void RelativeInput::motion() {
   if (!x_ || !allowed_() || xcb_connection_has_error(x_)) {cancel();return;}
   if (!peer_.isEmpty() && !locked()) dropPeer();
   if (!x_) return;
-  double pendingDx = 0, pendingDy = 0;
-  auto flushMotion = [&] {
-    if (!pendingDx && !pendingDy) return;
-    if (std::abs(pendingDx) <= 65535 && std::abs(pendingDy) <= 65535) {
-      if (locked()) send("REL "+surface_+' '+QByteArray::number(pendingDx,'g',12)+' '+QByteArray::number(pendingDy,'g',12));
-      else if (guest_ && peer_.isEmpty()) guest_(pendingDx, pendingDy);
-    }
-    pendingDx = pendingDy = 0;
-  };
   while (auto* e=xcb_poll_for_event(x_)) {
     if ((e->response_type&127)==XCB_GE_GENERIC) {
       auto* m=reinterpret_cast<xcb_input_raw_motion_event_t*>(e);
       if (m->extension == opcode_ && button_ && m->detail &&
           (m->event_type == XCB_INPUT_RAW_BUTTON_PRESS || m->event_type == XCB_INPUT_RAW_BUTTON_RELEASE)) {
-        flushMotion();
         const uint32_t code = m->detail <= uint32_t(buttonMap_.size())
             ? uint8_t(buttonMap_.at(m->detail - 1)) : m->detail;
         if (code && code <= 3) button_(code, m->event_type == XCB_INPUT_RAW_BUTTON_PRESS);
@@ -201,12 +191,11 @@ void RelativeInput::motion() {
         const double dx = (mask & 1) ? a.delta(0, read()) : 0;
         const double dy = (mask & 2) ? a.delta(1, read()) : 0;
         if ((dx || dy) && std::abs(dx) <= 65535 && std::abs(dy) <= 65535) {
-          pendingDx += dx;
-          pendingDy += dy;
+          if (portal) send("REL "+surface_+' '+QByteArray::number(dx,'g',12)+' '+QByteArray::number(dy,'g',12));
+          else if (guest_ && peer_.isEmpty()) guest_(dx, dy);
         }
       }
     }
     free(e);
   }
-  flushMotion();
 }

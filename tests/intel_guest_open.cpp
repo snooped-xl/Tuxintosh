@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: c++ -std=c++20 -O2 -pthread -Ikernel tests/intel_guest_open.cpp -o build/host/check-guest-open
+// Tuxintosh: c++ -std=c++20 -O2 -pthread -Ikernel tests/intel_guest_open.cpp -o build/host/check-guest-open
 // Host-only. All fixtures live in a temporary directory beneath the working directory.
 #include "../kernel/darwin.cpp"
 #include "../kernel/path.cpp"
@@ -23,7 +23,7 @@ bool is_log_file(int fd, const char*) {
 }
 namespace fs = std::filesystem;
 namespace d = idroid::darwin;
-namespace v = apfelkern::vfs;
+namespace v = tuxintosh::vfs;
 
 static void fixture(const fs::path& path, mode_t mode = 0600) {
   int fd = open(path.c_str(), O_CREAT | O_WRONLY | O_EXCL | O_NOFOLLOW, mode);

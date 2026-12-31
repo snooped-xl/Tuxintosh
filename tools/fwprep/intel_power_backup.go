@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: opt in to powerd only where the cache entry and file were
+// Tuxintosh: opt in to powerd only where the cache entry and file were
 // both absent. Exchange the original file so rollback restores its inode.
 package main
 

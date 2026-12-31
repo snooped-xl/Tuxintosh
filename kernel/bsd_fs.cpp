@@ -5,12 +5,13 @@
 // getattrlist, pipes, process groups and credentials.
 #include <climits>
 #include <string>
-#include <string_view>  // Apfelkern: name lock stripes.
+#include <string_view>  // Tuxintosh: name lock stripes.
 #include <functional>
 #include <vector>
 #include <poll.h>
 #include <dirent.h>
 #include <fcntl.h>
+#include <linux/openat2.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
@@ -30,22 +31,22 @@
 #include "darwin.h"
 #include "filesec.h"
 #include "archive_xattr.h"
-#include "identity.h"  // Apfelkern: kIntelMacMounts
+#include "identity.h"  // Tuxintosh: kIntelMacMounts
 #include "loader.h"
 #include "log.h"
 #include "memobj.h"
 #include "path.h"
-#include "arch/x86_64/image_volume.h"  // Apfelkern
+#include "arch/x86_64/image_volume.h"  // Tuxintosh
 #ifdef __x86_64__
-#include "arch/x86_64/authorized_open.h"  // Apfelkern
+#include "arch/x86_64/authorized_open.h"  // Tuxintosh
 #endif
 #include "trap.h"
-#include "arch/x86_64/mac_data.h"  // Apfelkern: Data volume.
-#include "signals.h"  // Apfelkern: guest_wait_fds
+#include "arch/x86_64/mac_data.h"  // Tuxintosh: Data volume.
+#include "signals.h"  // Tuxintosh: guest_wait_fds
 #include "proc.h"
 #include "shm.h"
 #include "gen/trap_names.inc"
-#include "cloexec.h"  // Apfelkern
+#include "cloexec.h"  // Tuxintosh
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -54,7 +55,7 @@ namespace {
 using namespace idroid::gen;
 namespace d = idroid::darwin;
 
-// Apfelkern: macOS permits metadata access on event-only handles. Keep
+// Tuxintosh: macOS permits metadata access on event-only handles. Keep
 // data I/O blocked. Pin a separate O_PATH reference throughout validation
 // and mutation, even if the caller closes or replaces its original fd.
 class EventMetadata {
@@ -109,7 +110,7 @@ const Mount kMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
-// Apfelkern: use a single visible tree for file identity and the actual
+// Tuxintosh: use a single visible tree for file identity and the actual
 // supporting mount for volume attributes. Preserve the Intel device table.
 // Distinct fsid per mount (CarbonCore FileIDTree aborts on duplicate fsid).
 const Mount kMacMounts[] = {
@@ -120,7 +121,7 @@ const Mount kMacMounts[] = {
     {"/System/Cryptexes/OS", "apfs", "/dev/disk2s1", 0x1 | 0x8 | 0x10 | 0x1000 | 0x8000 | 0x100000, 0x1000004},
 };
 
-// Apfelkern: the root of an Intel Mac has its volumes on the APFS container disk disk1, as a
+// Tuxintosh: the root of an Intel Mac has its volumes on the APFS container disk disk1, as a
 // Mac does (fwprep, intelDiskLayout). The identity names that disk.
 const Mount kIntelMacMounts[] = {
     {"/", "apfs", "/dev/disk1s1", 0x1000 | 0x4000 | 0x8000 | 0x800000, 0x1000001},
@@ -186,23 +187,20 @@ const Mount& mount_of(const char* guest) {
   return *best;
 }
 
-// Apfelkern: a volume has one identity across stat, the mount table,
+// Tuxintosh: a volume has one identity across stat, the mount table,
 // getattrlist and pathname lookup. See Darwin sys/mount.h for the flags.
-namespace images = apfelkern::disk;
+namespace images = tuxintosh::disk;
 Mount image_mount(const images::Volume& v) {
-  if (v.usb) {
-    return {v.on, "exfat", v.from, 0x8u | 0x10u | 0x1000u, v.fsid};
-  }
   return {v.on, v.hfs ? "hfs" : "apfs", v.from,
           0x1u | 0x8u | 0x10u | 0x1000u | (v.hidden ? 0x100000u : 0u), v.fsid};
 }
 Mount guest_mount(const char* path, images::Volume& v) {
   return v.match(path) ? image_mount(v) : mount_of(path);
 }
-// Apfelkern: keep the loaded image mount and host shares separate.
+// Tuxintosh: keep the loaded image mount and host shares separate.
 Mount backing_mount(const char* guest, const char* host, const Mount& shown) {
-  if (shown.fsid == apfelkern::macdata::kRoot && apfelkern::macdata::joined(guest) &&
-      !path::in_share(host)) return mount_of(apfelkern::macdata::kOn);
+  if (shown.fsid == tuxintosh::macdata::kRoot && tuxintosh::macdata::joined(guest) &&
+      !path::in_share(host)) return mount_of(tuxintosh::macdata::kOn);
   return shown;
 }
 int32_t mount_dev(const char* path) {
@@ -240,7 +238,7 @@ int fd_guest_path(int fd, char* out) {
   ssize_t n = readlink(proc, host_path, sizeof host_path - 1);
   if (n <= 0) return d::EBADF_;
   host_path[n] = 0;
-  // Apfelkern: path::to_guest, which knows the shared folder too.
+  // Tuxintosh: path::to_guest, which knows the shared folder too.
   if (!path::to_guest(host_path, out)) strcpy(out, host_path);
   return 0;
 }
@@ -285,7 +283,7 @@ struct AttrOut {
   uint32_t cap;
   uint32_t fixed;  // write position of fixed-size attributes
   uint32_t var;    // write position of variable data (after all fixed ones)
-  // Apfelkern: getattrlist(2) truncates the byte stream, including a split
+  // Tuxintosh: getattrlist(2) truncates the byte stream, including a split
   // fixed field or name. Keep offsets in the full record even past the limit.
   void emit(uint32_t& cursor, const void* p, uint32_t n) {
     const uint32_t aligned = (n + 3) & ~3u;
@@ -305,7 +303,7 @@ struct AttrOut {
     uint32_t len = n;
     uint32_t pair[2] = {static_cast<uint32_t>(off), len};
     put(pair, 8);
-    emit(var, p, n);  // Apfelkern: include the part of the last value that fits.
+    emit(var, p, n);  // Tuxintosh: include the part of the last value that fits.
   }
 };
 
@@ -316,7 +314,7 @@ uint32_t cmn_size(int bit) {
   return k[bit];
 }
 
-// Apfelkern: keep 12 KiB of attribute scratch out of every recursive
+// Tuxintosh: keep 12 KiB of attribute scratch out of every recursive
 // directory frame. Only the current file needs it, after visiting children.
 [[gnu::noinline]] static void copy_clone_attributes(const char* src, const char* dst) {
   // The firmware's own attributes (not the ones the mode and owner are kept in).
@@ -336,7 +334,7 @@ static int copy_mac_attributes(const char* src, const char* dst);
 // with the guest's modes, extended attributes and (unless the caller is to own the copy)
 // owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
 // copied. Returns a Darwin errno.
-// Apfelkern: the buffers of this function are on the heap. It calls itself for each level of a
+// Tuxintosh: the buffers of this function are on the heap. It calls itself for each level of a
 // folder tree, and on x86_64 a fast system call runs on the stack of the guest thread. With
 // the path buffers and the copy buffer on the stack (about 80 KiB for each level), a worker
 // thread of Google Chrome ran off its stack at the fourth level, and the process ended
@@ -347,7 +345,7 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
   struct stat guest = st;
   d::apply_guest_mode(guest, src, -1, false);
   if (S_ISLNK(st.st_mode)) {
-    std::vector<char> target(path::kMax);  // Apfelkern: not on the stack
+    std::vector<char> target(path::kMax);  // Tuxintosh: not on the stack
     ssize_t n = readlink(src, target.data(), target.size() - 1);
     if (n < 0) return d::err(errno);
     target[static_cast<size_t>(n)] = 0;
@@ -363,7 +361,7 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
     int e = 0;
     while (dirent* de = readdir(dir)) {
       if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
-      // Apfelkern: not on the stack
+      // Tuxintosh: not on the stack
       const std::string s2 = std::string(src) + "/" + de->d_name, d2 = std::string(dst) + "/" + de->d_name;
       if (s2.size() >= path::kMax || d2.size() >= path::kMax) { e = d::ENAMETOOLONG_; break; }
       if ((e = clone_tree(s2.c_str(), d2.c_str(), own, copy_acl, depth + 1))) break;
@@ -405,13 +403,19 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
         if (k == 0) break;
         if (errno == EINTR) continue;
         // (not across these file systems, or not this kernel): by hand
-        std::vector<char> buf(1 << 16);  // Apfelkern: not on the stack
+        std::vector<char> buf(1 << 16);  // Tuxintosh: not on the stack
         ssize_t r;
         while ((r = read(in, buf.data(), buf.size())) > 0)
           if (write(out, buf.data(), static_cast<size_t>(r)) != r) { e = d::err(errno); break; }
         if (r < 0) e = d::err(errno);
         break;
       }
+    }
+    // cp -cRpP relies on clonefile to preserve regular-file timestamps.
+    // Keep the destination pinned, including on the byte-copy fallback.
+    if (!e && d::g_macos_ssv) {
+      const struct timespec times[] = {st.st_atim, st.st_mtim};
+      if (futimens(out, times) != 0) e = d::err(errno);
     }
     close(in);
     close(out);
@@ -435,7 +439,7 @@ int clone_tree(const char* src, const char* dst, bool own, bool copy_acl, int de
     uint32_t hperms = (st.st_mode & 07777) | (S_ISDIR(st.st_mode) ? 0700 : 0600);
     if (gperms != hperms) d::set_guest_mode(dst, -1, gperms, false);
     uint32_t fl = d::get_guest_flags(src, -1, false);
-    if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // Apfelkern: a clone is a new document.
+    if (d::g_macos_ssv) fl &= ~d::UF_TRACKED_;  // Tuxintosh: a clone is a new document.
     if (fl) d::set_guest_flags(dst, -1, fl, false);
   }
   if (own) d::set_owner(dst, -1, proc::cred().euid, proc::cred().egid, false, true);
@@ -454,7 +458,7 @@ uint32_t vnode_type(mode_t m) {
   return 0;
 }
 
-// Apfelkern: volume and object IDs cross process boundaries. Adapted from
+// Tuxintosh: volume and object IDs cross process boundaries. Adapted from
 // iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // A slot is a hint only. The consuming syscall checks the current mount and
 // inode after releasing the stripe. Listings must not evict explicit queries.
@@ -469,7 +473,7 @@ struct HintSet {
   InodeHint entry[2][2];  // explicit, listed
   unsigned char next[2];
 };
-// Apfelkern: keep recent directory moves without scanning the hint table per rename.
+// Tuxintosh: keep recent directory moves without scanning the hint table per rename.
 constexpr size_t kFolderMoves = 32;
 struct FolderMove {
   uint64_t id;
@@ -492,7 +496,7 @@ size_t hint_set(int32_t fsid, uint64_t ino) {
   return (h ^ (h >> 31)) % kHintSets;
 }
 
-// Apfelkern: keep independent hard-link names. A deleted name or an
+// Tuxintosh: keep independent hard-link names. A deleted name or an
 // enumerated link must not obscure a verified sibling in another process.
 void remember_mac_inode(int32_t fsid, uint64_t ino, const char* name, bool listed) {
   if (fsid <= 0 || ino <= 2 || !name || *name != '/') return;
@@ -587,7 +591,7 @@ bool recall_mac_inode(int32_t fsid, uint64_t ino, char* out, size_t cap, bool jo
   for (size_t i = 0; i < count; ++i) {
     auto& h = names[i];
     auto usable = [&] {
-      return strlen(h.name) < cap && (!joined_only || apfelkern::macdata::joined(h.name)) &&
+      return strlen(h.name) < cap && (!joined_only || tuxintosh::macdata::joined(h.name)) &&
              valid_mac_hint(h.name, fsid, ino);
     };
     if (!usable()) {
@@ -606,7 +610,7 @@ bool remember_moved(const char* host) {
   char guest[path::kMax];
   struct stat st;
   if (!path::to_guest(host, guest) || lstat(host, &st)) return false;
-  remember_mac_inode(mount_dev(guest), apfelkern::macdata::object_id(st), guest, false);
+  remember_mac_inode(mount_dev(guest), tuxintosh::macdata::object_id(st), guest, false);
   return S_ISDIR(st.st_mode);
 }
 
@@ -642,7 +646,7 @@ void record_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool 
   s.seq.store(v + 2, std::memory_order_release);
 }
 
-// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // Serialize read-modify-write operations on one inode across processes:
 // lowering the creation time must keep the earliest time, and a flag
 // compare-and-swap must see other writers, including chflags.
@@ -688,7 +692,7 @@ class AttrHold {
   shm::Lock *first_ = nullptr, *second_ = nullptr;
 };
 
-// Apfelkern: only the private Mac volume has a document store and a
+// Tuxintosh: only the private Mac volume has a document store and a
 // persistent allocator. Never assign a portable identity to a host share,
 // an attached disk image or an unrelated descriptor.
 bool document_volume(const char* host_path) {
@@ -734,7 +738,7 @@ int32_t tracking_mount(const char* file) {
   if (!path::to_guest(file, guest)) return 0;
   // A rename from a staging directory still lives on the same backing Data tree.
   const int32_t dev = mount_dev(guest);
-  return folded_id(dev) ? apfelkern::macdata::kRoot : dev;
+  return folded_id(dev) ? tuxintosh::macdata::kRoot : dev;
 }
 
 // The caller holds the inode stripe. Older Data trees may already have
@@ -742,7 +746,7 @@ int32_t tracking_mount(const char* file) {
 int document_flags(int fd, uint32_t* flags, uint32_t* id, bool finish = false, bool* readable = nullptr) {
   if (int e = d::read_guest_flags(nullptr, fd, true, flags, id, finish, readable)) return e;
   if (!(*flags & d::UF_TRACKED_) || *id) return 0;
-  if (!document_volume_fd(fd)) return d::ENOTSUP_;  // Apfelkern
+  if (!document_volume_fd(fd)) return d::ENOTSUP_;  // Tuxintosh
   char file[32];
   snprintf(file, sizeof file, "/proc/self/fd/%d", fd);
   if (int e = d::set_guest_flags(file, -1, *flags)) return e;
@@ -779,7 +783,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   };
   const bool swap = flags & 2u;  // RENAME_EXCHANGE
   if (!d::g_macos_ssv) return perform();
-  // Apfelkern: preserve share separation and guest mount boundaries.
+  // Tuxintosh: preserve share separation and guest mount boundaries.
   if (path::in_linux(from) != path::in_linux(to) || path::in_share(from) != path::in_share(to)) return Sys::fail(d::EXDEV_);
   if (path::in_share(from)) return perform();
   if (tracking_mount(from) != tracking_mount(to)) return Sys::fail(d::EXDEV_);
@@ -830,7 +834,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
   if (!source || !target || (flags & 1u) || src.st.st_ino == dst.st.st_ino ||
       (!dst.id && !swap) || src.id == dst.id) return perform();
   if (!src.at(from) || !dst.at(to)) return Sys::fail(d::EAGAIN_);
-  if (!document_volume(from) || !document_volume(to)) return Sys::fail(d::ENOTSUP_);  // Apfelkern
+  if (!document_volume(from) || !document_volume(to)) return Sys::fail(d::ENOTSUP_);  // Tuxintosh
   // Both sides must be able to recover a staged record, even if the second write fails.
   if (!src.readable || !dst.readable) return Sys::fail(d::EACCES_);
 
@@ -845,7 +849,7 @@ Sys rename_files(const char* from, const char* to, unsigned flags) {
 constexpr uint64_t kFsoptNoFollow = 0x1, kFsoptUtimesNull = 0x400, kFsoptNoFollowAny = 0x800,
                    kFsoptResolveBeneath = 0x1000;
 
-// Apfelkern: record widths shared by successful and failed entries. Darwin
+// Tuxintosh: record widths shared by successful and failed entries. Darwin
 // sys/attr.h and getattrlistbulk(2) require NAME and RETURNED_ATTRS, with
 // the optional ERROR word immediately after the returned attribute set.
 constexpr uint8_t kDir[6] = {4, 4, 4, 8, 4, 8};
@@ -854,7 +858,7 @@ constexpr uint8_t kExt[13] = {0, 0, 8, 8, 8, 8, 4, 8, 8, 8, 8, 4, 4};
 constexpr uint32_t kBulkRequired = 0x80000001u;
 constexpr uint32_t kEntryError = 0x20000000u;
 
-// Apfelkern: no file metadata is valid for a failed lookup. In packed
+// Tuxintosh: no file metadata is valid for a failed lookup. In packed
 // mode reserve zeroed space for the other requested fields. Omit groups
 // for the opposite object type, as in a successful entry.
 uint32_t bulk_error_record(uint8_t* record, size_t capacity, const uint32_t* al, uint64_t flags,
@@ -886,7 +890,7 @@ uint32_t bulk_error_record(uint8_t* record, size_t capacity, const uint32_t* al,
   return out.var;
 }
 
-// Apfelkern: the caller's bitmap is a single snapshot for all records,
+// Tuxintosh: the caller's bitmap is a single snapshot for all records,
 // including a retry that needs storage larger than the fast buffer.
 Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32_t* al, uint64_t buf,
                      uint64_t size, uint64_t options, int fd = -1, bool dir_only = false,
@@ -895,14 +899,14 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
        vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
-  // Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+  // Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
   // A name can be replaced between stat and the document ID query. Pin
   // the same inode for both, including no-follow bulk directory entries.
   struct Pin {
     int fd = -1;
     ~Pin() { if (fd >= 0) close(fd); }
   } pin;
-  // Apfelkern: count as a document query only with FSOPT_ATTR_CMN_EXTENDED.
+  // Tuxintosh: count as a document query only with FSOPT_ATTR_CMN_EXTENDED.
   const bool want_document = d::g_macos_ssv && (options & 0x20) && (common & 0x100000) &&
                              document_volume(host_path);
   const bool want_acl = (common & 0x400000) && d::g_macos_ssv &&
@@ -910,7 +914,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   const char* locked_path = fd < 0 && (want_document || want_acl) ? host_path : nullptr;
   AttrHold order(locked_path, locked_path);
   if ((want_document || want_acl) && fd >= 0) {
-    // Apfelkern: pin the object, even if another thread recycles this fd.
+    // Tuxintosh: pin the object, even if another thread recycles this fd.
     char proc[32];
     snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
     pin.fd = open(proc, O_PATH | O_CLOEXEC);
@@ -926,7 +930,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
   if (r != 0) return Sys::fail(d::err(errno));
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
-  // Apfelkern: keep ATTR_CMN_USERACCESS consistent with access(2) here,
+  // Tuxintosh: keep ATTR_CMN_USERACCESS consistent with access(2) here,
   // including when neither the owner nor the mode was requested separately.
   const bool apps_access = (common & 0x200000u) && S_ISDIR(st.st_mode) &&
                            d::mac_applications_dir(host_path, fd);
@@ -968,7 +972,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
     if (rd & (1u << b)) fixed += kDir[b];
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
-  // Apfelkern: with FSOPT_ATTR_CMN_EXTENDED the fork word holds more common attributes
+  // Tuxintosh: with FSOPT_ATTR_CMN_EXTENDED the fork word holds more common attributes
   // (ATTR_CMNEXT_*, <sys/attr.h>): RELPATH, PRIVATESIZE, LINKID, NOFIRMLINKPATH, REALDEVID,
   // REALFSID, CLONEID, EXT_FLAGS, RECURSIVE_GENCOUNT, ATTRIBUTION_TAG, CLONE_REFCNT, from
   // bit 2. A caller that asks for one reads its place in the buffer (fseventsd reads the
@@ -977,7 +981,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   for (int b = 0; b < 13; ++b)
     if (rx & (1u << b)) fixed += kExt[b];
 
-  // Apfelkern: Darwin requires at least the length word. An oversized
+  // Tuxintosh: Darwin requires at least the length word. An oversized
   // user count must not wrap into a smaller capacity.
   if (size < sizeof(uint32_t)) return Sys::fail(d::ERANGE_);
   AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(std::min<uint64_t>(size, UINT32_MAX)), 4, fixed};
@@ -993,14 +997,14 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   if (error_packed) o.put32(0);
   const char* name = strrchr(guest_path, '/');
   name = name && name[1] ? name + 1 : guest_path;
-  images::Volume image;  // Apfelkern
+  images::Volume image;  // Tuxintosh
   const Mount shown = guest_mount(guest_path, image);
   Mount mnt = backing_mount(guest_path, host_path, shown);
   const bool joined = shown.fsid != mnt.fsid;
   const bool hfs_image = images::image_id(mnt.fsid) && image.hfs;
   bool sealed_sys = strcmp(mnt.on, "/") == 0 && d::is_macos_sealed_guest_path(guest_path);
   if (sealed_sys) mnt.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
-  // Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+  // Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
   uint32_t flags = 0, document = 0;
   if (want_document && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) {
     AttrHold hold(st);
@@ -1011,8 +1015,8 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   // A volume's root directory is object 2 (its parent 1), as on APFS: callers walk up
   // through parent ids until they meet it.
   bool vol_root = strcmp(guest_path, mnt.on) == 0 || (!guest_path[0] && !mnt.on[1]);
-  // Apfelkern: packing uses a guest object ID. The pinned host stat stays intact.
-  const uint64_t object = vol_root ? 2 : apfelkern::macdata::object_id(st);
+  // Tuxintosh: packing uses a guest object ID. The pinned host stat stays intact.
+  const uint64_t object = vol_root ? 2 : tuxintosh::macdata::object_id(st);
   if (!vol_root) record_inode_path(shown.fsid, object, guest_path, listed);
   uint64_t parent_ino = vol_root ? 1 : 2;
   if (!vol_root && (rc & (0x80u | 0x4000000u))) {
@@ -1028,7 +1032,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
         } else if (path::resolve(pg, true, ph) == 0) {
           struct stat pst{};
           if (stat(ph, &pst) == 0) {
-            parent_ino = apfelkern::macdata::object_id(pst);
+            parent_ino = tuxintosh::macdata::object_id(pst);
             record_inode_path(shown.fsid, parent_ino, pg, true);
           }
         }
@@ -1057,9 +1061,9 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
       case 0x10000: o.put32(st.st_gid); break;  // group
       case 0x20000: o.put32(st.st_mode & 0177777); break;  // ACCESSMASK: va_mode, type bits included
       case 0x40000: o.put32(flags); break;
-      case 0x80000: o.put32(0); break;  // Apfelkern: generation is still unknown.
+      case 0x80000: o.put32(0); break;  // Tuxintosh: generation is still unknown.
       case 0x100000: o.put32(document); break;
-      case 0x200000: {  // Apfelkern: user access, R|W|X
+      case 0x200000: {  // Tuxintosh: user access, R|W|X
         const auto& cr = proc::cred();
         o.put32(apps_access ? d::guest_access_bits(st, host_path, fd, cr.euid, cr.egid) : 7);
         break;
@@ -1110,7 +1114,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
           const char* vn = (d::g_macos_ssv && mnt.fsid == 0x1000001) ? "Macintosh HD" : "Data";
           if (mnt.fsid == path::kLinuxFsid) vn = "Linux";
           if (folded_id(mnt.fsid)) vn = strrchr(mnt.on, '/') + 1;
-          if (images::image_id(mnt.fsid)) vn = mnt.on + 9;  // Apfelkern
+          if (images::image_id(mnt.fsid)) vn = mnt.on + 9;  // Tuxintosh
           o.ref(vn, static_cast<uint32_t>(strlen(vn) + 1));
           break;
         }
@@ -1131,9 +1135,9 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
                                   0x80000,
                               0, 0, 0xffffffffu, 0xffffffffu, 0, 0};
           if (folded_id(mnt.fsid)) caps[0] &= ~0x100u;  // CASE_SENSITIVE only
-          if (mnt.fsid == path::kLinuxFsid || (images::image_id(mnt.fsid) && image.usb)) {
-            // The projection and removable USB volumes have real file data,
-            // but no hard links, decmpfs, volume rename, extended ACLs or clonefile.
+          if (mnt.fsid == path::kLinuxFsid) {
+            // The projection has real file data and metadata sidecars, but no
+            // hard links, decmpfs, volume rename, extended ACLs or clonefile.
             // Don't ask Finder to use a forced clone for Duplicate.
             caps[0] &= ~(0x4u | 0x10000u);
             caps[1] &= ~(0x80u | 0x400u | 0x10000u);
@@ -1198,10 +1202,10 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
       }
     }
   }
-  for (int b = 2; b < 13; ++b) {  // Apfelkern: ATTR_CMNEXT_*
+  for (int b = 2; b < 13; ++b) {  // Tuxintosh: ATTR_CMNEXT_*
     if (!(rx & (1u << b))) continue;
     switch (1u << b) {
-      case 0x4: {  // Apfelkern: a volume-relative path starts at its own root.
+      case 0x4: {  // Tuxintosh: a volume-relative path starts at its own root.
         const char* rel = guest_path;
         if (vol_root) rel = "/";
         else if (!joined && mnt.on[1] && !strncmp(rel, mnt.on, strlen(mnt.on)))
@@ -1210,12 +1214,12 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
         o.ref(rel, static_cast<uint32_t>(strlen(rel) + 1));
         break;
       }
-      case 0x20: {  // Apfelkern: ATTR_CMNEXT_NOFIRMLINKPATH
+      case 0x20: {  // Tuxintosh: ATTR_CMNEXT_NOFIRMLINKPATH
         if (!joined) {
           o.ref(guest_path, static_cast<uint32_t>(strlen(guest_path) + 1));
           break;
         }
-        char full[path::kMax + sizeof apfelkern::macdata::kOn];
+        char full[path::kMax + sizeof tuxintosh::macdata::kOn];
         const int len = snprintf(full, sizeof full, "%s%s", mnt.on, guest_path);
         if (len < 0 || static_cast<size_t>(len) >= sizeof full) return Sys::fail(d::ENAMETOOLONG_);
         o.ref(full, static_cast<uint32_t>(len + 1));
@@ -1228,7 +1232,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
       default: o.put64(0); break;  // PRIVATESIZE, CLONEID, EXT_FLAGS, RECURSIVE_GENCOUNT
     }
   }
-  // Apfelkern: clear any reserved slot for an omitted ATTR_CMN_ERROR,
+  // Tuxintosh: clear any reserved slot for an omitted ATTR_CMN_ERROR,
   // and count the available prefix even if only alignment padding was cut.
   const uint32_t fixed_end = std::min(fixed, o.cap);
   if (o.fixed < fixed_end) memset(o.buf + o.fixed, 0, fixed_end - o.fixed);
@@ -1237,7 +1241,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   return Sys::ok();
 }
 
-// Apfelkern: copy the caller's bitmap before using any field.
+// Tuxintosh: copy the caller's bitmap before using any field.
 Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist, uint64_t buf,
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false) {
   uint32_t al[6];
@@ -1248,13 +1252,13 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
 }
 
 int xattr_name(const char* darwin_name, char* out, size_t cap) {
-  // Apfelkern: private metadata is never a copyable guest xattr.
+  // Tuxintosh: private metadata is never a copyable guest xattr.
   if (d::g_macos_ssv && !strncmp(darwin_name, "idroid.", 7)) return d::ENOATTR_;
   int n = snprintf(out, cap, "user.%s", darwin_name);
   return n > 0 && static_cast<size_t>(n) < cap ? 0 : d::ENAMETOOLONG_;
 }
 
-// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // Darwin bsd/sys/fsctl.h, FSIOC_CAS_BSDFLAGS (_IOWR('A', 20, ...)).
 // Foundation atomically sets UF_TRACKED this way before saving a version.
 constexpr uint32_t kCasBsdFlags = 0xc00c4114;
@@ -1275,7 +1279,7 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
     flags.desired = static_cast<uint32_t>(arg);
   }
   if (d::g_macos_ssv && (flags.desired & d::UF_TRACKED_) && !document_volume_fd(held))
-    return Sys::fail(d::ENOTSUP_);  // Apfelkern: no private IDs on exports.
+    return Sys::fail(d::ENOTSUP_);  // Tuxintosh: no private IDs on exports.
   {
     AttrHold hold(st);
     int e = cas ? d::compare_guest_flags(file, proc::cred().euid, st.st_uid,
@@ -1296,13 +1300,45 @@ Sys change_flags(int held, uint64_t arg, bool cas) {
 // options (FSOPT_*).
 constexpr uint32_t kCmnSet = 0x51C7FF00u, kCmnVolSet = 0x00006700u, kVolSet = 0x80002000u, kFileSet = 0x20u;
 constexpr uint64_t kAttrMaxBuffer = 8192;
-// Not following a link, which FSOPT_NOFOLLOW and FSOPT_NOFOLLOW_ANY ask for, is done below.
-// The other restriction a lookup can carry - nothing outside the starting directory,
-// FSOPT_RESOLVE_BENEATH - is not one ikernel can keep: a path is resolved to a host path
-// here (path::resolve) and the host then looks that up again for each operation, so what
-// was checked is not held until the file is changed. A call that asks for it is refused
-// before anything is looked at, not answered as if the restriction held.
-constexpr uint64_t kFsoptRestrictedLookup = kFsoptResolveBeneath;
+
+// Apple's cp -p uses FSOPT_RESOLVE_BENEATH when restoring tree timestamps.
+// Pin the target with the host's scoped walk. Require the guest's volume and
+// symlink mapping to agree before authorizing changes to that descriptor.
+int pin_beneath(int dirfd, const char* name, int flags, bool no_links, int* held) {
+  if (*name == '/') return d::EXDEV_;
+  char mapped[path::kMax];
+  int base;
+  if (dirfd == d::AT_FDCWD_) {
+    if (int e = path::resolve(".", true, mapped)) return e;
+    base = open(mapped, O_DIRECTORY | O_PATH | O_CLOEXEC);
+  } else {
+    base = fcntl(dirfd, F_DUPFD_CLOEXEC, 0);
+  }
+  if (base < 0) return d::err(errno);
+  struct open_how how{};
+  how.flags = flags;
+  how.resolve = RESOLVE_BENEATH | RESOLVE_NO_MAGICLINKS | (no_links ? RESOLVE_NO_SYMLINKS : 0);
+  int fd = static_cast<int>(syscall(SYS_openat2, base, name, &how, sizeof how));
+  int e = 0;
+  if (fd < 0) {
+    e = errno == ENOSYS ? d::ENOTSUP_ : d::err(errno);
+  } else {
+    e = at_path(base, name, !(flags & O_NOFOLLOW), mapped, nullptr, no_links);
+    if (!e) {
+      struct stat scoped{}, guest{};
+      if (fstat(fd, &scoped) || fstatat(AT_FDCWD, mapped, &guest, flags & O_NOFOLLOW ? AT_SYMLINK_NOFOLLOW : 0))
+        e = d::err(errno);
+      else if (scoped.st_dev != guest.st_dev || scoped.st_ino != guest.st_ino)
+        e = d::EXDEV_;
+      else if (d::is_macos_sealed_host_path(mapped) || d::is_macos_sealed_fd(fd))
+        e = d::EROFS_;
+    }
+    if (e) close(fd);
+    else *held = fd;
+  }
+  close(base);
+  return e;
+}
 
 // setattrlist, fsetattrlist and setattrlistat, in the order of XNU's setattrlist_internal:
 // the file is found first, then the list is validated and the buffer unpacked, the caller
@@ -1410,7 +1446,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   if (file & kFileSet) return Sys::fail(d::EINVAL_);  // ATTR_FILE_DEVTYPE: XNU refuses it as well
   if (dropped) ILOG(kMissing, "setattrlist: common attributes %#x are not kept", dropped);
 
-  // Apfelkern: serialize flag comparison with CAS, chflags and safe saves.
+  // Tuxintosh: serialize flag comparison with CAS, chflags and safe saves.
   AttrHold hold(st);
   if (has_flags && (new_flags & d::UF_TRACKED_) && d::g_macos_ssv && !document_volume_fd(held))
     return Sys::fail(d::ENOTSUP_);
@@ -1424,7 +1460,7 @@ Sys do_setattrlist(int held, uint64_t alist, uint64_t buf, uint64_t size, uint64
   const bool owner = root || is_link || st.st_uid == cr.euid;
   // Any time for the owner; for the others only the current one (utimes(NULL), which
   // libsystem marks with FSOPT_UTIMES_NULL), and only on a file they may write.
-  // Apfelkern: check the same guest groups and mode as access(2).
+  // Tuxintosh: check the same guest groups and mode as access(2).
   if (has_times && !owner && (!(options & kFsoptUtimesNull) ||
       !(d::guest_access_bits(st, host_path, fd, cr.euid, cr.egid) & W_OK)))
     return Sys::fail(d::EACCES_);
@@ -1569,7 +1605,7 @@ void note_inode_path(int32_t fsid, uint64_t ino, const char* guest_path, bool li
 const char* mount_point(int32_t fsid, char* buf);
 
 namespace {
-// Apfelkern: a private file reference can survive a full guest restart.
+// Tuxintosh: a private file reference can survive a full guest restart.
 // Search only the provisioned user's normal document locations on a cold
 // miss. Keep each scan bounded and never follow a link into a shared tree.
 #ifdef __x86_64__
@@ -1587,7 +1623,7 @@ struct ScanBudget {
 
 bool searchable(int fd, const struct stat& st, int need) {
   const auto& cr = proc::cred();
-  return !apfelkern::vfs::authorize(nullptr, fd, st, need, cr.euid, cr.egid);
+  return !tuxintosh::vfs::authorize(nullptr, fd, st, need, cr.euid, cr.egid);
 }
 
 // Open each component relative to an already pinned directory. Guest
@@ -1625,7 +1661,7 @@ bool valid_mac_hint(const char* guest, int32_t fsid, uint64_t ino) {
   struct stat st;
   if (path::resolve(guest, false, host, nullptr, nullptr, true) || (path::in_share(host) && !path::in_linux(host)) ||
       !path::to_guest(host, back) || strcmp(guest, back) || volume_dev(host) != fsid ||
-      lstat(host, &st) || apfelkern::macdata::object_id(st) != ino) return false;
+      lstat(host, &st) || tuxintosh::macdata::object_id(st) != ino) return false;
   if (proc::cred().euid && (!strncmp(guest, "/Users/", 7) || !strncmp(guest, "/private/", 9))) {
     char* last = strrchr(back, '/');
     if (!last) return false;
@@ -1652,7 +1688,7 @@ bool scan_guest_dir(int fd, const char* dir, int32_t fsid, uint64_t ino, char* o
     close(fd);
     return false;
   }
-  if (apfelkern::macdata::object_id(parent) == ino && strlen(dir) < cap &&
+  if (tuxintosh::macdata::object_id(parent) == ino && strlen(dir) < cap &&
       valid_mac_hint(dir, fsid, ino)) {
     strcpy(out, dir);
     close(fd);
@@ -1674,7 +1710,7 @@ bool scan_guest_dir(int fd, const char* dir, int32_t fsid, uint64_t ino, char* o
     char name[path::kMax];
     int n = snprintf(name, sizeof name, "%s/%s", dir, de->d_name);
     if (n < 0 || static_cast<size_t>(n) >= sizeof name || static_cast<size_t>(n) >= cap) continue;
-    if (apfelkern::macdata::object_id(st) == ino && valid_mac_hint(name, fsid, ino)) {
+    if (tuxintosh::macdata::object_id(st) == ino && valid_mac_hint(name, fsid, ino)) {
       memcpy(out, name, n + 1);
       found = true;
       break;
@@ -1693,7 +1729,7 @@ bool scan_guest_dir(int fd, const char* dir, int32_t fsid, uint64_t ino, char* o
 bool recover_mac_document(int32_t fsid, uint64_t ino, char* out, size_t cap) {
   if (fsid != mount_of("/").fsid || ino <= 2 || !out || !cap) return false;
   ScanBudget left;
-  // Apfelkern: one total search budget, including the earlier private roots.
+  // Tuxintosh: one total search budget, including the earlier private roots.
   for (const char* root : {"/private/tmp", "/private/var/tmp", "/Users/darwin/Documents",
                            "/Users/darwin/Desktop", "/Users/darwin/Downloads",
                            "/private/var/mobile", "/private/var/containers", "/private/var/db"}) {
@@ -1738,7 +1774,7 @@ bool find_inode_at(const char* host_dir, const char* guest_dir, int32_t fsid, ui
     struct stat st;
     if (lstat(h, &st) != 0) continue;
     if (!mac_hints) record_inode_path(fsid, st.st_ino, g);
-    if (apfelkern::macdata::object_id(st) == ino && volume_dev(h) == fsid &&
+    if (tuxintosh::macdata::object_id(st) == ino && volume_dev(h) == fsid &&
         strlen(g) < cap && !path::in_share(h)) {
 #ifdef __x86_64__
       if (mac_hints && !valid_mac_hint(g, fsid, ino)) continue;
@@ -1774,11 +1810,11 @@ bool find_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
     return !path::resolve(volume, true, host) && find_inode_at(host, volume, fsid, ino, out, cap, 0, &budget);
   }
 #ifdef __x86_64__
-  if (mac_hints && fsid == apfelkern::macdata::kData) {
+  if (mac_hints && fsid == tuxintosh::macdata::kData) {
     // Only the guarded private document roots and /private trees below
     // are eligible. Verify the final device again in the caller.
-    return find_inode_path(apfelkern::macdata::kRoot, ino, out, cap) &&
-           apfelkern::macdata::joined(out) && valid_mac_hint(out, apfelkern::macdata::kRoot, ino);
+    return find_inode_path(tuxintosh::macdata::kRoot, ino, out, cap) &&
+           tuxintosh::macdata::joined(out) && valid_mac_hint(out, tuxintosh::macdata::kRoot, ino);
   }
   if (mac_hints) return recover_mac_document(fsid, ino, out, cap);
 #endif
@@ -1821,9 +1857,9 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 #ifdef __x86_64__
   if (mac_hints) {
     if (recall_mac_inode(fsid, ino, out, cap)) return true;
-    // Apfelkern: the Data fsid can name only a verified firmlink, never all of /.
-    return fsid == apfelkern::macdata::kData &&
-           recall_mac_inode(apfelkern::macdata::kRoot, ino, out, cap, true);
+    // Tuxintosh: the Data fsid can name only a verified firmlink, never all of /.
+    return fsid == tuxintosh::macdata::kData &&
+           recall_mac_inode(tuxintosh::macdata::kRoot, ino, out, cap, true);
   }
 #endif
   uint64_t k = ino_key(fsid, ino);
@@ -1841,7 +1877,7 @@ bool lookup_inode_path(int32_t fsid, uint64_t ino, char* out, size_t cap) {
 }
 
 int32_t volume_dev(const char* host_path) {
-  // Apfelkern: the shared folder is a part of the volume that it is in.
+  // Tuxintosh: the shared folder is a part of the volume that it is in.
   if (char guest[path::kMax]; path::in_share(host_path) && path::to_guest(host_path, guest)) return mount_dev(guest);
   size_t rl = strlen(path::root());
   while (rl > 1 && path::root()[rl - 1] == '/') --rl;
@@ -1860,14 +1896,14 @@ int32_t volume_dev(int fd) {
   return volume_dev(host_path);
 }
 
-// Apfelkern: initialize once before any Mac guest, including CLI boots.
+// Tuxintosh: initialize once before any Mac guest, including CLI boots.
 void init_document_tracking() {
   if (!g_attr_stripes) g_attr_stripes = shm::make<AttrStripe>(kAttrStripes + kNameStripes);
   if (!g_attr_stripes) fatal("cannot allocate document locks");
 #ifdef __x86_64__
   struct stat root_st{};
   if (stat(path::root(), &root_st)) fatal("cannot identify guest root device");
-  apfelkern::macdata::host_root_device = root_st.st_dev;
+  tuxintosh::macdata::host_root_device = root_st.st_dev;
   if (!mac_hints) mac_hints = shm::make<SharedHints>();
   if (!mac_hints) fatal("cannot allocate Mac file reference hints");
 #endif
@@ -1928,7 +1964,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         if ((e = fd_guest_path(static_cast<int>(a[0]), gpath))) { *out = Sys::fail(e); return true; }
         if ((e = path::resolve(gpath, true, hp))) { *out = Sys::fail(e); return true; }
       }
-      images::Volume image;  // Apfelkern
+      images::Volume image;  // Tuxintosh
       Mount m = backing_mount(gpath, hp, guest_mount(gpath, image));
       if (strcmp(m.on, "/") == 0 && d::is_macos_sealed_guest_path(gpath))
         m.flags |= 0x1u | 0x40000000u;  // MNT_RDONLY | MNT_SNAPSHOT
@@ -2060,7 +2096,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_rmdir:
       if ((e = path::resolve(gstr(a[0]), false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Apfelkern: as a mount point
+      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Tuxintosh: as a mount point
       ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
       *out = host(rmdir(hp));
       return true;
@@ -2068,12 +2104,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_unlinkat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], false, hp))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Apfelkern: as a mount point
-      // Apfelkern: AT_REMOVEDIR_DATALESS (0x100, XNU bsd/sys/fcntl.h) removes a folder too, with
+      if (path::is_share_top(hp)) { *out = Sys::fail(d::EBUSY_); return true; }  // Tuxintosh: as a mount point
+      // Tuxintosh: AT_REMOVEDIR_DATALESS (0x100, XNU bsd/sys/fcntl.h) removes a folder too, with
       // no download of its contents first. rm of macOS 26 uses it, so `rm -r` failed on each folder.
       bool rmd = isat && (a[2] & (d::AT_REMOVEDIR_ | 0x100));
       if (rmd) ILOG(kLoad, "rmdir %s by pid %d", hp, proc::self_pid());
-      *out = rmd ? host(rmdir(hp)) : unlink_file(hp);  // Apfelkern: settle a pending replacement.
+      *out = rmd ? host(rmdir(hp)) : unlink_file(hp);  // Tuxintosh: settle a pending replacement.
       return true;
     }
     case B_rename: case B_renameat: case B_renameatx_np: {
@@ -2081,7 +2117,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       int64_t fd1 = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, fd2 = isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_;
       if ((e = at(fd1, a[isat ? 1 : 0], false, hp)) || (e = at(fd2, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp) || d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
-      // Apfelkern: the shared folder stays where it is, as a mount point does. A rename would
+      // Tuxintosh: the shared folder stays where it is, as a mount point does. A rename would
       // move the folder of the host into the root (into the Trash, for example).
       if (path::is_share_top(hp) || path::is_share_top(hp2)) { *out = Sys::fail(d::EBUSY_); return true; }
       uint32_t fl = n == B_renameatx_np ? static_cast<uint32_t>(a[4]) : 0;
@@ -2100,7 +2136,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           lf = 1u;
         }
       }
-      *out = rename_files(hp, hp2, lf);  // Apfelkern: preserve tracked identity on replacement.
+      *out = rename_files(hp, hp2, lf);  // Tuxintosh: preserve tracked identity on replacement.
       if (!out->err && mac_hints) {
         bool moved_dir = remember_moved(hp2);
         if ((lf & 2u) && remember_moved(hp)) moved_dir = true;
@@ -2122,7 +2158,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           (e = at(isat ? static_cast<int64_t>(a[2]) : d::AT_FDCWD_, a[isat ? 3 : 1], false, hp2))) { *out = Sys::fail(e); return true; }
       if (d::is_macos_sealed_host_path(hp2)) { *out = Sys::fail(d::EROFS_); return true; }
       if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EXDEV_); return true; }
-      // Apfelkern: a new hard link cannot appear mid-save. Finish any
+      // Tuxintosh: a new hard link cannot appear mid-save. Finish any
       // interrupted transaction before making its name ambiguous.
       AttrHold names(hp, hp2);
       if (d::g_macos_ssv && !path::in_share(hp)) {
@@ -2244,7 +2280,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       *out = err_own ? Sys::fail(err_own) : Sys::ok();
       return true;
     }
-    // Apfelkern: both file and descriptor requests pass through the
+    // Tuxintosh: both file and descriptor requests pass through the
     // same compare-and-swap and per-inode serialization.
     case B_chflags: case B_fchflags: case B_fsctl: case B_ffsctl: {
       const bool ctl = n == B_fsctl || n == B_ffsctl;
@@ -2302,7 +2338,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
 #ifdef __x86_64__
       if (d::g_macos_ssv) {
         const auto& cr = proc::cred();
-        e = apfelkern::vfs::truncate_file(hp, static_cast<off_t>(a[1]), cr.euid, cr.egid);
+        e = tuxintosh::vfs::truncate_file(hp, static_cast<off_t>(a[1]), cr.euid, cr.egid);
         *out = e ? Sys::fail(e) : Sys::ok();
         return true;
       }
@@ -2319,7 +2355,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       }
       *out = host(ftruncate(static_cast<int>(a[0]), static_cast<off_t>(a[1])));
       return true;
-    // Apfelkern: as for aio_fsync with O_DSYNC, do a real data flush.
+    // Tuxintosh: as for aio_fsync with O_DSYNC, do a real data flush.
     case B_fdatasync:
       *out = host(fdatasync(static_cast<int>(a[0])));
       return true;
@@ -2363,8 +2399,8 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
                    ((flags & d::O_CLOEXEC_) ? O_CLOEXEC : 0);
       int fds[2];
       if (pipe2(fds, lflags) != 0) { *out = Sys::fail(d::err(errno)); return true; }
-      apfelkern::cloexec::note(fds[0], flags & d::O_CLOEXEC_);  // Apfelkern
-      apfelkern::cloexec::note(fds[1], flags & d::O_CLOEXEC_);
+      tuxintosh::cloexec::note(fds[0], flags & d::O_CLOEXEC_);  // Tuxintosh
+      tuxintosh::cloexec::note(fds[1], flags & d::O_CLOEXEC_);
       *out = Sys::ok(static_cast<uint64_t>(fds[0]), static_cast<uint64_t>(fds[1]));
       return true;
     }
@@ -2375,7 +2411,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       struct pollfd* gfds = gp<struct pollfd>(a[0]);
       std::vector<struct pollfd> fds(gfds, gfds + nfds);
       for (auto& f : fds) f.events = static_cast<short>((f.events & 0x3f) | ((f.events & 0xc0) ? POLLIN : 0));
-      // Apfelkern: never sleep past a queued signal on the way into poll.
+      // Tuxintosh: never sleep past a queued signal on the way into poll.
       const int ms = static_cast<int>(a[2]);
       timespec delay{ms / 1000, (ms % 1000) * 1000000L};
       int r = guest_wait_fds(c.th, fds.data(), nfds, ms < 0 ? nullptr : &delay, 0);
@@ -2404,7 +2440,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           if (sets[k] && (sets[k][fd / 8] >> (fd % 8) & 1)) ev |= kEv[k];
         if (ev) fds.push_back({fd, ev, 0});
       }
-      // Apfelkern: Darwin timeval has a 32-bit microsecond field. pselect
+      // Tuxintosh: Darwin timeval has a 32-bit microsecond field. pselect
       // takes a timespec and an optional temporary 32-bit signal mask.
       timespec delay{};
       if (a[4]) {
@@ -2437,7 +2473,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_flock: *out = host(flock(static_cast<int>(a[0]), static_cast<int>(a[1]))); return true;
     case B_getdtablesize: *out = Sys::ok(1000); return true;
     case B_umask: *out = Sys::ok(umask(static_cast<mode_t>(a[0]))); return true;
-    case B_mkfifoat: {  // Apfelkern: Darwin sys/stat.h and mkfifo(2).
+    case B_mkfifoat: {  // Tuxintosh: Darwin sys/stat.h and mkfifo(2).
       const int fd = static_cast<int>(a[0]);
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[1], name))) { *out = Sys::fail(e); return true; }
@@ -2467,7 +2503,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(path::folded_tree(gpath) < 0);
         return true;
       }
-      // Apfelkern: the transfer sizes, which XNU answers from the mount's statfs (its I/O size
+      // Tuxintosh: the transfer sizes, which XNU answers from the mount's statfs (its I/O size
       // and block size, as statfs64 above gives them). libarchive divides by the alignment:
       // tar -cj ended on a division by 0. Not specific to x86_64: a fix for iDroid too.
       if (name == 16 /* _PC_ALLOC_SIZE_MIN */ || name == 23 /* _PC_REC_XFER_ALIGN */) { *out = Sys::ok(4096); return true; }
@@ -2516,12 +2552,6 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       bool isat = n == B_setattrlistat;
       int64_t dirfd = isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_;
       uint64_t opts = isat ? a[5] : a[4];
-      if (opts & kFsoptRestrictedLookup) {
-        ILOG(kMissing, "%s: lookup options %#llx are not kept", bsd_name(n),
-             static_cast<unsigned long long>(opts & kFsoptRestrictedLookup));
-        *out = Sys::fail(d::ENOTSUP_);
-        return true;
-      }
       char name[kDarwinPathMax];
       if ((e = copy_in_path(a[isat ? 1 : 0], name))) { *out = Sys::fail(e); return true; }
       // A path that ends in a slash names a directory: a link there is followed, and
@@ -2539,11 +2569,19 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // FSOPT_NOFOLLOW_ANY refuses a link anywhere in the path, not only in the last
       // component: the resolver answers ELOOP for one in the middle.
       const bool no_links = (opts & kFsoptNoFollowAny) != 0;
-      if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
-      if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
-      // The file itself, held from here to the last change (do_setattrlist).
-      int held = open(hp, O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0));
-      if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      const int flags = O_PATH | O_CLOEXEC | (follow ? 0 : O_NOFOLLOW) | (dir_only ? O_DIRECTORY : 0);
+      int held;
+      if (opts & kFsoptResolveBeneath) {
+        if ((e = pin_beneath(static_cast<int>(dirfd), name, flags, no_links, &held))) {
+          *out = Sys::fail(e);
+          return true;
+        }
+      } else {
+        if ((e = at_path(dirfd, name, follow, hp, nullptr, no_links))) { *out = Sys::fail(e); return true; }
+        if (d::is_macos_sealed_host_path(hp)) { *out = Sys::fail(d::EROFS_); return true; }
+        held = open(hp, flags);
+        if (held < 0) { *out = Sys::fail(d::err(errno)); return true; }
+      }
       *out = do_setattrlist(held, a[isat ? 2 : 1], a[isat ? 3 : 2], a[isat ? 4 : 3], opts);
       close(held);
       return true;
@@ -2559,14 +2597,14 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // A host directory outside the guest root: the guest cannot list or clean it.
       const char* hdir = path::shm_dir();
       mkdir(hdir, 0777);
-      // Apfelkern: POSIX names must never alias Mach entries, IOSurfaces
+      // Tuxintosh: POSIX names must never alias Mach entries, IOSurfaces
       // or named semaphores in the same per-boot scratch directory.
       if (!k) { *out = Sys::fail(d::EINVAL_); return true; }
       if (k > 251 || nm[k]) { *out = Sys::fail(d::ENAMETOOLONG_); return true; }
       snprintf(hp, sizeof hp, "%s/shm-%s", hdir, safe);
       if (n == B_shm_unlink) { *out = host(unlink(hp)); return true; }
       *out = host(open(hp, d::open_flags_to_linux(static_cast<int>(a[1])) | O_CLOEXEC, static_cast<mode_t>(a[2])));
-      if (!out->err) apfelkern::cloexec::note(static_cast<int>(out->v0), a[1] & d::O_CLOEXEC_);  // Apfelkern
+      if (!out->err) tuxintosh::cloexec::note(static_cast<int>(out->v0), a[1] & d::O_CLOEXEC_);  // Tuxintosh
       return true;
     }
     case B_sem_open: case B_sem_unlink: {
@@ -2644,7 +2682,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(0);
         return true;
       }
-      // Apfelkern: reject a malformed request even on an empty directory.
+      // Tuxintosh: reject a malformed request even on an empty directory.
       // Validate before consuming a directory cookie. sys/attr.h defines
       // the valid bit sets for directories, files and extended attributes.
       uint32_t al[6];
@@ -2656,7 +2694,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         return true;
       }
       char dir_host[path::kMax];
-      // Apfelkern: use the same directory and extended-field layout on retry.
+      // Tuxintosh: use the same directory and extended-field layout on retry.
       if ((e = path::resolve(dir_guest, true, dir_host))) { *out = Sys::fail(e); return true; }
       constexpr uint64_t kReportFull = 0x4;
       constexpr uint64_t kBulkFlags = 0x8 | 0x20;  // sys/attr.h: PACK_INVAL_ATTRS, ATTR_CMN_EXTENDED
@@ -2666,17 +2704,17 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       alignas(8) uint8_t dbuf[4096];
       while (true) {
         off_t pos = lseek(dfd, 0, SEEK_CUR);
-        // Apfelkern: do not fetch a batch if we cannot remember its start.
+        // Tuxintosh: do not fetch a batch if we cannot remember its start.
         if (pos < 0) { *out = Sys::fail(d::err(errno)); return true; }
         long nb = syscall(SYS_getdents64, dfd, dbuf, sizeof dbuf);
-        // Apfelkern: a descriptor that cannot be read (EBADF of an O_PATH one) is an error, as
+        // Tuxintosh: a descriptor that cannot be read (EBADF of an O_PATH one) is an error, as
         // on XNU, and not an empty folder.
         if (nb < 0 && count == 0) {
           *out = Sys::fail(d::err(errno));
           return true;
         }
         if (nb <= 0) break;
-        // Apfelkern: a directory entry belongs to the caller only after the
+        // Tuxintosh: a directory entry belongs to the caller only after the
         // whole record fits. Keep the previous offset to retry a short read.
         int pending_error = 0;
         for (long i = 0; i < nb;) {
@@ -2707,7 +2745,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           }
           if (error == d::ENOENT_) { pos = de->d_off; continue; }
           if (error) {
-            // Apfelkern: give the caller a named error and keep later siblings
+            // Tuxintosh: give the caller a named error and keep later siblings
             // reachable. A caller that did not opt in can retry this exact item.
             if (!(al[1] & kEntryError)) { pending_error = error; break; }
             rec = scratch;
@@ -2721,7 +2759,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           memset(rec + len, 0, adv - len);
           uint32_t l32 = static_cast<uint32_t>(adv);
           memcpy(rec, &l32, sizeof l32);
-          // Apfelkern: a failed copy must not advance this entry's cookie.
+          // Tuxintosh: a failed copy must not advance this entry's cookie.
           if (a[2] > UINT64_MAX - used || !copy_out(a[2] + used, rec, adv)) {
             pending_error = d::EFAULT_;
             break;
@@ -2731,7 +2769,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           pos = de->d_off;
         }
         if (pending_error) {
-          // Apfelkern: reporting a normal short read here would skip a
+          // Tuxintosh: reporting a normal short read here would skip a
           // whole Linux batch if the cookie could not be restored.
           if (lseek(dfd, pos, SEEK_SET) < 0) { *out = Sys::fail(d::err(errno)); return true; }
           if (!count) { *out = Sys::fail(pending_error); return true; }
@@ -2858,12 +2896,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_getpriority: *out = Sys::ok(0); return true;
     case B_setpriority: *out = Sys::ok(); return true;
     case B_mount: case B_unmount: case B_fmount: case B_funmount:
-      // Apfelkern: never report success for an image that is still mounted.
+      // Tuxintosh: never report success for an image that is still mounted.
       if (images::enabled && (n == B_unmount || n == B_funmount)) {
         const int fd = static_cast<int>(a[0]);
         int err;
         if (n == B_unmount) {
-          // Apfelkern: Darwin unmount resolves the mount point relative to
+          // Tuxintosh: Darwin unmount resolves the mount point relative to
           // cwd and respects MNT_NOFOLLOW (sys/mount.h) for the whole walk.
           err = copy_in_path(a[0], hp2);
           if (!err) err = path::resolve(hp2, true, hp, gpath, nullptr, (a[1] & 0x08000000) != 0);

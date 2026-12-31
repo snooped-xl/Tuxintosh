@@ -1,14 +1,12 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Apfelkern with a private Reims Vulkan service for the Intel Metal driver."""
+"""Launch Tuxintosh with Reims on Mesa RADV, Intel ANV, or NVIDIA Vulkan."""
 import argparse
 import ctypes as c
 import re
 import fcntl
 import os
 from pathlib import Path
-import plistlib
-import resource
 import secrets
 import shutil
 import contextlib
@@ -24,171 +22,56 @@ import time
 
 PROJECT = Path(__file__).resolve().parents[1]
 HERE = PROJECT / "build/metal"
-APP = HERE.parent / "runtime" / "bin" / "apfelkern"
+APP = HERE.parent / "runtime" / "bin" / "tuxintosh"
 KERNEL = HERE / "kernel" / "ikernel"
 DUAL_KERNEL = KERNEL.with_name("ikernel-dual")
 DUAL_LOGIN = KERNEL.with_name("loginwindow-dual")
-DEFAULT_ROOT = Path.home() / ".local/share/Apfelkern/root"
+
+
+# Reuse the prepared system and its lock in place, including the default
+# path used by older launchers that ignored XDG_DATA_HOME. Never symlink
+# a guest root (fwprep and the desktop installer require real directories).
+def installation_root():
+    default = Path.home() / ".local/share"
+    data = Path(os.environ.get("XDG_DATA_HOME") or default)
+    if not data.is_absolute():
+        data = default
+    current, previous = data / "Tuxintosh", data / "Apfelkern"
+    # Match shell/main.cpp: never let an interrupted download hide a working Mac.
+    for item in ("root/sbin/launchd", "InstallAssistant.pkg", "InstallAssistant.pkg.part"):
+        for folder in (current, previous, default / "Apfelkern"):
+            if (folder / item).is_file():
+                return folder / "root"
+    return current / "root"
+
+
+DEFAULT_ROOT = installation_root()
 BUNDLE = "reims-graphics.bundle"
-NVIDIA_ICD = "/usr/share/vulkan/icd.d/nvidia_icd.json"
-AMD_ICD = "/usr/share/vulkan/icd.d/radeon_icd.json"
-ICD = NVIDIA_ICD
-
-
-def _clamp_nice(level):
-    """Clamp requested negative nice to the process RLIMIT_NICE ceiling."""
-    level = int(level)
-    if level < 0:
-        try:
-            soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
-            if soft != resource.RLIM_INFINITY:
-                min_nice = 20 - int(soft)
-                if level < min_nice:
-                    level = min_nice
-        except (OSError, ValueError):
-            pass
-    return level
-
-
-def set_process_nice(pid, level):
-    """Best-effort process-wide nice adjustment across all live threads."""
-    pid = int(pid)
-    level = _clamp_nice(level)
-    tids = set()
-    try:
-        for entry in Path(f"/proc/{pid}/task").iterdir():
-            if entry.name.isdigit():
-                tids.add(int(entry.name))
-    except OSError:
-        pass
-    tids.add(pid)
-    ok = False
-    for tid in tids:
-        try:
-            os.setpriority(os.PRIO_PROCESS, tid, level)
-            ok = True
-        except (OSError, ValueError, TypeError):
-            pass
-    return ok
-
-
-def nice_preexec(level):
-    """Apply nice before exec() so every thread spawned by the child inherits it."""
-    level = _clamp_nice(level)
-    def _apply():
-        try:
-            os.setpriority(os.PRIO_PROCESS, 0, level)
-        except (OSError, ValueError, TypeError):
-            pass
-    return _apply
-
-
-def set_nvidia_powermizer(mode):
-    """Best-effort passwordless NVIDIA PowerMizer toggle (1=MaxPerf, 0=Adaptive)."""
-    if not Path("/usr/bin/nvidia-settings").is_file():
-        return False
-    try:
-        r = subprocess.run(
-            ["/usr/bin/nvidia-settings", "-a", f"[gpu:0]/GPUPowerMizerMode={int(mode)}"],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def set_nvidia_core_clocks(clock_range=None):
-    """Best-effort non-interactive NVIDIA core clock lock (requires passwordless sudo rule).
-
-    Pass a 'MIN,MAX' MHz string to lock core clocks via `sudo -n nvidia-smi -lgc`,
-    or None to reset with `sudo -n nvidia-smi -rgc`. Never prompts for a password.
-    """
-    if not Path("/usr/bin/nvidia-smi").is_file() or not Path("/usr/bin/sudo").is_file():
-        return False
-    cmd = (["/usr/bin/sudo", "-n", "/usr/bin/nvidia-smi", "-lgc", str(clock_range)]
-           if clock_range else ["/usr/bin/sudo", "-n", "/usr/bin/nvidia-smi", "-rgc"])
-    try:
-        r = subprocess.run(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        return r.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        return False
-
-
-def on_ac_power(supply_root=Path("/sys/class/power_supply")):
-    """Return True if AC mains power is connected (or on desktops without batteries)."""
-    try:
-        entries = list(supply_root.iterdir())
-    except OSError:
-        return True
-    saw_mains = False
-    for entry in entries:
-        try:
-            kind = (entry / "type").read_text(encoding="ascii").strip()
-            if kind != "Mains":
-                continue
-            saw_mains = True
-            if (entry / "online").read_text(encoding="ascii").strip() == "1":
-                return True
-        except OSError:
-            continue
-    return not saw_mains
-
-
-def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD, drm_drv=None, ac_power=None):
-    """Select the Vulkan ICD for gpu-host (TUX_GPU=amd|nvidia|auto).
-
-    In 'auto' mode on hybrid AMD+NVIDIA laptops:
-      - On AC power: use the discrete NVIDIA GPU with normal adaptive clocks
-        so macOS Metal 3D apps (e.g. Roblox) and bridged Linux apps get full
-        dGPU performance while Hyprland/eDP-1 scanout stays on the AMD iGPU.
-      - On Battery: use the AMD iGPU (RADV) so the NVIDIA dGPU stays suspended
-        in D3cold (0 W) for battery life.
-    """
-    pref = (gpu_pref if gpu_pref is not None else os.environ.get("TUX_GPU", "")).strip().lower()
-    if pref in ("amd", "radv", "igpu", "integrated"):
-        return amd_icd, "AMD Radeon Vulkan (RADV)"
-    if pref in ("nvidia", "nv", "dgpu", "discrete"):
-        return nvidia_icd, "NVIDIA Vulkan"
-    if drm_drv == "amdgpu" and Path(amd_icd).is_file():
-        powered = on_ac_power() if ac_power is None else bool(ac_power)
-        if not powered or not Path(nvidia_icd).is_file():
-            return amd_icd, "AMD Radeon Vulkan (RADV)"
-    if Path(nvidia_icd).is_file():
-        return nvidia_icd, "NVIDIA Vulkan"
-    if Path(amd_icd).is_file():
-        return amd_icd, "AMD Radeon Vulkan (RADV)"
-    return nvidia_icd, "NVIDIA Vulkan"
-
-
-STATE = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
+ICD_DIRS = tuple(Path(base) / "vulkan/icd.d" for base in ("/etc", "/usr/local/share", "/usr/share"))
+ICD_NAMES = {"amd": ("radeon_icd.x86_64.json", "radeon_icd.json"),
+             "intel": ("intel_icd.x86_64.json", "intel_icd.json",
+                       "intel_hasvk_icd.x86_64.json", "intel_hasvk_icd.json"),
+             "nvidia": ("nvidia_icd.x86_64.json", "nvidia_icd.json")}
+VENDORS = {0x1002: "amd", 0x8086: "intel", 0x10de: "nvidia"}
+STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+LEGACY_STATE = STATE_HOME / "apfelkern-metal"
+STATE = (LEGACY_STATE if LEGACY_STATE.is_dir() or DEFAULT_ROOT.parent.name == "Apfelkern"
+         else STATE_HOME / "tuxintosh-metal")
 SCRATCH = STATE / "boot"
 # The shared Vulkan device faulted during ChatGPT startup after login.
-# Keep the desktop, native windows and browsers accelerated.
+# Keep the desktop, ChatGPT's native window and Brave accelerated. This
+# build can use either the generic Aperitif helper or a dedicated GPU one.
 GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
                "Codex (Aperitif)", "Codex (Aperitif GPU)",
                "Codex (GPU)", "Codex (Service)")
-# Electron's Chromium Graphite/Dawn GPU helper stalled on AMD RADV; on NVIDIA
-# Vulkan keep Discord GPU-accelerated so its compositor and input stay responsive.
-AMD_GPU_EXCLUDE = ("Discord Helper (GPU)",)
-# System Settings spawns ~8 SwiftUI ExtensionKit .appex processes at once and
-# SIGKILLs them all on close, stalling WindowServer's shared Vulkan queue for
-# 100-237 ms. Excluding them keeps WindowServer on full Metal at 165 Hz while
-# Settings panes render cleanly via CoreGraphics/CoreAnimation (opt-in Metal
-# with TUX_SETTINGS_METAL=1).
-SETTINGS_GPU_EXCLUDE = ("/System/Applications/System Settings.app/",
-                        "/System/Library/ExtensionKit/Extensions/")
-SURFACE_MB = 4096
+SURFACE_MB = 1024
 
 def note(msg):
     # An interrupted launcher may no longer have a live output pipe.
     with contextlib.suppress(OSError):
-        print("Apfelkern:", msg, file=sys.stderr, flush=True)
+        print("Tuxintosh:", msg, file=sys.stderr, flush=True)
 
-def log_host(pipe, ready, path, addr, lost=None):
+def log_host(pipe, ready, path, addr):
     # Keep app names and driver diagnostics private, and bound disk usage even on errors.
     with pipe, path.open("wb", buffering=0) as f:
         for line in pipe:
@@ -198,8 +81,6 @@ def log_host(pipe, ready, path, addr, lost=None):
             f.write(line)
             if b"listening on " + addr.encode() in line:
                 ready.set()
-            if lost is not None and (b"(rt-device-lost)" in line or (b"ERROR_DEVICE_LOST" in line and b"was lost at" in line)):
-                lost.set()
 
 def stop(proc):
     if proc is not None and proc.poll() is None:
@@ -224,9 +105,7 @@ class SpeakerClient:
         while not self.done.is_set():
             start = time.monotonic()
             try:
-                self.process = subprocess.Popen(
-                    self.command, stdin=subprocess.DEVNULL, preexec_fn=nice_preexec(-11))
-                set_process_nice(self.process.pid, -11)
+                self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
                         note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
@@ -246,18 +125,20 @@ class SpeakerClient:
         self.watcher.join()
 
 
+def default_pages():
+    return os.getenv("TUXINTOSH_DEFAULT_PAGES", os.getenv("APFELKERN_DEFAULT_PAGES")) == "1"
+
+
 @contextlib.contextmanager
 def gpu_page_policy():
     # Called by the single-threaded worker before it starts the log reader.
     # Do not override an existing stricter or except-advised kernel policy.
     changed = False
-    if os.environ.get("APFELKERN_DEFAULT_PAGES") != "1" and os.environ.get("TUX_GPU_DEFAULT_PAGES") != "1":
+    if not default_pages() and os.environ.get("TUX_GPU_DEFAULT_PAGES") != "1":
         try:
             prctl = c.CDLL(None, use_errno=True).prctl
             if prctl(42, 0, 0, 0, 0) == 0:  # PR_GET_THP_DISABLE
-                changed = prctl(41, 1, 2, 0, 0) == 0  # PR_THP_DISABLE_EXCEPT_ADVISED
-                if not changed:
-                    changed = prctl(41, 1, 0, 0, 0) == 0  # PR_SET_THP_DISABLE
+                changed = prctl(41, 1, 0, 0, 0) == 0  # PR_SET_THP_DISABLE
                 if not changed:
                     note("GPU host will use the default page policy.")
         except (AttributeError, OSError):
@@ -269,158 +150,106 @@ def gpu_page_policy():
             note("Could not restore the launcher's page policy.")
 
 
-@contextlib.contextmanager
-def amd_gpu_performance_level(icd_path):
-    """Keep AMD iGPU DPM from downclocking to 800 MHz during 165 Hz frames.
-
-    Only activates when the user has write access to the amdgpu sysfs node
-    (e.g. via a video-group udev rule) and always restores the previous level
-    on exit. Set TUX_AMD_DPM=0 to opt out or TUX_AMD_DPM=peak for profile_peak.
-    """
-    mode = os.environ.get("TUX_AMD_DPM", "high").strip().lower()
-    if icd_path != AMD_ICD or mode in ("0", "off", "false", "auto", ""):
-        yield
-        return
-    target = "profile_peak" if mode in ("peak", "profile_peak") else "high"
-    saved = []
-    for card in sorted(Path("/sys/class/drm").glob("card[0-9]*/device")):
-        try:
-            drv = (card / "driver").resolve().name
-        except OSError:
+def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
+               dev=Path("/dev/dri"), dirs=ICD_DIRS):
+    """Match a native 64-bit ICD to a usable render node. Ignore VFIO devices."""
+    manifests = {}
+    for vendor, names in ICD_NAMES.items():
+        for directory in dirs:
+            match = next((directory / name for name in names if (directory / name).is_file()), None)
+            if match:
+                manifests[vendor] = str(match)
+                break
+    requested = Path(requested_node).resolve() if requested_node else None
+    choices = []
+    for render in sorted(drm.glob("renderD[0-9]*")):
+        node = dev / render.name
+        if requested and node != requested:
             continue
-        if drv != "amdgpu":
-            continue
-        node = card / "power_dpm_force_performance_level"
-        if not node.is_file() or not os.access(node, os.W_OK):
-            continue
+        device = render / "device"
         try:
-            prev = node.read_text(encoding="ascii").strip()
-            if prev != target:
-                node.write_text(target + "\n", encoding="ascii")
-                saved.append((node, prev or "auto"))
-        except OSError:
-            pass
-    if saved:
-        note(f"AMD Radeon DPM set to {target} (auto-restores on exit).")
-    try:
-        yield
-    finally:
-        for node, prev in saved:
-            with contextlib.suppress(OSError):
-                node.write_text(prev + "\n", encoding="ascii")
-
-
-def ensure_applegva_video(root):
-    """Ensure /Library/GPUBundles/reims-graphics.bundle and AppleGVA's gvaForceAMDKE
-    preference exist so macOS VideoToolbox routes hardware H.264/HEVC decode & encode
-    (e.g. Discord GIFs/videos, Safari, QuickTime) to reims-graphics -> NVDEC/VA-API.
-    """
-    root = Path(root)
-    src_bundle = root / "System/Library/Extensions" / BUNDLE
-    src_bin = src_bundle / "Contents/MacOS/reims-graphics"
-    if not src_bin.is_file():
-        return False
-
-    def _sync_hardlink(src, dst):
-        dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        try:
-            st_src = src.stat()
-            if dst.is_file() and not dst.is_symlink():
-                st_dst = dst.stat()
-                if st_dst.st_dev == st_src.st_dev and st_dst.st_ino == st_src.st_ino:
-                    return
-                if st_dst.st_size == st_src.st_size and dst.read_bytes() == src.read_bytes():
-                    return
-            tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
-            with contextlib.suppress(OSError):
-                tmp.unlink()
-            try:
-                os.link(src, tmp)
-            except OSError:
-                shutil.copy2(src, tmp)
-            os.replace(tmp, dst)
-        except OSError:
-            pass
-
-    gpu_bundles = root / "Library/GPUBundles"
-    dst_bundle = gpu_bundles / BUNDLE
-    for rel in (
-        "Contents/Info.plist",
-        "Contents/MacOS/reims-graphics",
-        "Contents/Resources/wire-version-3",
-        "Contents/_CodeSignature/CodeResources",
-    ):
-        s = src_bundle / rel
-        if s.is_file():
-            _sync_hardlink(s, dst_bundle / rel)
-
-    # Alias for AppleGVAHEVCEncoder (matches RgfxGateInstall.cpp linkHevcDriver).
-    hevc_exec = gpu_bundles / "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver"
-    _sync_hardlink(src_bin, hevc_exec)
-
-    # Set gvaForceAMDKE = true in both AppleGVA and GlobalPreferences plists
-    # (matches RgfxGatePrefs.cpp so sandboxed GPU/renderer/VTDecoder processes see it).
-    prefs_dir = root / "Library/Preferences"
-    prefs_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
-    for name in ("com.apple.AppleGVA.plist", ".GlobalPreferences.plist"):
-        p = prefs_dir / name
-        data = {}
-        fmt = plistlib.FMT_XML
-        if p.is_file():
-            try:
-                raw = p.read_bytes()
-                fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist") else plistlib.FMT_XML
-                loaded = plistlib.loads(raw)
-                if isinstance(loaded, dict):
-                    data = loaded
-                else:
-                    continue
-            except Exception:
+            vendor = VENDORS.get(int((device / "vendor").read_text(), 16))
+            if vendor not in manifests or preference not in ("auto", vendor):
                 continue
-        if data.get("gvaForceAMDKE") is True:
+            if not os.access(node, os.R_OK | os.W_OK):
+                continue
+            pci = device.resolve().name
+            boot = device / "boot_vga"
+            preferred = boot.is_file() and boot.read_text().strip() == "1"
+        except (OSError, ValueError):
             continue
-        data["gvaForceAMDKE"] = True
-        tmp = p.with_name(f".{p.name}.tmp-{os.getpid()}")
-        try:
-            tmp.write_bytes(plistlib.dumps(data, fmt=fmt))
-            tmp.chmod(0o644)
-            os.replace(tmp, p)
-        except OSError:
-            with contextlib.suppress(OSError):
-                tmp.unlink()
+        choices.append((not preferred, vendor != "nvidia", str(node), vendor, pci))
+    if choices:
+        _, _, node, vendor, pci = min(choices)
+        selected = dict(TUX_GPU_VENDOR=vendor, TUX_GPU_ICD=manifests[vendor],
+                        TUXINTOSH_RENDER_NODE=node)
+        if re.fullmatch(r"[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-7]", pci):
+            # Reims and Mesa both understand DRI_PRIME's PCI selector. Avoid
+            # picking a different card for shared images on multi-GPU hosts.
+            selected["DRI_PRIME"] = "pci-" + pci.replace(":", "_").replace(".", "_")
+        return selected
+    # Proprietary NVIDIA Vulkan can work without nvidia-drm modesetting.
+    if (not requested and preference in ("auto", "nvidia") and "nvidia" in manifests
+            and os.access(dev.parent / "nvidiactl", os.R_OK | os.W_OK)):
+        return dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD=manifests["nvidia"])
+    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (Mesa RADV, Intel ANV, or NVIDIA required)")
+
+
+def portal_available(selected):
+    # NVIDIA can expose Vulkan through /dev/nvidiactl alone. The broker needs
+    # a DRM device to identify both ends of each DMA-BUF handoff.
+    if not selected.get("TUXINTOSH_RENDER_NODE"):
+        note("No accessible DRM render node. Starting Metal without the Linux desktop bridge.")
+        return False
     return True
 
 
-def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
-    icd = icd_path or select_vulkan_icd()[0]
+def graphics_environment(source, selected):
+    """Avoid inherited offload settings overriding the chosen device."""
+    env = source.copy()
+    for key in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT",
+                "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "TUXINTOSH_RENDER_NODE"):
+        env.pop(key, None)
+    if selected["TUX_GPU_VENDOR"] in ("amd", "intel"):
+        for key in ("__GLX_VENDOR_LIBRARY_NAME", "__EGL_VENDOR_LIBRARY_FILENAMES",
+                    "__EGL_VENDOR_LIBRARY_DIRS", "__NV_PRIME_RENDER_OFFLOAD",
+                    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus"):
+            env.pop(key, None)
+    else:
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+    env.update(selected)
+    env.update(VK_DRIVER_FILES=selected["TUX_GPU_ICD"], VK_ICD_FILENAMES=selected["TUX_GPU_ICD"])
+    return env
+
+
+def use_default_heap(selected):
+    # Keep the standard host and guest allocators on Mesa Vulkan (RADV/ANV).
+    # Finder repeatedly exited during login on Tahoe 26.7.3 with custom heap settings.
+    return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
+
+
+def begin_gpu(addr, verbose, selected, portal_dir=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
-    env = dict(os.environ, HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"),
-               VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd,
-               REIMS_VGPU_LOG="info" if verbose else "warn")
-    if icd == NVIDIA_ICD:
-        # Keep compiled Vulkan/OpenGL shader binaries on disk across sessions (4 GiB cap)
-        # so heavy 3D titles avoid repeated shader-compile stutters after first load.
-        env.setdefault("__GL_SHADER_DISK_CACHE", "1")
-        env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", "4294967296")
-        env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
-    if icd == AMD_ICD:
-        # Keep NVIDIA Optimus/Present implicit layers from waking the dGPU out of D3cold.
-        env["DISABLE_LAYER_NV_OPTIMUS_1"] = "1"
-        env["VK_LOADER_LAYERS_DISABLE"] = "VK_LAYER_NV_optimus,VK_LAYER_NV_present"
-    if os.getenv("TUX_DEFAULT_HEAP") != "1":
+    env = graphics_environment(os.environ, selected)
+    if selected.get("TUX_GPU_VENDOR") == "nvidia":
+        env.setdefault("TUX_PANEL_GPU", "1")
+    env.update(HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), REIMS_VGPU_LOG="info")
+    if not use_default_heap(selected):
         env.setdefault("MALLOC_ARENA_MAX", "8")
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
+        # Reuse completed imports only on tested hardware. The layer also
+        # requires open-file-description identity and the exact same layout.
+        if selected["TUX_GPU_VENDOR"] == "nvidia":
+            env.setdefault("TUX_REUSE_IMPORT", "1")
         env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
-                   VK_INSTANCE_LAYERS="VK_LAYER_APFELKERN_portal",
-                   APFELKERN_PORTAL_LAYER="1",
-                   APFELKERN_PORTAL_DIRECT=os.environ.get("TUX_DIRECT","1"),
-                   APFELKERN_PORTAL_DIR=str(portal_dir))
+                   VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal",
+                   TUXINTOSH_PORTAL_LAYER="1",
+                   TUXINTOSH_PORTAL_DIRECT=os.environ.get("TUX_DIRECT","1"),
+                   TUXINTOSH_PORTAL_DIR=str(portal_dir))
         if verbose:
-            env["APFELKERN_PORTAL_TRACE"] = "1"
-    for name in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT"):
-        env.pop(name, None)
+            env["TUXINTOSH_PORTAL_TRACE"] = "1"
     cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
     log = STATE / "gpu.log"
     if log.is_file():
@@ -430,10 +259,9 @@ def begin_gpu(addr, verbose, portal_dir=None, icd_path=None, lost=None):
     # before starting the portal, volumes, audio and network helpers.
     with gpu_page_policy():
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, env=env, cwd=home,
-                                preexec_fn=nice_preexec(-10))
+                                stderr=subprocess.STDOUT, env=env, cwd=home)
     ready = threading.Event()
-    threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr, lost), daemon=True).start()
+    threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr), daemon=True).start()
     try:
         for _ in range(300):
             if proc.poll() is not None:
@@ -508,10 +336,13 @@ def launch_monitor(drm=Path("/sys/class/drm")):
 def already_running(packages, root, proc=Path("/proc")):
     # A released lock alone does not prove the previous window and its
     # processes are gone. Older builds can share the same Mac and scratch.
-    owned = {HERE.parent, packages / "Apfelkern"}
-    owned.update(packages.glob("Apfelkern-*"))
+    owned = {HERE.parent}
+    for name in ("Tuxintosh", "Apfelkern"):
+        owned.add(packages / name)
+        owned.update(packages.glob(name + "-*"))
     binaries = {str(p / f) for p in owned for f in
-                ("runtime/bin/apfelkern", "metal/kernel/ikernel", "metal/kernel/ikernel-dual",
+                ("runtime/bin/tuxintosh", "runtime/bin/apfelkern",
+                 "metal/kernel/ikernel", "metal/kernel/ikernel-dual",
                  "runtime/kernel/ikernel")}
     system = os.fsencode(root.resolve() / "System") + b"/"
     for item in proc.iterdir():
@@ -616,16 +447,14 @@ def parse_panel_size(value):
         raise argparse.ArgumentTypeError("panel dimensions must be between 320 and 4095")
     return f"{w}x{h}"
 
-def fit_edid_rate(w, h, hz):
-    # Match kernel/intel_timing.h's 16-bit 10 kHz EDID pixel-clock ceiling.
-    max_hz = 655350000 // ((w + 60) * (h + 20))
-    if max_hz < 10:
-        return None
-    return min(300, max(10, min(hz, max_hz)))
+def panel_rate(hz):
+    # Larger pixel clocks use DisplayID in kernel/intel_timing.h.
+    return min(300, max(10, hz))
 
 def parse_xrandr_mode(output, monitor):
-    # Extract the active mode (* marker) for the selected output, or the
-    # primary/first connected output when no monitor name was supplied.
+    # Prefer the output's native (+) size, falling back to its active (*)
+    # size. Pick the fastest advertised timing only at that resolution.
+    # Never reconfigure the caller's desktop.
     blocks = []
     current = None
     for line in output.splitlines():
@@ -647,27 +476,75 @@ def parse_xrandr_mode(output, monitor):
         chosen = next((b for b in blocks if b[1]), blocks[0] if blocks else None)
     if chosen is None:
         return None, None
+    preferred = active = None
+    rates = {}
     for row in chosen[2]:
-        if "*" not in row:
+        mode = re.fullmatch(r"\s*([0-9]{3,4})x([0-9]{3,4})\s+(.+)", row)
+        if not mode or not all(320 <= int(n) <= 4095 for n in mode.group(1, 2)):
             continue
-        size = re.match(r"^\s*([0-9]+)x([0-9]+)\b", row)
-        rate = re.search(r"([0-9]+(?:\.[0-9]+)?)\*", row)
-        if not (size and rate):
-            continue
-        w, h = int(size[1]), int(size[2])
-        if not (320 <= w <= 4095 and 320 <= h <= 4095):
-            continue
-        hz = fit_edid_rate(w, h, round(float(rate[1])))
-        if hz is None:
-            continue
-        return f"{w}x{h}", hz
-    return None, None
+        size = f"{mode[1]}x{mode[2]}"
+        for timing in re.finditer(r"(?<!\S)([0-9]{1,4}(?:\.[0-9]+)?)(\*?\s*\+?)(?!\S)", mode[3]):
+            hz = float(timing[1])
+            if not 10 <= hz <= 1000:
+                continue
+            if "+" in timing[2] and preferred is None:
+                preferred = size
+            if "*" in timing[2]:
+                active = size
+            rates[size] = max(hz, rates.get(size, 0))
+    size = preferred or active
+    return (size, panel_rate(round(rates[size]))) if size else (None, None)
 
-def detect_display_mode(monitor):
+def drm_native_size(monitor=None, drm=Path("/sys/class/drm")):
+    """Read the preferred physical panel resolution from DRM sysfs modes."""
+    candidates = []
+    try:
+        for entry in sorted(Path(drm).iterdir()):
+            match = re.fullmatch(r"card[0-9]+-(.+)", entry.name)
+            if not match:
+                continue
+            conn = match[1]
+            short = conn.replace("HDMI-A-", "HDMI-", 1) if re.fullmatch(r"HDMI-A-[0-9]+", conn) else conn
+            try:
+                if (entry / "status").read_text().strip() != "connected":
+                    continue
+                if (entry / "enabled").read_text().strip() != "enabled":
+                    continue
+                modes_text = (entry / "modes").read_text().splitlines()
+            except OSError:
+                continue
+            if not modes_text:
+                continue
+            first = re.fullmatch(r"([0-9]{3,4})x([0-9]{3,4})", modes_text[0].strip())
+            if not first:
+                continue
+            w, h = int(first[1]), int(first[2])
+            if 320 <= w <= 4095 and 320 <= h <= 4095:
+                candidates.append((conn, short, f"{w}x{h}"))
+    except OSError:
+        return None
+    if monitor and not monitor.startswith("XWAYLAND"):
+        for conn, short, size in candidates:
+            if monitor in (conn, short):
+                return size
+    return candidates[0][2] if len(candidates) == 1 else None
+
+def detect_display_mode(monitor, drm=Path("/sys/class/drm")):
     try:
         output = subprocess.check_output(["/usr/bin/xrandr", "--query"], text=True,
                                          timeout=1, stderr=subprocess.DEVNULL)
-        return parse_xrandr_mode(output, monitor)
+        size, rate = parse_xrandr_mode(output, monitor)
+        # Under Wayland with fractional scaling (e.g. 125%/150%), XWayland often
+        # exposes a scaled logical mode on XWAYLAND* outputs, causing black bars
+        # and soft output. Prefer the physical DRM EDID size when unambiguous.
+        if size and (not monitor or monitor.startswith("XWAYLAND")) and "XWAYLAND" in output:
+            native = drm_native_size(monitor, drm=drm)
+            if native:
+                nw, nh = map(int, native.split("x"))
+                sw, sh = map(int, size.split("x"))
+                if nw >= sw and nh >= sh and (nw, nh) != (sw, sh):
+                    size = native
+        return size, rate
     except (OSError, subprocess.SubprocessError, UnicodeError, ValueError):
         return None, None
 
@@ -676,9 +553,7 @@ def resolve_display_mode(size, rate, monitor):
     if size is None or rate is None:
         detected_size, detected_rate = detect_display_mode(monitor)
     final_size = size or detected_size or "1920x1080"
-    w, h = map(int, final_size.split("x"))
-    # Explicit rates must fit the same timing descriptor as detected rates.
-    final_rate = fit_edid_rate(w, h, rate or detected_rate or 72)
+    final_rate = panel_rate(rate or detected_rate or 72)
     return final_size, final_rate
 
 def dedicated_session():
@@ -701,8 +576,8 @@ def metal_kernel(args, env):
     return KERNEL
 
 
-def mac_heap_defaults():
-    if os.getenv("TUX_DEFAULT_HEAP") == "1":
+def mac_heap_defaults(selected):
+    if use_default_heap(selected):
         return []
     values = ("MallocNanoMaxMagazines=1", "MallocMaxMagazines=1", "MallocMaxMediumMagazines=1",
               "MallocLargeExpandedCacheThreshold=34359738368")
@@ -711,17 +586,12 @@ def mac_heap_defaults():
 
 
 def main():
-    # Undo inherited low-priority nice (e.g. +16 from plasmalogin-helper under
-    # ananicy-cpp's "Launcher" rule) so ikernel/WindowServer/apps run at normal 0.
-    try:
-        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
-            os.setpriority(os.PRIO_PROCESS, 0, 0)
-    except (OSError, TypeError):
-        pass
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--display-only", action="store_true", help="use the original kernel with NVIDIA display scaling")
+    mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
     mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
+    parser.add_argument("--gpu", choices=("auto", "amd", "intel", "nvidia"), default="auto",
+                        help="Vulkan driver for Metal (default: auto; AMD uses RADV, Intel uses ANV)")
     parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
     parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
     parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=None,
@@ -755,51 +625,24 @@ def main():
         note("The desktop is already running.")
         return 1
     if already_running(HERE.parents[1], DEFAULT_ROOT):
-        note("Close the existing Apfelkern session before changing graphics mode.")
+        note("Close the existing Tuxintosh session before changing graphics mode.")
         return 1
-    return supervise(args, monitor, lock)
-
-
-def display_drm_driver(monitor, drm=Path("/sys/class/drm")):
-    """Return the kernel DRM driver name (e.g. 'amdgpu', 'nvidia') owning the active display."""
-    candidates = []
-    if monitor:
-        candidates.append(monitor)
-        if re.fullmatch(r"HDMI-[0-9]+", monitor):
-            candidates.append(monitor.replace("HDMI-", "HDMI-A-", 1))
-    try:
-        entries = sorted(Path(drm).iterdir())
-    except OSError:
-        return None
-    fallback = None
-    for entry in entries:
-        match = re.fullmatch(r"(card[0-9]+)-(.+)", entry.name)
-        if not match:
-            continue
-        card, conn = match.groups()
+    # The same lock covers setup and both session profiles. Leave custom names alone.
+    helper = HERE / "bin/fwprep"
+    prefs = DEFAULT_ROOT / "Library/Preferences/SystemConfiguration/preferences.plist"
+    if helper.is_file() and prefs.is_file():
         try:
-            status = (entry / "status").read_text().strip()
-            enabled = (entry / "enabled").read_text().strip()
-            drv = os.path.basename(os.path.realpath(Path(drm) / card / "device" / "driver"))
-        except OSError:
-            continue
-        if conn in candidates:
-            return drv
-        if status == "connected" and enabled == "enabled" and fallback is None:
-            fallback = drv
-    return fallback
-
-
-def tee_shell_log(pipe, path):
-    with pipe, path.open("wb", buffering=0) as f:
-        for line in pipe:
-            if f.tell() + len(line) > 2097152:
-                f.seek(0)
-                f.truncate()
-            f.write(line)
-            with contextlib.suppress(OSError):
-                sys.stderr.buffer.write(line)
-                sys.stderr.buffer.flush()
+            subprocess.run([helper, "host-name", "-root", DEFAULT_ROOT, "-migrate-default"],
+                           timeout=5, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.SubprocessError):
+            note("Computer name migration skipped. Existing preferences retained.")
+    first_run = not (DEFAULT_ROOT / "sbin/launchd").is_file()
+    status = supervise(args, monitor, lock)
+    # The assistant finished after GPU and bridge selection. Re-enter once
+    # with the new root, after the worker has released the exclusive lock.
+    if first_run and status == 75 and (DEFAULT_ROOT / "sbin/launchd").is_file():
+        os.execv(sys.executable, [sys.executable, "-I", *sys.argv])
+    return status
 
 
 def desktop_scope():
@@ -849,6 +692,50 @@ def desktop_scope():
     return False
 
 
+def bridge_feedback(panel, manager, portal_dir):
+    """Keep feedback private to this boot. The selected display mode wins."""
+    for env in panel, manager:
+        env.pop("TUX_PANEL_TIMING_SOCKET", None)
+    manager.pop("TUX_PANEL_TIMING_LOG", None)
+    panel.pop("TUX_PROTECT_LOG", None)
+    mode = manager.pop("TUX_PROTECT", "")
+    panel.pop("TUX_PROTECT", None)
+    if mode not in ("observe", "adaptive"):
+        manager.pop("TUX_PROTECT_LOG", None)
+        return manager
+    dual = panel.get("TUX_DUAL_DISPLAY") == "1"
+    manager["TUX_DUAL_DISPLAY"] = "1" if dual else "0"
+    manager["TUX_PROTECT"] = "observe" if dual else mode
+    # The per-launch socket directory is created with mode 0700 and removed
+    # after the two children exit. No global address, daemon or disk logging.
+    panel["TUX_PANEL_TIMING_SOCKET"] = manager["TUX_PANEL_TIMING_SOCKET"] = str(portal_dir / "pace.sock")
+    return manager
+
+
+def configure_panel_gl(env):
+    """Choose the Qt presentation backend for paced NVIDIA XWayland panels."""
+    if "QT_XCB_GL_INTEGRATION" in env or env.get("TUX_PANEL_HOST_IMMEDIATE") != "1":
+        return
+    # On NVIDIA, an offscreen EGL context can pass the probe and still
+    # present an entirely black XWayland window. Prefer GLX for both
+    # launch modes. Leave explicit Qt choices and the GPU host alone.
+    if env.get("TUX_PANEL_EGL", "0") != "1":
+        env["QT_XCB_GL_INTEGRATION"] = "xcb_glx"
+        return
+    # The Vulkan device can differ from Qt's renderer on hybrid systems.
+    # Qt cannot retry another integration after creating QApplication.
+    # Use the same binary and leave the inherited environment alone on error.
+    try:
+        probe = subprocess.run([APP, "--check-nvidia-egl"],
+                               env=dict(env, QT_XCB_GL_INTEGRATION="xcb_egl"),
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2, check=False)
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if probe.returncode == 0:
+        env["QT_XCB_GL_INTEGRATION"] = "xcb_egl"
+
+
 def run_desktop(args, monitor, lock, previous):
     # A dedicated login can outlive its XWayland display. Keep XCB for
     # relative input and permit Qt to use that login's Wayland compositor
@@ -859,29 +746,38 @@ def run_desktop(args, monitor, lock, previous):
         platform = "xcb;wayland" if os.environ.get("DISPLAY") else "wayland"
         if os.environ.get("TUX_RECOVER_WAYLAND") == "1":
             platform = "wayland"
-    env = dict(os.environ, QT_QPA_PLATFORM=platform, QT_FORCE_STDERR_LOGGING="1")
-    # Avoid Wayland EGL overrides leaking into the XCB OpenGL shell.
-    if platform == "xcb":
-        env.pop("EGL_PLATFORM", None)
-    for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR"):
+    env = dict(os.environ, QT_QPA_PLATFORM=platform)
+    for key in ("TUX_DUAL_DISPLAY","TUX_CAPTURE_PIPE","TUX_MAC_ROOT","TUX_LINUX_MOUNT","TUX_BRIDGE_DIR",
+                "TUX_PANEL_TIMING_SOCKET"):
         env.pop(key, None)
-    if args.software:
-        env["APFELKERN_SOFTWARE"] = "1"
-        drm_drv = display_drm_driver(monitor)
+    env.pop("APFELKERN_SOFTWARE", None)
+    if not (DEFAULT_ROOT / "sbin/launchd").is_file():
+        env["TUX_SETUP_ROOT"] = str(DEFAULT_ROOT)
     else:
-        env.pop("APFELKERN_SOFTWARE", None)
-        drm_drv = display_drm_driver(monitor)
-        glx_override = env.get("TUX_GLX_VENDOR")
-        use_nvidia_glx = (glx_override == "nvidia") or (
-            not glx_override and drm_drv not in ("amdgpu", "i915", "xe")
-        )
-        if use_nvidia_glx:
-            env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
-            if env.get("WAYLAND_DISPLAY") and env.get("TUX_VSYNC") != "1":
-                env["__GL_SYNC_TO_VBLANK"] = "0"
-        else:
-            env.pop("__GLX_VENDOR_LIBRARY_NAME", None)
-            env.pop("vblank_mode", None)
+        env.pop("TUX_SETUP_ROOT", None)
+    selected = None
+    if args.software:
+        env["TUXINTOSH_SOFTWARE"] = "1"
+    else:
+        env.pop("TUXINTOSH_SOFTWARE", None)
+        try:
+            gpu = select_gpu(args.gpu, os.getenv("TUXINTOSH_RENDER_NODE"))
+            env = graphics_environment(env, gpu)
+            if not args.display_only:
+                if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
+                    raise RuntimeError("Metal driver missing from the Mac")
+                selected = gpu
+        except (OSError, RuntimeError) as exc:
+            if not args.display_only:
+                note(f"{exc}. Using the original display mode.")
+    # The outer Wayland compositor owns scanout. Let the paced guest
+    # issue its completed image without waiting on a second XWayland clock
+    # (which otherwise quantizes 60 Hz iGPUs to 30 FPS under double-VSync).
+    # Limit this to the Qt client, never the applications or the GPU service.
+    paced_xcb = (selected is not None and
+                  os.environ.get("XDG_SESSION_TYPE") == "wayland" and
+                  os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
+                  not args.unpaced)
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     if dedicated and args.primary:
@@ -890,7 +786,7 @@ def run_desktop(args, monitor, lock, previous):
     else:
         cmd.extend(["--fullscreen-output", monitor] if monitor else ["--fullscreen"])
     kernel = APP.parent.parent / "kernel/ikernel"
-    host = window = audio = battery = mic = radio = disks = speaker_dir = apps = portal_dir = None
+    host = window = audio = mic = radio = disks = speaker_dir = apps = portal_dir = None
     desktop=None
     resources = contextlib.ExitStack()
     boot = pc = window_fd = None
@@ -904,22 +800,22 @@ def run_desktop(args, monitor, lock, previous):
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, request_close)
     signal.pthread_sigmask(signal.SIG_SETMASK, previous)
-    gpu_lost = threading.Event()
     try:
-        if not (closing or args.display_only or args.software):
+        if not closing and selected:
             scoped = desktop_scope()
             if args.diagnostic:
                 note(f"Desktop resource scope confirmed={int(scoped)}")
         if closing:
             return 1
         manager = HERE / "bin/linux-apps"
-        if (not (args.display_only or args.software) and manager.is_file()
+        if (selected and manager.is_file()
                 and (DEFAULT_ROOT / "Library/TuxMetadata").is_file()
-                and os.environ.get("TUX_DESKTOP", "1") != "0"):
+                and os.environ.get("TUX_DESKTOP", "1") != "0"
+                and portal_available(selected)):
             try:
                 portals = STATE / ("portals-" + secrets.token_hex(6))
                 if len(os.fsencode(portals / "2147483647.sock.out")) > 107:
-                    portals = Path("/tmp") / f"apfelkern-portals-{os.getuid()}-{secrets.token_hex(6)}"
+                    portals = Path("/tmp") / f"tuxintosh-portals-{os.getuid()}-{secrets.token_hex(6)}"
                 portals.mkdir(mode=0o700, parents=True)
                 portals.chmod(0o700)
                 portal_dir = portals
@@ -938,37 +834,20 @@ def run_desktop(args, monitor, lock, previous):
                 if portal_dir is not None:
                     shutil.rmtree(portal_dir, ignore_errors=True)
                     portal_dir = None
-        if not (args.display_only or args.software):
-            addr = "@apfelkern-" + secrets.token_hex(16)
-            icd_path, gpu_label = select_vulkan_icd(drm_drv=drm_drv)
+        if selected:
+            addr = "@tuxintosh-" + secrets.token_hex(16)
             try:
-                if not Path(icd_path).is_file():
-                    raise RuntimeError(f"{gpu_label} driver unavailable ({icd_path})")
-                if not (DEFAULT_ROOT / "System/Library/Extensions" / BUNDLE / "Contents/MacOS/reims-graphics").is_file():
-                    raise RuntimeError("Metal driver missing from the Mac")
-                host = begin_gpu(addr, args.diagnostic, portal_dir, icd_path=icd_path, lost=gpu_lost)
-                set_process_nice(host.pid, -10)
-                ensure_applegva_video(DEFAULT_ROOT)
+                if args.diagnostic:
+                    note(f"Vulkan selection: {selected}")
+                host = begin_gpu(addr, args.diagnostic, selected, portal_dir)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
-                # Respect the laptop's normal power profile (e.g. ROG Control Center) by default;
-                # NVIDIA PowerMizer / core-clock locks remain strictly opt-in via env vars.
-                if icd_path == NVIDIA_ICD and os.environ.get("TUX_POWERMIZER", "0") == "1":
-                    if set_nvidia_powermizer(1):
-                        resources.callback(set_nvidia_powermizer, 0)
-                        note("NVIDIA PowerMizer set to Prefer Maximum Performance (auto-restores on exit).")
-                if icd_path == NVIDIA_ICD:
-                    clock_spec = os.environ.get("TUX_NVIDIA_CLOCKS", "0").strip()
-                    if clock_spec and clock_spec != "0":
-                        if set_nvidia_core_clocks(clock_spec):
-                            resources.callback(set_nvidia_core_clocks, None)
-                            note(f"NVIDIA core clocks locked to {clock_spec} MHz (auto-resets on exit).")
                 kernel = metal_kernel(args, env)
                 cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel, "--kernel-arg=--gpu", "--kernel-arg=" + addr])
-                cmd.extend(mac_heap_defaults())
+                cmd.extend(mac_heap_defaults(selected))
                 try:
-                    # Apfelkern: keep the Intel compatibility identifier intact.
+                    # Tuxintosh: keep the Intel compatibility identifier intact.
                     # Supply the native inventory to the matching Metal kernel.
                     pc = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
                     randr_name = monitor if platform != "wayland" else None
@@ -977,39 +856,32 @@ def run_desktop(args, monitor, lock, previous):
                     panel = pc["panel_identity"](monitor.replace("HDMI-A-", "HDMI-", 1) if monitor else None)
                     if panel:
                         cmd.extend(["--kernel-arg=--pc-monitor", "--kernel-arg=" + panel])
-                    card = pc["video_device"]("amd" if icd_path == AMD_ICD else "nvidia")
+                    card = pc["video_device"](env=env)
                     if card:
                         cmd.extend(["--kernel-arg=--pc-vram", f"--kernel-arg={card[1]},{card[0]}"])
-                except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                except (OSError, ValueError, RuntimeError, KeyError, TypeError) as exc:
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
                     cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
+                # Lab switch, independent of the uncapped benchmark. The
+                # display link and sender keep the requested refresh rate.
+                if not args.unpaced and os.environ.get("TUX_EARLY_READBACK") == "1":
+                    cmd.append("--kernel-arg=--early-readback")
+                elif (not args.unpaced and
+                      selected.get("TUX_GPU_VENDOR") == "nvidia" and
+                      os.environ.get("TUX_PREPARE_SCANOUT", "1") == "1"):
+                    cmd.append("--kernel-arg=--prepare-scanout")
                 if args.unpaced:
                     cmd.append("--unpaced")
                     env["__GL_SYNC_TO_VBLANK"] = "0"
-                # Enable VRR/G-SYNC on NVIDIA OpenGL and avoid hidden vblank stalls
-                # when Wayland/Hyprland handles VRR/direct-scanout pacing.
-                env.setdefault("__GL_GSYNC_ALLOWED", "1")
-                env.setdefault("__GL_VRR_ALLOWED", "1")
-                env.setdefault("__GL_SHADER_DISK_CACHE", "1")
-                env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", "4294967296")
-                env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
-                if os.environ.get("WAYLAND_DISPLAY") and os.environ.get("TUX_VSYNC") != "1":
-                    env.setdefault("__GL_SYNC_TO_VBLANK", "0")
                 if args.apps_only:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=WindowServer"])
                 else:
                     cmd.append("--kernel-arg=--gpu-glass")
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
-                if icd_path == AMD_ICD:
-                    for name in AMD_GPU_EXCLUDE:
-                        cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
-                if os.environ.get("TUX_SETTINGS_METAL", "0") != "1":
-                    for prefix in SETTINGS_GPU_EXCLUDE:
-                        cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + prefix])
-                note(f"Metal via Reims and {gpu_label} is ready. Metal excluded for ChatGPT graphics helpers.")
-                resources.enter_context(amd_gpu_performance_level(icd_path))
+                driver = {"amd": "AMD RADV", "intel": "Intel ANV", "nvidia": "NVIDIA"}[selected["TUX_GPU_VENDOR"]]
+                note(f"Metal via Reims and {driver} Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
                 if portal_dir is not None and manager.is_file():
                     if os.environ.get("TUX_LINUX_FILES","1")!="0":
                         try:
@@ -1029,9 +901,10 @@ def run_desktop(args, monitor, lock, previous):
                              "--root", str(DEFAULT_ROOT), "--package", str(HERE.parent),
                              "--socket-dir", str(portal_dir), "--panel", args.size,
                              "--rate", str(args.rate), "--watch-pid", str(os.getpid())],
-                            env=dict(os.environ,TUX_SESSION_DIR=str(desktop.run) if desktop else "",
-                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else "",
-                                TUX_PORTAL_GPU="amd" if icd_path == AMD_ICD else "nvidia"),
+                            env=bridge_feedback(env, dict(
+                                graphics_environment(os.environ, selected),
+                                TUX_SESSION_DIR=str(desktop.run) if desktop else "",
+                                TUX_LINUX_MOUNT=str(desktop.mount) if desktop else ""), portal_dir),
                             stdin=subprocess.DEVNULL)
                     except OSError as exc:
                         note(f"Linux application service unavailable: {exc}")
@@ -1039,41 +912,38 @@ def run_desktop(args, monitor, lock, previous):
             # Keep safe mode on the same installation even when Qt has no
             # saved root. First-run app setup can still choose a location.
             cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel])
-        player = HERE / "bin/apfelkern-audio"
+        player = HERE / "bin/tuxintosh-audio"
+        battery_proc = None
+        battery_dir = None
+        battery_helper = PROJECT / "scripts/host-battery.py"
+        if battery_helper.is_file() and host is not None:
+            try:
+                bat_mod = runpy.run_path(str(battery_helper))
+                if bat_mod["has_system_battery"]():
+                    base = os.environ.get("XDG_RUNTIME_DIR")
+                    if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
+                        base = "/tmp"
+                    battery_dir = tempfile.TemporaryDirectory(prefix="tuxintosh-bat-", dir=base)
+                    bat_sock = os.path.join(battery_dir.name, "battery")
+                    cmd.extend(["--kernel-arg=--battery-socket", "--kernel-arg=" + bat_sock])
+                    battery_proc = subprocess.Popen(
+                        ["/usr/bin/python3", "-I", str(battery_helper), bat_sock,
+                         "--watch-pid", str(os.getpid())],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                note(f"Battery telemetry unavailable: {exc}")
         if player.is_file() and host is not None:
             try:
                 # Both ends share a fresh private directory, never a network port.
                 base = os.environ.get("XDG_RUNTIME_DIR")
                 if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
                     base = "/tmp"
-                speaker_dir = tempfile.TemporaryDirectory(prefix="apfelkern-", dir=base)
+                speaker_dir = tempfile.TemporaryDirectory(prefix="tuxintosh-", dir=base)
                 socket_path = os.path.join(speaker_dir.name, "speaker")
                 cmd.extend(["--kernel-arg=--speaker-socket", "--kernel-arg=" + socket_path])
                 audio = SpeakerClient(player, socket_path)
             except OSError as exc:
                 note(f"Audio output unavailable: {exc}")
-        bat_helper = HERE / "bin/host-battery.py"
-        if not bat_helper.is_file():
-            bat_helper = PROJECT / "scripts/host-battery.py"
-        if bat_helper.is_file() and host is not None and os.environ.get("TUX_BATTERY", "1") != "0":
-            try:
-                bat_mod = runpy.run_path(str(bat_helper))
-                if bat_mod["has_system_battery"]():
-                    if speaker_dir is None:
-                        base = os.environ.get("XDG_RUNTIME_DIR")
-                        if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
-                            base = "/tmp"
-                        speaker_dir = tempfile.TemporaryDirectory(prefix="apfelkern-", dir=base)
-                    bat_sock = os.path.join(speaker_dir.name, "battery")
-                    cmd.extend(["--kernel-arg=--battery-socket", "--kernel-arg=" + bat_sock])
-                    battery = subprocess.Popen(
-                        ["/usr/bin/python3", "-I", str(bat_helper),
-                         "--socket", bat_sock, "--watch-pid", str(os.getpid())],
-                        stdin=subprocess.DEVNULL,
-                    )
-                    set_process_nice(battery.pid, 5)
-            except (OSError, KeyError, RuntimeError) as exc:
-                note(f"Battery reporting unavailable: {exc}")
         bridge = HERE / "bin/microphone.py"
         if bridge.is_file() and host is not None and os.environ.get("TUX_MIC_SOURCE"):
             try:
@@ -1097,7 +967,6 @@ def run_desktop(args, monitor, lock, previous):
                 radio = subprocess.Popen(["/usr/bin/python3", "-I", links,
                                           "--state-dir", DEFAULT_ROOT / "Library/Application Support/Apfelkern",
                                           "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
-                set_process_nice(radio.pid, 5)
             except OSError as exc:
                 note(f"Linux connection tracking unavailable: {exc}")
         reader = HERE / "bin/disk-images.py"
@@ -1114,23 +983,17 @@ def run_desktop(args, monitor, lock, previous):
                                           "--root", DEFAULT_ROOT, "--state", STATE,
                                           "--watch-pid", str(os.getpid())] +
                                          (["--volumes"] if volumes else []), stdin=subprocess.DEVNULL)
-                set_process_nice(disks.pid, 5)
                 if volumes:
                     cmd.append("--kernel-arg=--image-volumes")
                     note("Read-only disk images enabled.")
             except OSError as exc:
                 note(f"Disk image support unavailable: {exc}")
         # The Qt child and forked Mac processes inherit this process-local policy.
-        # Prefer PR_THP_DISABLE_EXCEPT_ADVISED (Linux 6.18+) so sparse guest maps
-        # stay on 4 KiB pages while explicit MADV_HUGEPAGE on large IOSurfaces,
-        # PanelDamage, and the /dev/shm frame ring still get 2 MiB hugepages.
-        if host is not None and os.environ.get("APFELKERN_DEFAULT_PAGES") != "1":
+        # The GPU host was configured independently. Leave fallback modes alone.
+        if host is not None and not default_pages():
             try:
                 libc = c.CDLL(None, use_errno=True)
-                ok = libc.prctl(41, 1, 2, 0, 0) == 0 and libc.prctl(42, 0, 0, 0, 0) == 3
-                if not ok:
-                    ok = libc.prctl(41, 1, 0, 0, 0) == 0 and libc.prctl(42, 0, 0, 0, 0) == 1
-                if not ok:
+                if libc.prctl(41, 1, 0, 0, 0) or libc.prctl(42, 0, 0, 0, 0) != 1:
                     note("Could not confirm the per-process small-page setting.")
             except (AttributeError, OSError) as exc:
                 note(f"Per-process small pages unavailable: {exc}")
@@ -1147,10 +1010,24 @@ def run_desktop(args, monitor, lock, previous):
                 resources.enter_context(bridge_context(DEFAULT_ROOT, HERE / "bin/TuxBridge", env))
             except (OSError, ValueError) as exc:
                 note(f"Apple shortcuts and extended clipboard unavailable: {exc}")
-        shell_log = STATE / "shell.log"
-        window = subprocess.Popen(cmd, env=env, stderr=subprocess.PIPE, preexec_fn=nice_preexec(-9))
-        set_process_nice(window.pid, -9)
-        threading.Thread(target=tee_shell_log, args=(window.stderr, shell_log), daemon=True).start()
+        if paced_xcb and host is not None and not closing:
+            env.setdefault("TUX_PANEL_SHARED", "1")
+            env.setdefault("TUX_PANEL_PAIR", "1")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                env.setdefault("TUX_PANEL_GPU", "1")
+                if env["TUX_PANEL_GPU"] == "1":
+                    env.setdefault("TUX_PANEL_FLUSH", "1")
+            env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
+            if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
+                if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                    env.setdefault("__GL_SYNC_TO_VBLANK", "0")
+                else:
+                    env.setdefault("vblank_mode", "0")
+            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+                configure_panel_gl(env)
+        if closing:
+            return 1
+        window = subprocess.Popen(cmd, env=env)
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)
         if closing:
@@ -1175,18 +1052,7 @@ def run_desktop(args, monitor, lock, previous):
                 time.sleep(0.04)
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
             note(f"Boot directory or optional About lookup unavailable: {exc}")
-        while window.poll() is None:
-            if gpu_lost.wait(0.25):
-                note("GPU device lost (VK_ERROR_DEVICE_LOST); tearing down Mac session cleanly so display/input recovers.")
-                time.sleep(0.6)
-                request_close(signal.SIGTERM, None)
-                try:
-                    window.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    window.kill()
-                    window.wait()
-                return 74
-        return window.returncode
+        return window.wait()
     finally:
         if window is not None:
             if window.poll() is None:
@@ -1204,10 +1070,12 @@ def run_desktop(args, monitor, lock, previous):
             shutil.rmtree(portal_dir, ignore_errors=True)
         if audio is not None:
             audio.close()
-        stop(battery)
         stop(mic)
         stop(radio)
         stop(disks)
+        stop(battery_proc)
+        if battery_dir is not None:
+            battery_dir.cleanup()
         if speaker_dir is not None:
             speaker_dir.cleanup()
         resources.close()

@@ -72,6 +72,23 @@ class Launcher(unittest.TestCase):
         self.assertEqual(result["monitor"], "HDMI-A-2")
         self.assertIsNone(result["dual"])
 
+    def test_first_boot_reselects_drivers_only_after_publication(self):
+        def setup(args, monitor, lock):
+            with lock:
+                launchd = self.api["DEFAULT_ROOT"] / "sbin/launchd"
+                launchd.parent.mkdir(parents=True, exist_ok=True)
+                launchd.touch()
+                return 75
+
+        self.api.update(supervise=setup, launch_monitor=lambda: None)
+        argv = ["launcher", "--size", "1920x1080", "--rate", "120"]
+        with patch.object(sys, "argv", argv), patch.object(os, "execv") as restart:
+            self.launch()
+            restart.assert_called_once_with(sys.executable, [sys.executable, "-I", *argv])
+            restart.reset_mock()
+            self.assertEqual(self.launch(), 75)
+            restart.assert_not_called()
+
     def test_existing_dual_boot_blocks_reentry(self):
         proc = self.root / "proc" / "12"
         proc.mkdir(parents=True)

@@ -2402,7 +2402,7 @@
 // Where BAR 5, the scanouts of displays 1 and up ([`RGFX_FEATURE_EXT_DISPLAY_CONNECT`]), lies in
 // the region's offsets: right past BAR 2's 1 GiB (`device::REGION_SIZE`), so that a message
 // names any byte the device shows by one offset.
-#define RGFX_SCANOUTS_OFFSET 17179869184ULL
+#define RGFX_SCANOUTS_OFFSET 1073741824
 
 // The size of BAR 5 ([`RGFX_PCI_BAR_SCANOUTS`]): 256 MiB, which x86-64 macOS guests place below
 // 4 GiB beside BAR 2 (measured on 11.7.11 and 26.7.2 under OVMF: at 0x8000_0000, BAR 2 at

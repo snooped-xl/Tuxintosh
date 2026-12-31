@@ -42,6 +42,7 @@ class PointerBridge final : public QObject {
     QSocketNotifier *watch=nullptr;
     using Moves=std::function<void(uint32_t,QPointF)>;
     Moves move;
+    std::function<void()> frame;
     static void destroy(wl_client*,wl_resource* r){wl_resource_destroy(r);}
     static PointerBridge* owner(wl_resource* r){
         return static_cast<PointerBridge*>(wl_resource_get_user_data(r));
@@ -185,7 +186,9 @@ class PointerBridge final : public QObject {
                 auto dx=wl_fixed_from_double(x),dy=wl_fixed_from_double(y);
                 for(auto* r:relative)if(wl_resource_get_client(r)==wl_resource_get_client(active->resource))
                     zwp_relative_pointer_v1_send_relative_motion(r,now>>32,uint32_t(now),dx,dy,dx,dy);
-                if(!active->lock){
+                // Clients batch relative motion until the frame, one per delta.
+                if(active->lock)frame();
+                else{
                     // Keep the virtual pointer in the surface and client region.
                     const auto to=confinedPosition(x,y);
                     if(to!=cursor){cursor=to;move(current,cursor);}
@@ -195,7 +198,7 @@ class PointerBridge final : public QObject {
         if(focused)wl_display_flush_clients(focused->compositor()->display());
     }
 public:
-    void setup(wl_display* display,Moves callback){
+    void setup(wl_display* display,Moves callback,std::function<void()> frameDone){
         const auto dir=qgetenv("TUX_SESSION_DIR");
         if(dir.isEmpty())return;
         struct stat st{};
@@ -214,7 +217,7 @@ public:
         }
         relativeGlobal=wl_global_create(display,&zwp_relative_pointer_manager_v1_interface,1,this,bindRelative);
         constraintGlobal=wl_global_create(display,&zwp_pointer_constraints_v1_interface,1,this,bindConstraints);
-        clock.start();move=std::move(callback);
+        clock.start();move=std::move(callback);frame=std::move(frameDone);
         watch=new QSocketNotifier(sock,QSocketNotifier::Read,this);
         connect(watch,&QSocketNotifier::activated,this,[this]{readHost();});
     }

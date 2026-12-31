@@ -820,7 +820,7 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                // Apfelkern: slots() checked both array lengths and the range end.
+                // Tuxintosh: slots() checked both array lengths and the range end.
                 // Preserve the copy bookkeeping for each index, including nil.
                 let mut bind = |i: usize, index| -> Result<(), Stop> {
                     let buffer = buffers[i];
@@ -870,7 +870,7 @@ impl RtRenderEncoder {
                 range,
             } => {
                 let at = slots(range, &[buffers.len(), offsets.len()])?;
-                // Apfelkern: slots() checked both array lengths and the range end.
+                // Tuxintosh: slots() checked both array lengths and the range end.
                 // Preserve the copy bookkeeping for each index, including nil.
                 let mut bind = |i: usize, index| -> Result<(), Stop> {
                     let buffer = buffers[i];

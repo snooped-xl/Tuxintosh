@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: no guest or unrelated Linux task is targeted. To model PID reuse,
+// Tuxintosh: no guest or unrelated Linux task is targeted. To model PID reuse,
 // deliberately present the second owned child with the first child's identity.
 #include "../kernel/arch/x86_64/host_pid.h"
 #include <cassert>
@@ -10,7 +10,7 @@
 #include <sys/resource.h>
 #include <thread>
 
-namespace hp = apfelkern::host_pid;
+namespace hp = tuxintosh::host_pid;
 static pid_t child() {
   int ready[2];
   assert(pipe2(ready, O_CLOEXEC) == 0);

@@ -194,13 +194,14 @@ static BOOL publish(NSArray *items,BOOL add){
     if(ok&&root<3)ok=S_ISDIR(st.st_mode)&&[name.pathExtension.lowercaseString isEqual:@"app"];
     close(parent);return ok;
 }
-- (NSMutableDictionary *)storedPaths {
+- (NSMutableDictionary *)loadPaths:(NSString *)predicate before:(dispatch_time_t)deadline {
     dispatch_semaphore_t sem=dispatch_semaphore_create(0);
     __block BOOL ok=NO;
     NSMutableDictionary *known=[NSMutableDictionary dictionary];
     CSSearchQueryContext *ctx=[CSSearchQueryContext new];
     ctx.fetchAttributes=@[versionKey().keyName];
-    CSSearchQuery *q=[[CSSearchQuery alloc]initWithQueryString:@"title == \"*\"" queryContext:ctx];
+    CSSearchQuery *q=[[CSSearchQuery alloc]initWithQueryString:predicate queryContext:ctx];
+    if(!q)return nil;
     q.foundItemsHandler=^(NSArray<CSSearchableItem *> *items){
         for(CSSearchableItem *item in items) {
             if(![item.domainIdentifier isEqual:MacDomain]||!item.uniqueIdentifier.length||known.count>=2*maxItems)continue;
@@ -210,8 +211,32 @@ static BOOL publish(NSArray *items,BOOL add){
     };
     q.completionHandler=^(NSError *err){ok=!err;dispatch_semaphore_signal(sem);};
     [q start];
-    if(dispatch_semaphore_wait(sem,dispatch_time(DISPATCH_TIME_NOW,18*NSEC_PER_SEC))){[q cancel];return nil;}
+    if(dispatch_semaphore_wait(sem,deadline)){[q cancel];return nil;}
     return ok?known:nil;
+}
+- (NSMutableDictionary *)storedPaths {
+    // Both catalogs share a donor. Exclude only the Linux projection in
+    // the store so stale records from a previous Mac home still reach the
+    // removal pass. Keep the domain and version checks in loadPaths.
+    dispatch_time_t deadline=dispatch_time(DISPATCH_TIME_NOW,18*NSEC_PER_SEC);
+    BOOL separate=YES;
+    for(NSString *path in roots()){
+        if([path isEqual:@"/Volumes/Linux"] || [path hasPrefix:@"/Volumes/Linux/"]){separate=NO;break;}
+    }
+    if(separate){
+        NSString *filter=@"(title == \"*\") && (contentURL != \"file:///Volumes/Linux/*\")";
+        // The metadata daemon may still be bringing both catalogs online.
+        // Retry the narrow request once before materializing the Linux
+        // catalog. Preserve at least ten seconds for a wildcard fallback.
+        dispatch_time_t retryLimit=dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_SEC);
+        NSMutableDictionary *known=[self loadPaths:filter before:dispatch_time(DISPATCH_TIME_NOW,4*NSEC_PER_SEC)];
+        if(!known.count && dispatch_time(DISPATCH_TIME_NOW,0)<retryLimit)
+            known=[self loadPaths:filter before:retryLimit];
+        if(known.count)return known;
+    }
+    // Overlapping roots, unsupported predicates, empty catalogs and timeouts
+    // use the original query, sharing the same total startup deadline.
+    return [self loadPaths:@"title == \"*\"" before:deadline];
 }
 - (void)unwatch:(NSString *)path{
     NSNumber *n=_watches[path];

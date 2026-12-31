@@ -9,7 +9,7 @@ Satellite, stop, cursor = helper['Satellite'], helper['stop'], helper['cursor']
 def test(driver, out, dst):
     env = dict(PATH='/usr/bin:/bin', HOME=str(base), XDG_RUNTIME_DIR=str(base),
                TUX_SESSION_DIR=str(base), QT_QPA_PLATFORM='offscreen',
-               APFELKERN_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
+               TUXINTOSH_SHM_ONLY='1', __GL_SHADER_DISK_CACHE='0',
                LIBGL_ALWAYS_SOFTWARE='1', MESA_SHADER_CACHE_DISABLE='true',
                __EGL_VENDOR_LIBRARY_FILENAMES='/usr/share/glvnd/egl_vendor.d/50_mesa.json',
                LP_NUM_THREADS='1', OMP_NUM_THREADS='1', GALLIUM_DRIVER='llvmpipe',
@@ -64,15 +64,15 @@ def test(driver, out, dst):
 
     try:
         with (dst/'protocol').open('wb') as log:
-            server=subprocess.Popen([out/'apfelkern-wayland',base],env=dict(env,WAYLAND_DEBUG='server'),
+            server=subprocess.Popen([out/'tuxintosh-wayland',base],env=dict(env,WAYLAND_DEBUG='server'),
                                     stderr=log,stdout=log,stdin=subprocess.DEVNULL)
-        wait(lambda:(base/'apfelkern-0').is_socket(),'private Wayland socket')
+        wait(lambda:(base/'tuxintosh-0').is_socket(),'private Wayland socket')
         if driver=='x11':
             satellite=Satellite(out/'xwayland-satellite',env)
             assert satellite.listener and int(satellite.display[1:])>=10000
             env.update(DISPLAY=satellite.display)
         with events.open('wb') as log,(dst/'stderr').open('wb') as err:
-            client=subprocess.Popen([fixture],env=dict(env,WAYLAND_DISPLAY='apfelkern-0'),
+            client=subprocess.Popen([fixture],env=dict(env,WAYLAND_DISPLAY='tuxintosh-0'),
                                     stdin=subprocess.PIPE,stdout=log,stderr=err)
         wait(lambda:'ready' in lines() and len(list(base.glob('win-*.json')))==1,'mapped')
         meta=json.loads(next(base.glob('win-*.json')).read_text())

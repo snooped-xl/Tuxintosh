@@ -50,26 +50,15 @@ class Desktop:
         # not a size limit, and affects only the volume worker.
         volume_env=os.environ.copy()
         volume_env.setdefault('GOGC','40')
-        def _volume_nice():
-            try:
-                os.setpriority(os.PRIO_PROCESS,0,4)
-            except OSError:
-                pass
         self.view=subprocess.Popen([self.bin/'linux-volume','serve','--mount',self.mount,
               '--state',metadata,'--events',self.events,*self.args],
-              env=volume_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
-              preexec_fn=_volume_nice)
+              env=volume_env,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL)
         if (not select.select([self.view.stdout],[],[],6)[0] or self.view.stdout.readline()!=b'READY\n'
                 or not os.path.ismount(self.mount) or self.view.poll() is not None):
             raise RuntimeError('Linux volume failed to attach')
-        def _idle_nice():
-            try:
-                os.setpriority(os.PRIO_PROCESS,0,10)
-            except OSError:
-                pass
         self.indexer=subprocess.Popen(['/usr/bin/python3','-IB',self.bin/'linux-search.py',
                 '--mount',self.mount,'--state',state,'--ipc',inbox,'--home',self.home,'--events',self.events],
-                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL,preexec_fn=_idle_nice)
+                stdin=subprocess.DEVNULL,stdout=subprocess.DEVNULL)
         return self.mount
     def close(self):
         stop(self.indexer);stop(self.view)

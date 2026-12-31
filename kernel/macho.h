@@ -12,8 +12,8 @@ namespace idroid::macho {
 
 inline constexpr uint32_t kMagic64 = 0xFEEDFACF;       // MH_MAGIC_64
 inline constexpr uint32_t kCpuTypeArm64 = 0x0100000C;  // CPU_TYPE_ARM64
-inline constexpr uint32_t kCpuTypeX86_64 = 0x01000007; // CPU_TYPE_X86_64 (Apfelkern)
-// Apfelkern: the processor whose code this ikernel runs.
+inline constexpr uint32_t kCpuTypeX86_64 = 0x01000007; // CPU_TYPE_X86_64 (Tuxintosh)
+// Tuxintosh: the processor whose code this ikernel runs.
 #ifdef __x86_64__
 inline constexpr uint32_t kCpuTypeNative = kCpuTypeX86_64;
 #else

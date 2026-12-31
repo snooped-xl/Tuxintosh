@@ -67,7 +67,7 @@ static void output_settings(AudioObjectID id) {
   size = sizeof status;
   if (!get(id, 'apmx', &size, &status) && status) {
     if (CFStringGetCString(status, text, sizeof text, 0x08000100))
-      dprintf(1, "Apfelkern HAL: %s\n", text);
+      dprintf(1, "Tuxintosh HAL: %s\n", text);
     CFRelease(status);
   }
 }
@@ -85,7 +85,7 @@ static void describe(AudioObjectID device, const char* label) {
 }
 
 // Exercise AudioHardware directly without an AudioQueue or decoder. Only
-// register on the Apfelkern output. The callback ignores all input arguments.
+// register on the Tuxintosh output. The callback ignores all input arguments.
 typedef struct { UInt32 count; struct { UInt32 channels, bytes; float* data; } buffers[]; } BufferList;
 typedef OSStatus (*IOProc)(AudioObjectID, const void*, const void*, const void*, BufferList*,
                            const void*, void*);
@@ -136,7 +136,7 @@ static int device_test(AudioObjectID device) {
   bool ours = CFEqual(model, CFSTR("ApfelkernAudio"));
   CFRelease(model);
   if (!ours) {
-    dprintf(2, "Direct mode requires Apfelkern Speakers.\n");
+    dprintf(2, "Direct mode requires Tuxintosh Speakers.\n");
     return 1;
   }
   AudioObjectPropertyAddress address = {'stm#', 'outp', 0};

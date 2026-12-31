@@ -11,7 +11,7 @@ audio=module['configure_media_runtime']
 screen=module['configure_screen_share']
 with TemporaryDirectory(dir='/tmp') as tmp:
     rt=Path(tmp)
-    base={'XDG_RUNTIME_DIR':'/private/app','WAYLAND_DISPLAY':'apfelkern-0'}
+    base={'XDG_RUNTIME_DIR':'/private/app','WAYLAND_DISPLAY':'tuxintosh-0'}
     env=base.copy()
     audio(env,rt)
     assert env==base

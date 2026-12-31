@@ -10,7 +10,7 @@
 
 namespace idroid::hostlink {
 
-// Apfelkern: send exactly the same packed rows as before, directly from a
+// Tuxintosh: send exactly the same packed rows as before, directly from a
 // private frame snapshot. Never retain a scanout lock across socket writes.
 // The first batch includes the header so TCP_NODELAY needn't send it alone.
 template <typename Send>

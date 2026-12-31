@@ -24,8 +24,8 @@ func (n *node) destination(name string) (*destination, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !n.v.mutable(p) {
-		return nil, syscall.EPERM
+	if err := n.v.mutationError(p); err != nil {
+		return nil, err
 	}
 	base, rel, err := n.v.location(p)
 	if err != nil {

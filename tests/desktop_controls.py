@@ -15,11 +15,11 @@ import time
 
 
 def check_private_display():
-    if not (os.environ.get("APFELKERN_TEST_XVFB") == "1" and
+    if not (os.environ.get("TUXINTOSH_TEST_XVFB") == "1" and
             re.fullmatch(r":[0-9]+", os.environ.get("DISPLAY", "")) and
             "xvfb-run." in os.environ.get("XAUTHORITY", "") and
             "WAYLAND_DISPLAY" not in os.environ):
-        raise SystemExit("Use env -u DISPLAY -u WAYLAND_DISPLAY APFELKERN_TEST_XVFB=1 xvfb-run -a with this test")
+        raise SystemExit("Use env -u DISPLAY -u WAYLAND_DISPLAY TUXINTOSH_TEST_XVFB=1 xvfb-run -a with this test")
     number = os.environ["DISPLAY"].encode()
     for entry in Path("/proc").glob("[0-9]*/cmdline"):
         try:
@@ -74,7 +74,7 @@ def run(exe, finish):
 
     with tempfile.TemporaryDirectory() as name, socket.socket() as server:
         tmp = Path(name)
-        config = tmp / "config" / "Apfelkern" / "Apfelkern.conf"
+        config = tmp / "config" / "Tuxintosh" / "Tuxintosh.conf"
         config.parent.mkdir(parents=True)
         config.write_text("[General]\nclipboard=false\n")
         guest = tmp / "root"
@@ -91,7 +91,7 @@ def run(exe, finish):
                 "--port", str(server.getsockname()[1]), "--panel", "1920x1080", "--refresh", "72",
                 "--shutdown-on-close", "--fullscreen-output", "screen"]
         env = dict(os.environ, HOME=name, XDG_CONFIG_HOME=str(tmp / "config"), XDG_CACHE_HOME=str(tmp / "cache"),
-                   XDG_DATA_HOME=str(tmp / "data"), XDG_RUNTIME_DIR=name, APFELKERN_SOFTWARE="1",
+                   XDG_DATA_HOME=str(tmp / "data"), XDG_RUNTIME_DIR=name, TUXINTOSH_SOFTWARE="1",
                    QT_QPA_PLATFORM="xcb", QT_ACCESSIBILITY="0")
         log = tmp / "output"
         with log.open("w") as stream, subprocess.Popen(args, cwd=tmp, env=env, stderr=stream) as app:
@@ -101,7 +101,7 @@ def run(exe, finish):
                                  + bytes([135, 74, 44, 255]) * 320 * 200)
                     time.sleep(.65)
                     rows = subprocess.check_output(["xwininfo", "-root", "-tree"], text=True)
-                    match = re.search(r'(0x[0-9a-f]+) "Apfelkern": .*?1280x800\+0\+0', rows)
+                    match = re.search(r'(0x[0-9a-f]+) "Tuxintosh": .*?1280x800\+0\+0', rows)
                     assert match, rows
                     win = c.c_ulong(int(match[1], 16))
                     x.XSetInputFocus(d, win, 2, 0)

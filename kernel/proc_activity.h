@@ -6,7 +6,7 @@
 
 namespace idroid::proc {
 
-// Apfelkern: proc_info DIRTYCONTROL arguments and result bits from Darwin
+// Tuxintosh: proc_info DIRTYCONTROL arguments and result bits from Darwin
 // sys/proc_info.h. The process table owns this state and serializes transitions.
 // Process activity is separate from any scheduling/priority policy.
 struct Activity {

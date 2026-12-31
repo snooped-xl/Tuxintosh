@@ -16,7 +16,7 @@
 // Intel MKL 2021.1 in Discord's macOS noise processor exits the whole renderer
 // on AMD before even a 480-sample dot product. Give that image an Intel vendor
 // for x86 dispatch only. No extra ISA bits, code edits or changes to sysctl.
-namespace apfelkern::voice_cpu {
+namespace tuxintosh::voice_cpu {
 inline constinit std::atomic<bool> active{false};
 inline constinit std::atomic<uint64_t> image{0};
 static_assert(std::atomic<uint64_t>::is_always_lock_free);
@@ -89,5 +89,5 @@ inline bool dispatch(ucontext_t* uc,bool (*read_bytes)(uint64_t,void*,size_t)) {
   g[REG_RAX]=a;g[REG_RBX]=b;g[REG_RCX]=c;g[REG_RDX]=d;g[REG_RIP]+=2;
   return true;
 }
-} // namespace apfelkern::voice_cpu
+} // namespace tuxintosh::voice_cpu
 #endif

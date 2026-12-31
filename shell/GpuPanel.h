@@ -1,70 +1,64 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-#include <QOpenGLFunctions_3_3_Core>
+#include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
 #include <QOpenGLVertexArrayObject>
 #include <QOpenGLWidget>
 #include <QRegion>
-#include <QVector>
+#include <QTimer>
 #include <memory>
 
 class PanelView;
+class PanelMapping;
+class PanelImports;
+struct PanelGpuFrame;
 
 // The Linux end of the link. Keep a persistent texture and apply damage before drawing.
 // Input coordinates come from the same widget rectangle as the OpenGL viewport.
-class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions_3_3_Core {
+class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions {
   Q_OBJECT
  public:
+  static bool supportsNvidiaEgl();
   static GpuPanel* create(PanelView* view);
   ~GpuPanel() override;
   void changed(const QRect& area);
-  void flushUpdate();
-  bool isReady() const { return ready_ && isVisible(); }
-  bool queueShm(QSize canvas, const QRect& area, const uchar* packedBgrx, quint32 seq, quint32* consumedSeq);
-  void clearPendingShm();
+  void receiveGpu(const std::shared_ptr<PanelGpuFrame>& frame);
+  void saveDirect();
+  bool showingGpu() const { return gpuPicture_; }
 
  signals:
   void failed();
   void renderer(const QString& name);
  protected:
   void initializeGL() override;
+  void resizeEvent(QResizeEvent*) override;
   void resizeGL(int, int) override { redraw_ = true; }
   void paintGL() override;
 
  private:
-  struct PendingShm {
-    QSize canvas;
-    QRect area;
-    const uchar* pixels;
-    quint32 seq;
-    quint32* consumedSeq;
-  };
-  static constexpr int kPboSlots = 3;
-  using PfnBufferStorage = void (*)(GLenum, GLsizeiptr, const void*, GLbitfield);
-  GpuPanel(PanelView* view, const QSurfaceFormat& format, bool immediateFlush, bool usePbo);
+  GpuPanel(PanelView* view, const QSurfaceFormat& format);
   void releaseGL();
-  bool ensurePersistentPbos(size_t minBytes);
-  void releasePersistentPbos();
-  void uploadPacked(const QRect& area, const uchar* data, GLenum glFormat, GLenum glType);
-  void drainPendingShmCurrent();
+  void stopGpu();
+  void retireGpu();
+  GLuint createTexture();
   PanelView* view_;
-  std::unique_ptr<QOpenGLShaderProgram> program_;
+  std::unique_ptr<QOpenGLShaderProgram> program_, texel_;
+  bool directPicture_ = false, savedDirect_ = false, directLogged_ = false;
+  int texelOffset_ = -1, texelWidth_ = -1, texelHeight_ = -1;
   QOpenGLVertexArrayObject vao_;
-  GLuint texture_ = 0;
-  GLuint pbo_[kPboSlots] = {0, 0, 0};
-  uchar* pboMap_[kPboSlots] = {nullptr, nullptr, nullptr};
-  GLsync pboFence_[kPboSlots] = {nullptr, nullptr, nullptr};
-  size_t pboCap_ = 0;
-  PfnBufferStorage glBufferStorage_ = nullptr;
-  int pboIndex_ = 0;
+  GLuint texture_ = 0, spare_ = 0;
+  std::unique_ptr<PanelImports> imports_;
+  std::shared_ptr<PanelGpuFrame> incoming_;
+  std::weak_ptr<PanelMapping> gpuOwner_;
+  QTimer fencePoll_;
+  bool gpuPicture_ = false, importLogged_ = false;
+  bool rotate_ = qEnvironmentVariableIntValue("TUX_PANEL_TEXTURE_RING") == 1;
+  const bool flush_ = qEnvironmentVariableIntValue("TUX_PANEL_FLUSH") == 1;
   QSize allocated_;
   QRegion dirty_;
-  QVector<PendingShm> pendingShm_;
   QRect viewport_;
-  bool immediateFlush_ = false;
-  bool usePbo_ = false;
-  bool persistentPbo_ = false;
+  int bgrxLocation_ = -1;
   bool redraw_ = true;
   bool ready_ = false;
   bool reported_ = false;

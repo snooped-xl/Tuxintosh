@@ -10,7 +10,7 @@
 
 namespace idroid::trap {
 
-// Apfelkern: XNU's sysctl_willshutdown in IOPMrootDomain.cpp authorizes a
+// Tuxintosh: XNU's sysctl_willshutdown in IOPMrootDomain.cpp authorizes a
 // single transition per boot. sysctl_io_number returns the old value first.
 // A host request by itself is not an accepted transition in the guest.
 inline Sys will_shutdown_ctl(std::atomic<int32_t>& value, uint32_t euid,

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: choose one of the static images already present on an Intel Mac.
+// Tuxintosh: choose one of the static images already present on an Intel Mac.
 // Run only with the desktop stopped so WallpaperAgent does not lose updates.
 package main
 

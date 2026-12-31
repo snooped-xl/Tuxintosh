@@ -112,7 +112,7 @@ static void on_sigsys(int sig, siginfo_t *si, void *ucv) {
 int main(void) {
   char d[256];
   setvbuf(stdout, NULL, _IONBF, 0);
-  printf("Apfelkern P0 probe (x86_64)\n");
+  printf("Tuxintosh P0 probe (x86_64)\n");
 
   // 1. CPU: the x86_64h slice of the shared cache needs Haswell features.
   __builtin_cpu_init();

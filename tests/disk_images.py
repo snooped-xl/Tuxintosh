@@ -167,6 +167,40 @@ def exercise(tmp, image, fwprep):
               "A subsequent open did not reuse the intact copy")
         print("PASS nested edit and deletion preserved with fresh intact copies", flush=True)
 
+        applications = root / "Applications"
+        applications.mkdir()
+        # Version 1 tracked edits, but did not guarantee portable ownership.
+        # Keep the digest and mtime valid to isolate the cache version check.
+        legacy = after_removal
+        legacy_info = legacy / rel
+        legacy_inode = legacy_info.stat().st_ino
+        digest = os.getxattr(legacy, "user.apfelkern.tree-v2")
+        os.setxattr(legacy, "user.apfelkern.tree-v1", digest)
+        os.removexattr(legacy, "user.apfelkern.tree-v2")
+        fresh = root / request("VIEW\n" + guest_path).lstrip("/")
+        check(fresh != legacy and os.getxattr(fresh / rel, "user.idroid.owner") == OWNER,
+              "Reused an old extraction without an ownership guarantee")
+        check(legacy_info.stat().st_ino == legacy_inode and legacy_info.read_bytes() == pristine
+              and "user.apfelkern.tree-v2" not in os.listxattr(legacy),
+              "Modified the legacy extraction")
+        check(request(guest_path) == "/" + str(fresh.relative_to(root)), "Did not reuse new cache")
+        print("PASS legacy cache preserved alongside a reusable extraction", flush=True)
+
+        # A Finder move out of the home directory loses the implicit user
+        # owner. Verify the actual inodes, including the launcher's parents.
+        bundle = fresh / rel.parts[0]
+        installed = bundle.rename(applications / bundle.name)
+        for item in (installed, *installed.rglob("*")):
+            mode = item.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                continue
+            check("user.idroid.owner" in os.listxattr(item, follow_symlinks=False)
+                  and os.getxattr(item, "user.idroid.owner", follow_symlinks=False) == OWNER,
+                  f"Missing login ownership on {item.relative_to(applications)}")
+            check(mode & 0o222 == 0o200, "Only the app owner should be able to update it")
+        check("user.idroid.owner" not in os.listxattr(applications), "Changed the shortcut target")
+        print("PASS app stays owner-writable after Finder moves it to Applications", flush=True)
+
         previous = set(dest.iterdir())
         (downloads / "linked.dmg").symlink_to(source)
         (downloads / "redirect").symlink_to(downloads)

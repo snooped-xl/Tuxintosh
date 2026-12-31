@@ -7,6 +7,8 @@ out=$(mktemp -d "${TMPDIR:-/tmp}/tux-dual.XXXXXX")
 trap 'rm -rf "$out"' EXIT
 "${CC:-cc}" -std=c11 -Wall -Wextra -Werror tests/display_layout.c -o "$out/layout"
 "$out/layout"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/display_repair.cpp -o "$out/repair"
+"$out/repair"
 "${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/login_display.cpp -o "$out/login"
 (
   cd "$out"
@@ -17,6 +19,10 @@ trap 'rm -rf "$out"' EXIT
 )
 "${CXX:-c++}" -std=c++20 -Ikernel -Ikernel/arch/x86_64 tests/session_video.cpp -o "$out/video"
 "$out/video"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/window_backdrop.cpp -o "$out/backdrop"
+"$out/backdrop"
+"${CXX:-c++}" -std=c++20 -Wall -Wextra -Werror tests/registry_search.cpp -o "$out/registry"
+"$out/registry"
 for test in dual_registry panel_pair; do
   "${CXX:-c++}" -std=c++20 -O0 -pthread -Ikernel -Ikernel/arch/x86_64 \
     -ffunction-sections -fdata-sections -Wl,--gc-sections -fno-exceptions -fno-rtti \
@@ -24,3 +30,4 @@ for test in dual_registry panel_pair; do
   "$out/$test"
   "$out/$test" dual
 done
+"$out/dual_registry" dual high

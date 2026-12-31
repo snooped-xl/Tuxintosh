@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: tells the guest about the network of the host.
+// Tuxintosh: tells the guest about the network of the host.
 //
 // The sockets of the guest are sockets of the host, and the guest sees the address of the
 // host on its interface en0 (bsd_if.cpp). macOS resolves no name until its configuration
@@ -28,7 +28,7 @@
 #include <cstdio>
 #include <cstring>
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 
 // The source address that the host uses for the internet: a UDP socket that is connected
@@ -117,7 +117,7 @@ void line(FILE* f, const char* key, uint32_t addr) {
 
 }  // namespace
 
-// Apfelkern: NECP uses the same resolver policy as the session's configd publication.
+// Tuxintosh: NECP uses the same resolver policy as the session's configd publication.
 necp::Servers necp::host_servers() {
   Servers servers{};
   name_servers("/etc/resolv.conf", servers.data(), static_cast<int>(servers.size()));
@@ -147,4 +147,4 @@ void write_host_network(const char* root) {
   if (fclose(f) != 0 || rename(part, file) != 0) unlink(part);
 }
 
-}  // namespace apfelkern
+}  // namespace tuxintosh

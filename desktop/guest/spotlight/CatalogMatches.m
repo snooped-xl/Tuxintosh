@@ -144,12 +144,12 @@ NSArray<NSString *> *CatalogMatches(NSString *term,NSString *field,NSArray<NSStr
         while(PanelCurrent(generation) && clock_gettime_nsec_np(CLOCK_MONOTONIC)<until){
             if(!checked&&!dispatch_group_wait(lookup,DISPATCH_TIME_NOW)){
                 local=nativeNames;fast=projected;checked=YES;
-                if(local.count||fast.count)until=start+28*NSEC_PER_MSEC;
+                if(local.count||fast.count)until=start+95*NSEC_PER_MSEC;
             }
-            if(!dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,2*NSEC_PER_MSEC)))break;
+            if(!dispatch_semaphore_wait(ready,dispatch_time(DISPATCH_TIME_NOW,8*NSEC_PER_MSEC)))break;
         }
         if(!checked && PanelCurrent(generation) &&
-           !dispatch_group_wait(lookup,dispatch_time(DISPATCH_TIME_NOW,60*NSEC_PER_MSEC))){
+           !dispatch_group_wait(lookup,dispatch_time(DISPATCH_TIME_NOW,125*NSEC_PER_MSEC))){
             local=nativeNames;fast=projected;
         }
     }

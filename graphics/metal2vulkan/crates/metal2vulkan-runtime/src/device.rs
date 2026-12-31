@@ -253,6 +253,8 @@ type FormatFeatures = (vk::FormatFeatureFlags2, vk::FormatFeatureFlags2);
 pub(crate) struct Core {
     pub(crate) instance: Instance,
     pub(crate) physical: vk::PhysicalDevice,
+    /// Next advisory heap query, only when the physical device lists EXT_memory_budget.
+    pub(crate) budget_check: Option<std::sync::atomic::AtomicU64>,
     pub(crate) device: ash::Device,
     /// The family of the device's queue, which ownership transfers name as the device's own.
     pub(crate) family: u32,
@@ -1271,6 +1273,10 @@ impl Device {
         let core = Arc::new(Core {
             instance,
             physical: raw,
+            budget_check: listed
+                .iter()
+                .any(|ext| ext.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME))
+                .then(|| std::sync::atomic::AtomicU64::new(0)),
             device,
             family,
             extensions,

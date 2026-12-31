@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: bind a guest process to its original Linux process, even when
+// Tuxintosh: bind a guest process to its original Linux process, even when
 // waitpid has already released its number. Linux's 64-bit pidfs associates
 // the inode with struct pid, not with a particular open file description.
 // Filesystem constants from Linux uapi/linux/magic.h, P_PIDFD from linux/wait.h.
@@ -16,7 +16,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-namespace apfelkern::host_pid {
+namespace tuxintosh::host_pid {
 struct Identity {
   uint64_t device, inode;
   int error;
@@ -97,7 +97,7 @@ inline Identity record(pid_t pid, bool parent, bool probe = false) {
   return bind(guard, pid, parent, probe);
 }
 
-// Apfelkern: final shutdown uses a stricter interface. Validate the
+// Tuxintosh: final shutdown uses a stricter interface. Validate the
 // recorded process, verify it is *our* living child and address it on
 // one handle. Never fall back to kill(2), even on an older host.
 inline int end_child(pid_t pid, const Identity& expected, int signal) {
@@ -139,4 +139,4 @@ inline int send(pid_t pid, const Identity& expected, int signal, bool own) {
     return ESRCH;
   return syscall(SYS_pidfd_send_signal, file.fd, signal, nullptr, 0u) < 0 ? errno : 0;
 }
-}  // namespace apfelkern::host_pid
+}  // namespace tuxintosh::host_pid

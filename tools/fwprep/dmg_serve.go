@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //go:build linux
 
-// Apfelkern: read-only disk images. The worker runs in a disposable namespace
+// Tuxintosh: read-only disk images. The worker runs in a disposable namespace
 // with a single input file. Its supervisor supplies the FUSE connection on
 // stdin after the catalog and symlinks have been checked. No mount privileges,
 // Linux paths or other guest data are available inside the worker.

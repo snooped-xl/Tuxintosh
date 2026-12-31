@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // The configuration of the window: what the user chose in the configuration dialog. It is
-// kept in the configuration file of the user (QSettings, ~/.config/Apfelkern/Apfelkern.conf). An
+// kept in the configuration file of the user (QSettings, ~/.config/Tuxintosh/Tuxintosh.conf). An
 // option on the command line is for one run and is not kept.
 #pragma once
 #include <QString>

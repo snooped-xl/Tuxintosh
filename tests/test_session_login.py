@@ -43,7 +43,7 @@ class Cases(unittest.TestCase):
 
     def build(self, name):
         root = self.base / name
-        for item in ("scripts/tuxintosh-launch", "build/runtime/bin/apfelkern",
+        for item in ("scripts/tuxintosh-launch", "build/runtime/bin/tuxintosh",
                      "build/runtime/kernel/ikernel", "build/metal/kernel/ikernel",
                      "build/metal/kernel/ikernel-dual", "build/metal/kernel/loginwindow-dual"):
             path = root / item
@@ -57,13 +57,49 @@ class Cases(unittest.TestCase):
                          ["--primary", "DP-2", "--size", "1920x1080", "--rate", "60",
                           "--secondary", "HDMI-A-1"])
         self.assertEqual(displays.arguments(screens[:1])[-1], "75")
-        for w, h, hz, expected in ((1920, 1200, 164.87, 160), (3840, 2160, 144, 77),
-                                   (1280, 720, 360, 295)):
+        for w, h, hz, expected in ((1920, 1200, 164.87, 165), (3840, 2160, 144, 144),
+                                   (2560, 1440, 179.95, 180),
+                                   (1280, 720, 360, 300)):
             s = displays.screen(monitor("eDP-1", width=w, height=h, refreshRate=hz))
             self.assertEqual(displays.arguments([s])[-3:], [f"{w}x{h}", "--rate", str(expected)])
-        with patch.dict(displays.os.environ, {"TUX_VRR_HEADROOM": "0"}):
-            s = displays.screen(monitor("eDP-1", width=1920, height=1200, refreshRate=164.87))
-            self.assertEqual(displays.arguments([s])[-3:], ["1920x1200", "--rate", "165"])
+
+    def test_private_mouse_preferences(self):
+        settings = self.base / "kcminputrc"
+        settings.write_text('[Libinput][1][2][Test USB Mouse]\nPointerAcceleration=-0.2\n'
+                            'PointerAccelerationProfile=1\nNaturalScroll=true\n'
+                            '[Libinput][1][3][Other]\nPointerAcceleration=nan\n'
+                            '[Libinput][1][4][evil";os.exit()]\nPointerAccelerationProfile=2\n')
+        with patch.dict("os.environ", XDG_CONFIG_HOME=str(self.base)):
+            layout = displays.Layout(self.base, Mock(), {})
+            for screens in ((), displays.select_outputs(self.rows)):
+                layout.write(screens)
+                text = layout.path.read_text()
+                self.assertIn('output="", mode="preferred"', text)
+                self.assertIn('name="test-usb-mouse", sensitivity=-0.2, accel_profile="flat", natural_scroll=true', text)
+                self.assertEqual(text.count('hl.device('), 1)
+        settings.write_text("[broken")
+        self.assertEqual(displays.mouse_rules(settings), "")
+
+    def test_native_rate_never_trades_pixels_for_refresh(self):
+        modes = ["1280x720@240.00Hz", "1920x1080@72.00Hz", "1920x1080@60.00Hz",
+                 '1920x1080@99"; os.exit()', None, "1920x1080@nanHz"]
+        rows = [monitor("DP-1", refreshRate=60, availableModes=modes),
+                monitor("DP-2", 1920, refreshRate=60, availableModes=["1920x1080@59.999Hz"])]
+        selected = displays.select_outputs(rows)
+        self.assertEqual(selected[0].mode, "1920x1080@72.00")
+        self.assertEqual(selected[1].mode, "1920x1080@59.999")
+        self.assertEqual(displays.arguments(selected)[5], "60")
+        self.assertNotIn("240", displays.render(selected))
+        for bad in (None, {}, ["1280x720@144Hz"], ["1920x1080@30Hz"]):
+            self.assertEqual(displays.screen(monitor("DP-1", availableModes=bad)).mode, "preferred")
+
+    @patch.object(displays.time, "sleep")
+    def test_restore_pair_before_single_fallback(self, sleep):
+        pair = json.dumps([dict(s, availableModes=["1920x1080@120.00Hz"]) for s in self.rows])
+        layout = displays.Layout(self.base, Mock(), {})
+        layout.ctl = Mock(side_effect=[pair, pair, "ok"] + ["[]"] * 6 + ["ok", pair, pair])
+        self.assertIn("--secondary", layout.launch_args(True))
+        self.assertNotIn("@120", layout.path.read_text())
 
     def test_overrides(self):
         for options in (dict(secondary="DP-2"), dict(primary="HDMI-A-1"),
@@ -71,10 +107,8 @@ class Cases(unittest.TestCase):
             selected = displays.select_outputs(self.rows, **options)
             self.assertEqual([s.name for s in selected], ["HDMI-A-1", "DP-2"])
             lua = displays.render(selected)
-            self.assertIn('output="HDMI-A-1", mode="highrr", position="0x0"', lua)
-            self.assertIn('output="DP-2", mode="highrr", position="1920x0"', lua)
-            self.assertIn('vrr=1', lua)
-            self.assertIn('direct_scanout=1', lua)
+            self.assertIn('output="HDMI-A-1", mode="preferred", position="0x0"', lua)
+            self.assertIn('output="DP-2", mode="preferred", position="1920x0"', lua)
         for options in (dict(primary="DP-7"), dict(secondary="eDP-1"), dict(single=True)):
             self.assertEqual(len(displays.select_outputs(self.rows, **options)), 1)
 
@@ -104,24 +138,81 @@ class Cases(unittest.TestCase):
         self.assertIn("--secondary", layout.launch_args(True))
         for item in ctl.call_args_list:
             self.assertEqual(item.args[0][:3], ["/usr/bin/hyprctl", "-i", "private_1234"])
-        ctl.side_effect = [pair, pair, "ok", pair] + ["[]"] * 5 + ["ok", "[]"]
+        ctl.side_effect = [pair, pair, "ok", pair] + ["[]"] * 5 + ["ok"] + ["[]"] * 6
         self.assertNotIn("--secondary", layout.launch_args(True))
-        self.assertTrue(layout.single)
+        self.assertFalse(layout.single)
         self.assertNotIn("DP-2", layout.path.read_text())
+        ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
 
     @patch.object(displays.time, "sleep")
-    @patch.object(displays.subprocess, "check_output")
-    def test_single_output_waits_for_highrr_reload(self, ctl, sleep):
-        layout = displays.Layout(self.base, Mock(), {"single": True})
-        layout.env = dict(TUX_PRIVATE_BUS="1", XDG_SESSION_DESKTOP="Tuxintosh",
-                          WAYLAND_DISPLAY="wayland-test", HYPRLAND_INSTANCE_SIGNATURE="private_1234")
-        low = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=60.0,
-                                  availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
-        high = json.dumps([monitor("eDP-2", width=1920, height=1200, refreshRate=165.0,
-                                   availableModes=["1920x1200@60.00Hz", "1920x1200@165.00Hz"])])
-        ctl.side_effect = [low, low, "ok", high]
-        self.assertEqual(layout.launch_args(False),
-                         ["--primary", "eDP-2", "--size", "1920x1200", "--rate", "160"])
+    def test_late_neighbor_and_settled_refresh(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        one, pair = json.dumps(self.rows[:1]), json.dumps(self.rows)
+        preferred = json.dumps([{**s, "refreshRate": 72} for s in self.rows])
+        # The second connector appears after several identical single reports.
+        # An unstable sample after the reload must reset the confirmation.
+        layout.ctl = Mock(side_effect=[one] * 4 + [pair, pair, "ok", preferred, one,
+                                               pair, preferred, preferred])
+        self.assertEqual(layout.launch_args(True),
+                         ["--primary", "DP-2", "--size", "1920x1080", "--rate", "72",
+                          "--secondary", "HDMI-A-1"])
+        self.assertEqual(sleep.call_count, 10)
+
+    @patch.object(displays.time, "sleep")
+    def test_bounded_single_and_new_pair_on_next_boot(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        one, pair = json.dumps(self.rows[:1]), json.dumps(self.rows)
+        layout.ctl = Mock(side_effect=[one] * 6 + ["ok", one, one])
+        self.assertNotIn("--secondary", layout.launch_args(True))
+        self.assertEqual(sleep.call_count, 7)
+        layout.ctl.side_effect = [pair, pair, None, "ok", one, one]
+        self.assertNotIn("--secondary", layout.launch_args(True))
+        self.assertNotIn("HDMI-A-1", layout.path.read_text())
+        layout.ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
+
+    @patch.object(displays.time, "sleep")
+    def test_manual_reset_and_explicit_single_stay_single(self, sleep):
+        pair = json.dumps(self.rows)
+        for config in ({}, {"single": True}):
+            layout = displays.Layout(self.base, Mock(), config)
+            layout.ctl = Mock(return_value="ok")
+            if not config:
+                layout.restore()
+            for allow_dual in (False, True, True):
+                layout.ctl.side_effect = [pair, pair, "ok", pair, pair]
+                self.assertNotIn("--secondary", layout.launch_args(allow_dual))
+                self.assertTrue(layout.single)
+                self.assertNotIn("HDMI-A-1", layout.path.read_text())
+
+    @patch.object(displays.time, "sleep")
+    def test_one_boot_fallback_keeps_detection(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        pair = json.dumps(self.rows)
+        layout.ctl = Mock(side_effect=[pair, pair, "ok", pair, pair])
+        self.assertNotIn("--secondary", layout.launch_args(False))
+        layout.ctl.side_effect = [pair, pair, "ok", pair, pair]
+        self.assertIn("--secondary", layout.launch_args(True))
+
+    @patch.object(displays.time, "sleep")
+    def test_single_settles_after_preferred_and_default_reload(self, sleep):
+        layout = displays.Layout(self.base, Mock(), {})
+        pair = json.dumps(self.rows)
+        one = json.dumps(self.rows[:1])
+        changed = json.dumps([monitor("DP-2", width=1280, height=720, refreshRate=59.94)])
+        for before in ([one, one, "ok"], [pair, pair, None, "ok"]):
+            layout.ctl = Mock(side_effect=before + [one, changed, "[]", changed, changed])
+            self.assertEqual(layout.launch_args(len(before) == 4),
+                             ["--primary", "DP-2", "--size", "1280x720", "--rate", "60"])
+            self.assertFalse(layout.single)
+        late = json.dumps([monitor("DP-1", x=-1920), self.rows[0]])
+        layout.ctl = Mock(side_effect=[one, one, "ok", late, late])
+        self.assertEqual(layout.launch_args(False), displays.arguments(displays.select_outputs(self.rows[:1])))
+        layout.ctl = Mock(side_effect=[one, one, "ok"] + [changed, one] * 3)
+        self.assertEqual(layout.launch_args(False), displays.arguments(()))
+        layout.ctl = Mock(side_effect=[one, one, None])
+        self.assertEqual(layout.launch_args(False), displays.arguments(displays.select_outputs(self.rows[:1])))
 
     def test_user_install_recovery_update_and_remove(self):
         root, old, dest = self.build("Current build"), self.build("Older build"), self.base / "local"
@@ -254,6 +345,50 @@ class Cases(unittest.TestCase):
             system.getenv.side_effect = {key: "already set"}.get
             self.assertEqual(login.main(), 77)
         system.execve.assert_not_called()
+
+    def test_vrr_global_and_headroom_pacing(self):
+        # Fixed-refresh panels keep exact native rate; VRR panels enable global VRR
+        # and stay cleanly inside the VRR ceiling with ~0.25 ms headroom.
+        for hz, expected in ((60, 58), (120, 116), (144, 139), (165, 158), (180, 172), (240, 227), (300, 280)):
+            self.assertEqual(displays.vrr_paced_rate(hz, True), expected)
+            self.assertEqual(displays.vrr_paced_rate(hz, False), hz)
+        vrr_screen = displays.screen(monitor("eDP-1", width=1920, height=1200, refreshRate=165.0, vrr=True))
+        self.assertTrue(vrr_screen.vrr)
+        self.assertEqual(displays.arguments([vrr_screen])[-1], "158")
+        lua = displays.render([vrr_screen])
+        self.assertIn("hl.config({misc={vrr=1}})", lua)
+        self.assertIn('output="eDP-1", mode="preferred", position="0x0", scale=1, vrr=1', lua)
+        with patch.dict("os.environ", TUX_VRR_PACING="0"):
+            self.assertEqual(displays.arguments([vrr_screen])[-1], "165")
+
+    def test_hardware_toggle_state_persistence_and_restore(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("device_state", ROOT / "session/device_state.py")
+        ds = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(ds)
+        state_file = self.base / "device-state.json"
+        self.assertEqual(ds.load_state(state_file), {})
+        calls = []
+
+        def fake_run(argv, env=None, timeout=2.0):
+            calls.append(argv)
+            if argv[:2] == ["wpctl", "get-volume"]:
+                return 0, "Volume: 0.70 [MUTED]\n"
+            if argv[:2] == ["hyprctl", "-j"]:
+                return 0, json.dumps({"mice": [{"name": "asue120a:00-04f3:319b-touchpad"}, {"name": "usb-mouse"}]})
+            return 0, "ok"
+
+        with patch.object(ds, "_run", side_effect=fake_run):
+            self.assertTrue(ds.toggle_mic_mute(state_file))
+            self.assertTrue(ds.toggle_touchpad(state_file))
+            self.assertEqual(ds.load_state(state_file), {"mic_muted": True, "touchpad_disabled": True})
+            calls.clear()
+            ds.restore_state(state_file, retries=1)
+            self.assertIn(["wpctl", "set-mute", "@DEFAULT_AUDIO_SOURCE@", "1"], calls)
+            self.assertIn(["hyprctl", "keyword", "device[asue120a:00-04f3:319b-touchpad]:enabled", "false"], calls)
+        # Corrupt file must fail closed to empty state without crashing.
+        state_file.write_text("{broken")
+        self.assertEqual(ds.load_state(state_file), {})
 
     def test_recovery_choices(self):
         opt = Namespace(reason="blocked", alive=True, no_safe=False, no_previous=False)

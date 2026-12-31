@@ -1,0 +1,62 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Exercise the launcher and Linux app bridge without a GPU or desktop."""
+import os
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+from unittest.mock import patch
+
+
+repo = Path(__file__).resolve().parents[2]
+graphics_environment = runpy.run_path(str(repo / "scripts/tuxintosh-launch"))["graphics_environment"]
+bridge = runpy.run_path(str(repo / "desktop/linux-apps"))
+manager = bridge["Manager"]
+
+
+class PortalGraphics(unittest.TestCase):
+    def portal(self, source):
+        with patch.dict(os.environ, source, clear=True):
+            result = manager._base_env(None)
+            self.assertEqual(dict(os.environ), source)
+            return result
+
+    def test_radv(self):
+        inherited = dict(__GLX_VENDOR_LIBRARY_NAME="nvidia", __NV_PRIME_RENDER_OFFLOAD="1",
+                         __EGL_VENDOR_LIBRARY_FILENAMES="/old/nvidia.json",
+                         VK_ICD_FILENAMES="/old/nvidia.json", VK_DRIVER_FILES="/old/nvidia.json",
+                         VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal", DRI_PRIME="1")
+        selected = dict(TUX_GPU_VENDOR="amd", TUX_GPU_ICD="/drivers/radeon_icd.x86_64.json",
+                        DRI_PRIME="pci-0000_0a_00_0", TUXINTOSH_RENDER_NODE="/dev/dri/renderD129")
+        result = self.portal(graphics_environment(inherited, selected))
+        self.assertEqual(result, dict(selected, VK_DRIVER_FILES=selected["TUX_GPU_ICD"],
+                                      VK_ICD_FILENAMES=selected["TUX_GPU_ICD"]))
+
+    def test_nvidia(self):
+        for src, icd in [({}, "/usr/share/vulkan/icd.d/nvidia_icd.json"),
+                         (dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/drivers/nv.json"), "/drivers/nv.json")]:
+            with self.subTest(src=src):
+                result = self.portal(src)
+                self.assertEqual(result["VK_DRIVER_FILES"], icd)
+                self.assertEqual(result["VK_ICD_FILENAMES"], icd)
+                self.assertIn("nvidia", result["__EGL_VENDOR_LIBRARY_FILENAMES"])
+                self.assertEqual(result["__GL_SHADER_DISK_CACHE"], "0")
+
+    def test_multilib_only_expands_client_driver_list_for_same_vendor(self):
+        with tempfile.TemporaryDirectory() as root:
+            for vendor, prefix in (("amd", "radeon"), ("nvidia", "nvidia")):
+                with self.subTest(vendor=vendor):
+                    native = Path(root) / (prefix + "_icd.x86_64.json")
+                    compat = Path(root) / (prefix + "_icd.i686.json")
+                    native.touch()
+                    base = self.portal(dict(TUX_GPU_VENDOR=vendor, TUX_GPU_ICD=str(native)))
+                    self.assertEqual(bridge["client_graphics_env"](base), base)
+                    compat.touch()
+                    client = bridge["client_graphics_env"](base)
+                    for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+                        self.assertEqual(base[key], str(native))
+                        self.assertEqual(client[key], os.pathsep.join(map(str, (native, compat))))
+
+
+if __name__ == "__main__":
+    unittest.main()

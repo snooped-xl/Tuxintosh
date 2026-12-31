@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: exercise the decision table without signalling host processes.
+// Tuxintosh: exercise the decision table without signalling host processes.
 #include <cassert>
 #include "../kernel/proc_activity.h"
 

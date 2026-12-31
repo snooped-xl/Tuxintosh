@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: the IOKit registry and the identity of the root made from the Intel installer
+// Tuxintosh: the IOKit registry and the identity of the root made from the Intel installer
 // (intel.go). An Intel Mac has no device tree in its firmware: the tree that macOS has in
 // the IODeviceTree plane is made by the boot loader from EFI. So the registry is written
 // here by hand, for one model, after buildMacRegistry (macos.go), which gives the services
@@ -462,7 +462,7 @@ func intelEDID() []byte {
 	d[12], d[13], d[14] = 330&0xff, 210, 330>>8<<4|210>>8
 	d[17] = 0x1c // digital separate sync, vertical sync positive
 	// The name of the display, and two empty descriptors.
-	copy(e[72:90], append([]byte{0, 0, 0, 0xfc, 0}, []byte("Apfelkern\n   ")...))
+	copy(e[72:90], append([]byte{0, 0, 0, 0xfc, 0}, []byte("Tuxintosh\n   ")...))
 	copy(e[90:95], []byte{0, 0, 0, 0x10, 0})
 	copy(e[108:113], []byte{0, 0, 0, 0x10, 0})
 	var sum byte
@@ -538,7 +538,7 @@ func intelDisplay() *regNode {
 			{"revision-id", vData(u32(2))},
 			{"AAPL,boot-display", vData(nil)},
 			{"built-in", vData([]byte{0})},
-			{"model", vData(dtString("Apfelkern frame buffer"))},
+			{"model", vData(dtString("Tuxintosh frame buffer"))},
 			{"IOName", vStr("display")},
 			{"pcidebug", vStr("0:2:0")},
 		},
@@ -577,7 +577,7 @@ func installIntelRegistry(root string) error {
 	if err := writeIdentity(dir, dt); err != nil {
 		return err
 	}
-	// Apfelkern keys of the identity: the kernel the root was made for, and the disk of its
+	// Tuxintosh keys of the identity: the kernel the root was made for, and the disk of its
 	// volumes (intelDiskLayout).
 	path := filepath.Join(dir, identityFile)
 	b, err := os.ReadFile(path)

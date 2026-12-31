@@ -97,7 +97,7 @@ int main() {
     check(80, 5);
   }
   for (size_t n = 0; n < sizeof fixture; n++)
-    assert(!apfelkern::applications::AdminRecord(fixture).contains_session_user(n));
+    assert(!tuxintosh::applications::AdminRecord(fixture).contains_session_user(n));
   record(data.substr(0, data.size() - 1));
   check(80, 5);
   record(data);

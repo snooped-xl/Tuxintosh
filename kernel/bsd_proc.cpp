@@ -114,7 +114,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
   }
   switch (call) {
     case 1: {  // LISTPIDS
-      // Apfelkern: the list is the process table, by the type that the caller gives (in the
+      // Tuxintosh: the list is the process table, by the type that the caller gives (in the
       // place of the pid) and its value (in the place of the flavor), as in XNU's
       // proc_listpids (bsd/kern/proc_info.c). iDroid gives the caller alone for every type.
       // Terminal lists the children of a process and then theirs: with itself as its own
@@ -253,11 +253,11 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
       memset(reinterpret_cast<void*>(buf), 0, kSizes[flavor]);
       return Sys::ok();
     }
-    // Apfelkern: the calls that end or signal another process. launchd ends a job with
+    // Tuxintosh: the calls that end or signal another process. launchd ends a job with
     // proc_terminate or proc_terminate_delegate. Without them launchd left the job running, and
     // xcrun simctl shutdown waited for the end of launchd_sim. The audit token of a process holds
     // its pid in word 5. The delegate calls pass two tokens: the instigator, then the target.
-    // Apfelkern: only a termination request consults the service's busy state.
+    // Tuxintosh: only a termination request consults the service's busy state.
     case 7:      // TERMINATE(pid)
     case 0x11:   // SIGNAL_AUDITTOKEN(flavor = signal, buffer = token)
     case 0x12:   // TERMINATE_AUDITTOKEN(buffer = token)
@@ -276,7 +276,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
       const uint64_t k[3] = {static_cast<uint64_t>(target), static_cast<uint64_t>(sig), 0};
       return proc::kill(c, k, call);
     }
-    case 8:   // Apfelkern: DIRTYCONTROL
+    case 8:   // Tuxintosh: DIRTYCONTROL
       return proc::process_activity(c, pid, flavor, static_cast<uint32_t>(a[3]), false, 8);
     case 5:   // SETCONTROL
     case 0xf: // SET_DYLD_IMAGES

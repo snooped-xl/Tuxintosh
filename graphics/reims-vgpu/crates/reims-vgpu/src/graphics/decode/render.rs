@@ -197,7 +197,7 @@ fn resolve_resource<'a, P: Platform>(
     }
 }
 
-/// Apfelkern: a one-element array still reaches the same array command.
+/// Tuxintosh: a one-element array still reaches the same array command.
 /// Its tail was already validated before resolving any references. Keep
 /// the general case out of this path to avoid preparing two 16-slot lists.
 #[inline]

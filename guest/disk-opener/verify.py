@@ -8,7 +8,7 @@ from pathlib import Path
 import struct
 
 root = Path(__file__).resolve().parent
-contents = root / 'Apfelkern Disk Image Opener.app/Contents'
+contents = root / 'Tuxintosh Disk Image Opener.app/Contents'
 plist = (contents / 'Info.plist').read_bytes()
 assert plist == (root / 'Info.plist').read_bytes()
 p = plistlib.loads(plist)

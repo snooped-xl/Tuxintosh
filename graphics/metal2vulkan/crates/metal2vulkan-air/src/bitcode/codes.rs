@@ -159,9 +159,6 @@ pub(crate) const METADATA_ATTACHMENT: u32 = 11;
 pub(crate) const FUNC_DECLAREBLOCKS: u32 = 1;
 pub(crate) const FUNC_BINOP: u32 = 2;
 pub(crate) const FUNC_CAST: u32 = 3;
-/// `INST_GEP_OLD: [n x operands]`: a non-inbounds GEP whose source element type is its
-/// base pointer's pointee (pre-3.7 writers).
-pub(crate) const FUNC_GEP_OLD: u32 = 4;
 pub(crate) const FUNC_EXTRACTELT: u32 = 6;
 pub(crate) const FUNC_INSERTELT: u32 = 7;
 pub(crate) const FUNC_SHUFFLEVEC: u32 = 8;
@@ -174,9 +171,6 @@ pub(crate) const FUNC_UNREACHABLE: u32 = 15;
 pub(crate) const FUNC_PHI: u32 = 16;
 pub(crate) const FUNC_ALLOCA: u32 = 19;
 pub(crate) const FUNC_LOAD: u32 = 20;
-/// `INST_STORE_OLD: [ptrty, ptr, val, align, isvolatile]`: a store whose value operand's
-/// type is fixed by `ptr`'s pointee type (pre-3.8 writers, e.g. older Apple AIR).
-pub(crate) const FUNC_STORE_OLD: u32 = 24;
 pub(crate) const FUNC_EXTRACTVAL: u32 = 26;
 pub(crate) const FUNC_INSERTVAL: u32 = 27;
 pub(crate) const FUNC_CMP2: u32 = 28;
@@ -189,9 +183,6 @@ pub(crate) const FUNC_CALL: u32 = 34;
 pub(crate) const FUNC_DEBUG_LOC: u32 = 35;
 pub(crate) const FUNC_FENCE: u32 = 36;
 pub(crate) const FUNC_LOADATOMIC: u32 = 41;
-/// `INST_STOREATOMIC_OLD: [ptrty, ptr, val, align, isvolatile, ordering, synchscope]`:
-/// pre-3.8 atomic store whose value operand's type is fixed by `ptr`'s pointee type.
-pub(crate) const FUNC_STOREATOMIC_OLD: u32 = 42;
 pub(crate) const FUNC_GEP: u32 = 43;
 pub(crate) const FUNC_STORE: u32 = 44;
 pub(crate) const FUNC_STOREATOMIC: u32 = 45;
@@ -205,7 +196,7 @@ pub(crate) const FUNC_BLOCKADDR_USERS: u32 = 60;
 /// RESUME, LANDINGPAD_OLD, STOREATOMIC_OLD, LANDINGPAD, CLEANUPRET, CATCHRET, CATCHPAD,
 /// CLEANUPPAD, CATCHSWITCH, OPERAND_BUNDLE, CALLBR.
 pub(crate) const FUNC_UNSUPPORTED: &[u32] = &[
-    5, 13, 23, 31, 37, 38, 39, 40, 47, 48, 49, 50, 51, 52, 55, 57,
+    4, 5, 13, 23, 24, 31, 37, 38, 39, 40, 42, 47, 48, 49, 50, 51, 52, 55, 57,
 ];
 /// Debug records (`DEBUG_RECORD_VALUE` … `DEBUG_RECORD_LABEL`, LLVM 19+): debug info, which the IR
 /// does not keep, like `DEBUG_LOC`.

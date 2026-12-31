@@ -8,7 +8,8 @@
 namespace idroid::loader {
 // Versioned launch packages may carry their own login helper. Only the
 // project executable is eligible. Unbundled installs keep the guest copy.
-inline int open_session_image(const char* guest, const char* original, bool dual) {
+inline int open_session_image(const char* guest, const char* original, bool dual,
+                              bool nonblocking = false) {
   if (std::strcmp(guest, "/Library/Application Support/Apfelkern/loginwindow") == 0) {
     char path[4096];
     const char* sibling = dual ? "/loginwindow-dual" : "/loginwindow-single";
@@ -30,6 +31,6 @@ inline int open_session_image(const char* guest, const char* original, bool dual
       }
     }
   }
-  return open(original, O_RDONLY | O_CLOEXEC);
+  return open(original, O_RDONLY | O_CLOEXEC | (nonblocking ? O_NONBLOCK : 0));
 }
 }  // namespace idroid::loader

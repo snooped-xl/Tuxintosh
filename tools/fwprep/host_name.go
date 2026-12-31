@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: offline SystemConfiguration ComputerName. The caller keeps the
+// Tuxintosh: offline SystemConfiguration ComputerName. The caller keeps the
 // desktop stopped. Do not change the DNS name, network sets or host hostname.
 package main
 
@@ -28,8 +28,15 @@ func hostNameCmd(args []string) error {
 	f := flag.NewFlagSet("host-name", flag.ContinueOnError)
 	root := f.String("root", "", "stopped Intel system")
 	name := f.String("name", "", "computer name shown in System Settings")
+	migrate := f.Bool("migrate-default", false, "set only an absent or stock computer name")
 	if err := f.Parse(args); err != nil {
 		return err
+	}
+	if *migrate {
+		if *name != "" {
+			return errors.New("choose either -name or -migrate-default")
+		}
+		*name = "Tuxintosh PC"
 	}
 	if *root == "" || f.NArg() != 0 || strings.TrimSpace(*name) == "" || !utf8.ValidString(*name) || strings.IndexFunc(*name, unicode.IsControl) >= 0 {
 		return errors.New("use host-name -root DIR -name NAME")
@@ -51,7 +58,7 @@ func hostNameCmd(args []string) error {
 		}
 	}
 	if identity["machine"] != intelModel || identity["board"] != intelModel || identity["apfs_container"] != intelContainerDisk || !darwinVersion.MatchString(identity["kern_version"]) {
-		return errors.New("expected a prepared Intel Apfelkern identity")
+		return errors.New("expected a prepared Intel Tuxintosh identity")
 	}
 	dir, err := openMetal(fd, hostNameDir, unix.O_DIRECTORY)
 	if err != nil {
@@ -83,6 +90,10 @@ func hostNameCmd(args []string) error {
 		}
 		node = next
 	}
+	// Preserve every user-assigned name, including a custom encoding.
+	if current, ok := node["ComputerName"]; *migrate && ok && current != "Apfelkern PC (Native)" {
+		return nil
+	}
 	// A zero encoding is the SystemConfiguration default for ASCII. Non-ASCII
 	// names use kCFStringEncodingUTF8.
 	var encoding uint64
@@ -103,7 +114,7 @@ func hostNameCmd(args []string) error {
 	}
 	// Same pinned directory and atomic writer as host-volumes. Compare again
 	// before renaming so a stale configuration cannot silently replace new data.
-	stage := fmt.Sprintf(".apfelkern-name-%x", rand.Text())
+	stage := fmt.Sprintf(".tuxintosh-name-%x", rand.Text())
 	if err = writeVolumeFile(fd, stage, data, prev); err != nil {
 		return err
 	}

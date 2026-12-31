@@ -6,7 +6,7 @@ Only descriptors beneath the filtered mount are used for file discovery and
 extraction. A headless guest agent reads changes for Apple's Core Spotlight.
 IPC never accepts unrestricted reads or instructions to execute a result.
 """
-import argparse, collections, concurrent.futures, contextlib, ctypes, datetime, errno, fcntl, io, json
+import argparse, collections, contextlib, ctypes, datetime, errno, fcntl, io, json
 import functools, os, queue, re, select, signal, socket, sqlite3, stat, struct, subprocess
 import sys, threading, time, unicodedata, uuid, zipfile, zlib, xml.parsers.expat
 from pathlib import Path
@@ -269,10 +269,10 @@ def database(path):
     db.execute('PRAGMA journal_mode=WAL')
     db.execute('PRAGMA synchronous=NORMAL')
     db.execute('PRAGMA temp_store=MEMORY')
-    db.execute('PRAGMA cache_size=-32768')
-    db.execute('PRAGMA mmap_size=268435456')
-    db.execute('PRAGMA wal_autocheckpoint=4000')
-    db.execute('PRAGMA journal_size_limit=33554432')
+    db.execute('PRAGMA cache_size=-16384')
+    db.execute('PRAGMA mmap_size=67108864')
+    db.execute('PRAGMA busy_timeout=3000')
+    db.execute('PRAGMA journal_size_limit=16777216')
     limit_pages(db)
     db.executescript(SCHEMA)
     with db:
@@ -355,6 +355,122 @@ class Notifications:
             except FileNotFoundError:pass
         os.close(self.fd)
 
+class ScanPressure:
+    """Optional yield points between completed background work slices only.
+
+    PSI counters are cumulative microseconds. Check system memory and I/O
+    stalls. For CPU contention, only count time when the desktop group had
+    runnable work and *none* of it was executing. A busy client alone is
+    insufficient. Missing CPU accounting leaves the memory/I/O policy intact.
+    """
+    def __init__(self):
+        self.prev=None
+        self.next=self.busy=self.calm=0
+        self.render=self.reclaim=0
+        self.slow=self.severe=False
+        self.cpu=self.desktop_cpu() if os.environ.get('TUX_INDEX_CPU','1')=='1' else None
+
+        self.memory=self.cpu.with_name('memory.stat') if self.cpu is not None else None
+
+    def stolen(self):
+        if self.memory is not None:
+            try:
+                with self.memory.open('rb') as f:
+                    for line in f:
+                        if line.startswith(b'pgsteal '):return int(line.split()[1])
+            except (OSError,ValueError,IndexError):pass
+            self.memory=None
+        return None
+
+    @staticmethod
+    def desktop_cpu():
+        try:
+            with open('/proc/self/cgroup','rb') as f:
+                for line in f:
+                    if line.startswith(b'0::/'):
+                        path=line[4:].rstrip(b'\n').decode('ascii')
+                        if ('..' not in path.split('/') and not path.startswith('/') and
+                                re.fullmatch(r'tuxintosh-desktop-[0-9]+-[0-9a-f]{10}\.scope',path.split('/')[-1])):
+                            return Path('/sys/fs/cgroup')/path/'cpu.pressure'
+        except (OSError,ValueError):pass
+        return None
+
+    @property
+    def rendering(self):
+        return self.render>=3 or self.reclaim>=2
+
+    def cpu_wait(self):
+        if self.cpu is not None:
+            try:
+                with self.cpu.open('rb') as f:
+                    for line in f:
+                        if line.startswith(b'full '):return int(line.split(b'total=',1)[1])
+            except (OSError,ValueError,IndexError):pass
+            self.cpu=None
+        return None
+
+    @staticmethod
+    def totals():
+        def read(kind):
+            with open('/proc/pressure/'+kind,'rb') as f:
+                line=f.readline(256)
+            if not line.startswith(b'some '):raise ValueError('unknown PSI counter')
+            return int(line.split(b'total=',1)[1])
+        return read('memory'),read('io')
+
+    def delay(self,started,now):
+        if now>=self.next:
+            self.next=now+.25
+            try:mem,io=self.totals()
+            except (OSError,ValueError,IndexError):
+                self.prev=None
+                self.slow=self.severe=False
+                self.busy=self.calm=self.render=self.reclaim=0
+                self.next=now+5
+                return 0
+            cpu=self.cpu_wait()
+            stolen=self.stolen()
+            prev,self.prev=self.prev,(now,mem,io,cpu,stolen)
+            if not prev or not 0<now-prev[0]<=1 or mem<prev[1] or io<prev[2]:
+                self.busy=self.calm=self.render=self.reclaim=0
+                self.slow=self.severe=False
+                return 0
+            span=(now-prev[0])*1e6
+            mem=(mem-prev[1])/span
+            io=(io-prev[2])/span
+            cpu=(cpu-prev[3])/span if cpu is not None and prev[3] is not None and cpu>=prev[3] else 0
+            # Guard against the scanner displacing the desktop even when
+            # CPU is plentiful. Require sustained local eviction (32 MiB/s
+            # on x86) with measured stalls. Stop on the first clear sample.
+            if (stolen is not None and prev[4] is not None and
+                    (stolen-prev[4])*1e6>=8192*span and (mem>=.003 or io>=.01)):
+                self.reclaim=min(2,self.reclaim+1)
+            else:self.reclaim=0
+            # Mixed render/encode work often oscillates around the threshold.
+            # Two high samples in three earn a shorter scan slice. One high
+            # sample alone cannot trigger it. A clear sample, missing counter
+            # or reset drops protection immediately. Moderate readings alone
+            # expire it after at most four sampling periods.
+            if cpu>=.032:self.render=min(6,self.render+2)
+            elif cpu>=.02:self.render=max(0,self.render-1)
+            else:self.render=0
+            # In the mixed render / encode tests the desktop lost 4–5% of
+            # wall time to CPU contention. A 72 Hz producer alone stayed
+            # near 1%. Require two samples in the middle to reject spikes.
+            self.busy=self.busy+1 if mem>=.02 or io>=.05 or cpu>=.02 else 0
+            # Exit after two clear windows, or four moderately quieter
+            # windows. A mid-range reading must not latch the slower mode.
+            self.calm=0 if self.busy else self.calm+(2 if mem<.01 and io<.03 and cpu<.01 else 1)
+            self.severe=mem>=.10 or io>=.20 or cpu>=.04
+            if self.busy>=2 or self.severe or self.rendering:self.slow=True
+            elif self.calm>=4:self.slow=self.severe=False
+        # Aim for one part work to three parts rest during
+        # severe stalls. Watch events still interrupt the delay immediately.
+        elapsed=max(0,now-started)
+        if self.rendering:return min(.096,11*elapsed)
+        if self.severe:return min(.096,3*elapsed)
+        return min(.048,elapsed) if self.slow else 0
+
 class Writer:
     def __init__(self,tree,path,stop,watch,scan_seconds):
         self.tree,self.path,self.stop,self.watch=tree,path,stop,watch
@@ -375,9 +491,9 @@ class Writer:
         self.initial=True
         self.text_pages=None
         self.retry_text=0
+        self.text_empty=False
         self.idle=IdlePages()
-        self.extract_pool=concurrent.futures.ThreadPoolExecutor(
-            max_workers=min(4,max(2,(os.cpu_count() or 4)//2)),thread_name_prefix='search-extract')
+        self.pressure=ScanPressure() if os.environ.get('TUX_INDEX_YIELD','1')=='1' else None
     def enqueue(self,path,urgent=False):
         if path in self.pending:return
         self.pending.add(path)
@@ -465,13 +581,13 @@ class Writer:
                     pending=bool(below(child,self.tree.home) and stat.S_ISREG(s.st_mode) and s.st_size<=MAX_INPUT and
                         (kind in TEXT_EXT or kind in DOC_EXT or x.name.casefold() in ('makefile','readme','license','dockerfile')))
                     candidates.append((child,path,fold(x.name),kind,*sig,int(pending)))
-                    if len(candidates)==512:
+                    if len(candidates)==256:
                         self.flush()
                         self.insert(candidates)
                         candidates.clear()
             if fresh:
                 self.fresh.extend(candidates)
-                if len(self.fresh)>=512:self.flush()
+                if len(self.fresh)>=256:self.flush()
             else:self.insert(candidates)
             for deleted,old in known.items():
                 if old[0]=='folder':self.remove(deleted)
@@ -494,9 +610,14 @@ class Writer:
             self.fresh.clear()
     def insert(self,items):
         if not items:return
+        self.text_empty=False
         with self.db:
             self.db.executemany('INSERT INTO entry(path,parent,name,kind,size,mtime,ctime,ino,content) VALUES (?,?,?,?,?,?,?,?,?)',items)
     def documents(self,limit=128):
+        # This writer owns the catalog. Only insert() can queue more text
+        # while it is running. Keep an empty result until the next insert,
+        # without touching the database on every quiet scan or idle wake.
+        if self.text_empty:return False
         if self.text_pages is not None:
             if time.monotonic()<self.retry_text:return False
             pages=self.db.execute('PRAGMA page_count').fetchone()[0]
@@ -508,38 +629,24 @@ class Writer:
                     self.retry_text=time.monotonic()+30
                     return False
         rows=self.db.execute('SELECT id,path,size,mtime,ctime,ino FROM entry WHERE content=1 LIMIT ?',(limit,)).fetchall()
-        if not rows:return False
-        until=time.monotonic()+(.12 if self.initial else .055)
-        parents={};raw_jobs=[];words=[];snippets=[];progress=[]
+        if not rows:
+            self.text_empty=True
+            return False
+        until=time.monotonic()+.044
+        parents={};words=[];snippets=[];progress=[]
         try:
             for rowid,path,*sig in rows:
                 if self.stop.is_set():break
-                try:blob=self.tree.data(path,tuple(sig),parents)
-                except (OSError,ValueError):blob=None
-                if blob:raw_jobs.append((rowid,path,blob))
-                else:progress.append((0,rowid))
-                if time.monotonic()>=until and len(raw_jobs)>=16:break
+                try:text=extract(path,self.tree.data(path,tuple(sig),parents))
+                except (OSError,ValueError):text=''
+                if text:
+                    words.append((rowid,fold(text)))
+                    short=' '.join(text.replace(chr(0),' ').split()).encode()[:MAX_APPLE_TEXT]
+                    if short:snippets.append((path,zlib.compress(short,1)))
+                progress.append((2 if text else 0,rowid))
+                if time.monotonic()>=until: break
         finally:
             for fd in parents.values():os.close(fd)
-        def process_one(job):
-            rowid,path,blob=job
-            text=extract(path,blob)
-            if not text:return rowid,path,None,None
-            folded=fold(text)
-            short=' '.join(text.replace(chr(0),' ').split()).encode()[:MAX_APPLE_TEXT]
-            comp=zlib.compress(short,1) if short else None
-            return rowid,path,folded,comp
-        if len(raw_jobs)>=4:
-            results=list(self.extract_pool.map(process_one,raw_jobs))
-        else:
-            results=[process_one(j) for j in raw_jobs]
-        for rowid,path,folded,comp in results:
-            if folded:
-                words.append((rowid,folded))
-                if comp:snippets.append((path,comp))
-                progress.append((2,rowid))
-            else:
-                progress.append((0,rowid))
         # Avoid holding a SQLite write transaction across FUSE or PDF I/O.
         # Only this worker writes; a reader sees either a complete batch or
         # the earlier committed snapshot and rechecks live identity itself.
@@ -586,6 +693,24 @@ class Writer:
             while self.dirty and not self.stop.is_set() and time.monotonic()<end:
                 path=self.dirty.pop()
                 self.directory(path,path=='/')
+    def rest(self,deadline):
+        # A burst of unrelated filesystem events must not continually
+        # restart the background crawl. Keep serving the live edit path
+        # until this slice's original deadline, without extending it.
+        while not self.stop.is_set():
+            now=time.monotonic()
+            if now>=deadline:return
+            wake=deadline
+            if self.dirty:wake=min(wake,self.due)
+            if self.followup:wake=min(wake,min(self.followup.values()))
+            self.changed(self.watch.read(max(0,wake-now)))
+            now=time.monotonic()
+            if now>=deadline or self.stop.is_set():return
+            if ((self.dirty and now>=self.due) or
+                    (self.followup and now>=min(self.followup.values()))):
+                self.reconcile(now)
+                self.documents()
+
     def trim_feed(self):
         # During normal operation replay never needs a full snapshot. If a long
         # outage would require keeping too many tombstones, rotate the epoch in
@@ -599,9 +724,7 @@ class Writer:
         self.db=sqlite3.connect(self.path,timeout=5)
         try:
             self.db.execute('PRAGMA synchronous=NORMAL')
-            self.db.execute('PRAGMA cache_size=-32768')
-            self.db.execute('PRAGMA mmap_size=268435456')
-            self.db.execute('PRAGMA wal_autocheckpoint=4000')
+            self.db.execute('PRAGMA cache_size=-8192')
             self.text_pages=limit_pages(self.db)
             self.db.execute('PRAGMA temp_store=MEMORY')
             cleanup=0
@@ -615,7 +738,12 @@ class Writer:
                     self.next=float('inf')
                 self.changed(self.watch.read(0))
                 self.reconcile(t)
-                until=time.monotonic()+(.08 if self.initial else .032)
+                started=time.monotonic()
+                # Shorter background slices bound bursts of FUSE requests.
+                # A pending edit keeps its normal processing budget. The
+                # next delay is still proportional to time actually worked.
+                background=not self.priority and self.pressure and self.pressure.slow
+                until=started+(.004 if background and self.pressure.rendering else .008 if background else .024)
                 parents={}
                 try:
                     while (self.priority or self.q) and time.monotonic()<until and not self.stop.is_set():
@@ -631,8 +759,17 @@ class Writer:
                 self.active=bool(self.priority or self.q or docs or self.dirty or self.followup)
                 if self.active:self.idle.activity()
                 else:self.idle.release(self.db)
-                if not self.priority and not self.q and not docs:
-                    wake=time.monotonic()+.25
+                # No open scan descriptors or SQLite write transaction here.
+                # Yield only the crawler. Edits wake it through the existing
+                # change socket. The query/feed workers and Finder keep running.
+                queued=bool(self.priority or self.q or docs)
+                delay=0
+                if queued and self.pressure and not self.db.in_transaction:
+                    delay=self.pressure.delay(started,time.monotonic())
+                if delay and self.pressure.rendering:
+                    self.rest(time.monotonic()+delay)
+                elif not queued or delay:
+                    wake=time.monotonic()+(delay if queued else .25)
                     if self.dirty:wake=min(wake,self.due)
                     if self.followup:wake=min(wake,min(self.followup.values()))
                     self.changed(self.watch.read(max(0,wake-time.monotonic())))
@@ -643,7 +780,6 @@ class Writer:
             print('search: indexing paused,',getattr(e,'sqlite_errorname',type(e).__name__),file=sys.stderr,flush=True)
         finally:
             self.active=False
-            self.extract_pool.shutdown(wait=False,cancel_futures=True)
             self.db.close()
 
 def criteria(query,scope):
@@ -693,8 +829,6 @@ class Reader:
     def __init__(self,tree,db):
         self.tree=tree
         self.db=db
-        self._cache=collections.OrderedDict()
-        self._cache_ver=None
     def feed(self,epoch,after,limit):
         # Freeze the cursor and its rows in the same WAL read transaction. The
         # host never advances a private consumer cursor. An interrupted donation
@@ -764,31 +898,6 @@ class Reader:
         term,where,args=(query,[],[]) if panel else criteria(query,scope)
         limit=MAX_PANEL_ITEMS if panel else MAX_ITEMS
         end=time.monotonic()+(.100 if panel else .35)
-        try:
-            ver=self.db.execute('PRAGMA data_version').fetchone()[0]
-        except sqlite3.Error:
-            ver=None
-        if ver is not None and ver!=self._cache_ver:
-            self._cache.clear()
-            self._cache_ver=ver
-        cache_key=(scope,query,panel)
-        cached=self._cache.get(cache_key) if ver is not None else None
-        if cached is not None:
-            self._cache.move_to_end(cache_key)
-            cand_rows,cached_more=cached
-            try:
-                for row,rank,is_text in cand_rows:
-                    if time.monotonic()>=end:
-                        more=True;break
-                    try:
-                        if not check_item(self.tree,parents,row,is_text):continue
-                    except (OSError,ValueError):continue
-                    if len(items)==limit:more=True;break
-                    items.append({'path':VOLUME+row[0],'dir':row[2]=='folder','match':rank})
-                return items,more or cached_more
-            finally:
-                for f in parents.values():os.close(f)
-        collected=[]
         def batch(match,extra=(),params=(),source='entry e',order=''):
             nonlocal more
             if more:return
@@ -800,14 +909,12 @@ class Reader:
                 if time.monotonic()>=end:
                     more=True;return
                 if row[0] in seen:continue
-                is_text=(match=='text')
                 try:
-                    if not check_item(self.tree,parents,row,is_text):continue
+                    if not check_item(self.tree,parents,row,match=='text'):continue
                 except (OSError,ValueError):continue
                 if len(items)==limit:more=True;return
                 seen.add(row[0])
                 rank='exact' if row[1]==term else match
-                collected.append((row,rank,is_text))
                 items.append({'path':VOLUME+row[0],'dir':row[2]=='folder','match':rank})
         self.db.set_progress_handler(lambda:time.monotonic()>=end,1500)
         try:
@@ -828,9 +935,6 @@ class Reader:
                 if tokens and len(term)>=2:
                     phrase=' AND '.join('"'+t+'"*' for t in tokens)
                     batch('text',('words MATCH ?',),(phrase,),'words CROSS JOIN entry e ON e.id=words.rowid')
-            if ver is not None and not more:
-                self._cache[cache_key]=(collected,more)
-                if len(self._cache)>128:self._cache.popitem(last=False)
         except sqlite3.OperationalError as e:
             if e.sqlite_errorcode!=sqlite3.SQLITE_INTERRUPT and not (
                 panel and (e.sqlite_errorcode&255) in (sqlite3.SQLITE_BUSY,sqlite3.SQLITE_LOCKED)):raise
@@ -918,8 +1022,7 @@ class Feeds:
     def run(self):
         catalog=self.inbox.catalog
         with contextlib.closing(sqlite3.connect(catalog.path.as_uri()+'?mode=ro',uri=True,timeout=.1)) as db:
-            db.execute('PRAGMA cache_size=-8192')
-            db.execute('PRAGMA mmap_size=268435456')
+            db.execute('PRAGMA cache_size=-2048')
             reader=Reader(catalog.tree,db)
             idle=IdlePages()
             while not self.stop.is_set():
@@ -1014,8 +1117,7 @@ class Inbox:
             transition=self.catalog.transition(enabled)
             if enabled and not self.feeds:
                 self.catalog.reader.db.execute('PRAGMA busy_timeout=8')
-                self.catalog.reader.db.execute('PRAGMA cache_size=-16384')
-                self.catalog.reader.db.execute('PRAGMA mmap_size=268435456')
+                self.catalog.reader.db.execute('PRAGMA cache_size=-4096')
                 self.feeds=Feeds(self)
             if not enabled:self.catalog.watch.read(0)
             if transition or time.monotonic()>=sweep:

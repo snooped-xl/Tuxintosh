@@ -870,6 +870,11 @@ bool rvg_android_replace_native_window(void *a_native_window);
 RvgStatus rvg_graphics_device_create(const RvgGraphicsDeviceConfig *config,
                                      RvgGraphicsDevice **device);
 
+// Tuxintosh's headless socket device. The same ownership and safety rules
+// apply. Its 64-bit sparse region must never be exposed as a PCI BAR.
+RvgStatus rvg_graphics_device_create_socket(const RvgGraphicsDeviceConfig *config,
+                                            RvgGraphicsDevice **device);
+
 // The host mapped the pool's piece at `physical_address` that pool_add asked for: the guest's
 // address space has it from now on. RVG_ERR_INVALID_ARGUMENT for a device without a pool, an
 // address the device asked no add at, or one the host said it added already. On any thread, the
@@ -1151,6 +1156,25 @@ void rvg_graphics_device_reset(RvgGraphicsDevice *device);
 // # Safety
 // `device` is a live graphics device handle.
 uint32_t rvg_graphics_device_request_stop(RvgGraphicsDevice *device);
+
+#if defined(__linux__) && !defined(__ANDROID__)
+// Tuxintosh Linux host extension. Copy a completed, pinned BGRA8 IOSurface
+// into an independent 1920 x 1080 allocation, at 7680 bytes per row.
+// Zero returns a new opaque fd to import as dedicated memory, allocation
+// size, buffer offset, and serial stable for this allocation. Nonzero means
+// use the ordinary readback. A call on slot 0..3 returns that slot's prior
+// lease: its reader must have completed. Serialize slot reuse, prevent CPU
+// writes and hold the block through this call. Close or import every fd.
+// Diagnostic reasons for fallback: -1 bad pointers, 1 arguments, 2 device,
+// 3 busy, 4 retired, 5 generation, 6 missing texture, 7 block, 8 external
+// writer, 9 format, 10 pending writer, 11 fill, 12 allocation, 13 export,
+// 14 unsuccessful or timed-out transfer. All are safe to fall back from.
+int32_t rvg_graphics_device_copy_panel(RvgGraphicsDevice *device, uint32_t iosurface_id,
+                                       uint64_t block_offset, uint64_t generation,
+                                       uint32_t width, uint32_t height, uint32_t slot,
+                                       int32_t *fd, uint64_t *size, uint64_t *offset,
+                                       uint64_t *serial);
+#endif
 
 // What the device's display shows now, read back into `dst`: the guest's scanout, or the
 // IOSurface its display pipe presents, through the display's colour, drawn as the device's

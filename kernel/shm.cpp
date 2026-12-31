@@ -64,7 +64,7 @@ constexpr long kOwnerCheckNs = 100 * 1000 * 1000;
 constexpr uint64_t kLookUs = 4;  // brief spin for short critical sections without starving preempted holders
 
 #ifdef __x86_64__
-// Apfelkern: the TSC. Its rate is only the bound of a short spin, so a round figure will do.
+// Tuxintosh: the TSC. Its rate is only the bound of a short spin, so a round figure will do.
 inline uint64_t ticks() { return __builtin_ia32_rdtsc(); }
 inline uint64_t tick_rate() { return 3000000000ull; }
 #else
@@ -87,7 +87,7 @@ bool thread_alive(uint32_t tid) {
   snprintf(path, sizeof path, "/proc/%u/stat", tid);
   int fd = open(path, O_RDONLY | O_CLOEXEC);
   if (fd < 0) return errno != ENOENT && errno != ESRCH;  // cannot tell: assume it runs
-  // Apfelkern: a signal or a failed procfs read is not evidence that the
+  // Tuxintosh: a signal or a failed procfs read is not evidence that the
   // owner died. Never steal a live lock. A subsequent timed wait checks
   // again, including ENOENT if the owner disappeared after open().
   ssize_t n = read(fd, buf, sizeof buf - 1);
@@ -123,7 +123,7 @@ void Lock::lock() {
       uint64_t t0 = ticks();
       do {
 #ifdef __x86_64__
-        __builtin_ia32_pause();  // Apfelkern
+        __builtin_ia32_pause();  // Tuxintosh
 #else
         asm volatile("yield");
 #endif

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: restore selected Intel launchd providers without re-running the
+// Tuxintosh: restore selected Intel launchd providers without re-running the
 // installer, adjusting permissions on the root, or touching account state.
 package main
 

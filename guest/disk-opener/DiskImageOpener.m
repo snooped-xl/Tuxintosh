@@ -231,7 +231,7 @@ static BOOL permittedDirectory(NSString *path) {
 - (void)application:(NSApplication *)app openFiles:(NSArray<NSString *> *)paths {
     BOOL ok = YES;
     for (NSString *path in paths) if (![self enqueue:path]) ok = NO;
-    if (!ok) [self notice:@"Check the disk image file and the connection to Apfelkern, then try again." duration:15];
+    if (!ok) [self notice:@"Check the disk image file and the connection to Tuxintosh, then try again." duration:15];
     [app replyToOpenOrPrint:ok ? NSApplicationDelegateReplySuccess : NSApplicationDelegateReplyFailure];
 }
 

@@ -10,6 +10,12 @@ int main() {
     int fd = idroid::loader::open_session_image(path, "original", dual);
     char byte;
     assert(fd >= 0 && read(fd, &byte, 1) == 1 && byte == want);
+    int peer = idroid::loader::open_session_image(path, "original", dual, true);
+    assert(peer >= 0 && (fcntl(peer, F_GETFL) & O_NONBLOCK));
+    struct stat mapped{}, queried{};
+    assert(!fstat(fd, &mapped) && !fstat(peer, &queried));
+    assert(mapped.st_dev == queried.st_dev && mapped.st_ino == queried.st_ino);
+    assert(!close(peer));
     assert(!close(fd));
   };
   check(guest, false, 'A');

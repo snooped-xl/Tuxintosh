@@ -19,7 +19,7 @@
 #include "kevent.h"
 #include "loader.h"
 #include "log.h"
-#include "intel_activation.h"  // Apfelkern: private launchd fileport queues.
+#include "intel_activation.h"  // Tuxintosh: private launchd fileport queues.
 #include "path.h"
 #include "mig.h"
 #include "proc.h"
@@ -125,18 +125,18 @@ FileportTable* fileports() {
 }
 
 Sys fileport_makeport(int fd, uint64_t name_out) {
-  // Apfelkern: keep the actual listening socket, with its open file description.
+  // Tuxintosh: keep the actual listening socket, with its open file description.
   if (!vm::range_in_guest(name_out, 4)) return Sys::fail(d::EFAULT_);
-  if (apfelkern::activation::internal(fd)) return Sys::fail(d::EBADF_);
-  if (uint64_t key = apfelkern::activation::publish(fd)) {
+  if (tuxintosh::activation::internal(fd)) return Sys::fail(d::EBADF_);
+  if (uint64_t key = tuxintosh::activation::publish(fd)) {
     uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
     memcpy(gp<uint8_t>(name_out), &name, 4);
     return Sys::ok();
   }
-  // Apfelkern: an audio service's SyncSocket can cross several processes
+  // Tuxintosh: an audio service's SyncSocket can cross several processes
   // before reaching its renderer. A fileport owns the queued reference.
-  if (apfelkern::channels::eligible(fd)) {
-    uint64_t key = apfelkern::channels::publish(fd);
+  if (tuxintosh::channels::eligible(fd)) {
+    uint64_t key = tuxintosh::channels::publish(fd);
     if (!key) {
       int error = errno;
       logf("ikernel: cannot retain fileport channel, errno %d", error);
@@ -144,7 +144,7 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
     }
     uint32_t name = ipc::kobject_port(mig::Kobj::kFileport, key);
     if (!name || name == UINT32_MAX) {
-      apfelkern::channels::drop(key);
+      tuxintosh::channels::drop(key);
       return Sys::fail(d::ENOMEM_);
     }
     memcpy(gp<uint8_t>(name_out), &name, 4);
@@ -171,9 +171,9 @@ Sys fileport_makeport(int fd, uint64_t name_out) {
 Sys fileport_makefd(uint32_t name) {
   uint64_t idx = 0;
   if (ipc::kobject_of(name, &idx) != mig::Kobj::kFileport) return Sys::fail(d::EINVAL_);
-  // Apfelkern: only the holder of a live fileport can request the copy.
-  if (apfelkern::channels::tagged(idx)) {
-    int fd = apfelkern::channels::copy(idx);
+  // Tuxintosh: only the holder of a live fileport can request the copy.
+  if (tuxintosh::channels::tagged(idx)) {
+    int fd = tuxintosh::channels::copy(idx);
     if (fd < 0) {
       int error = errno;
       logf("ikernel: cannot receive fileport channel, errno %d", error);
@@ -182,9 +182,9 @@ Sys fileport_makefd(uint32_t name) {
     ILOG(kFrames, "ikernel: received fileport channel in guest pid %d", proc::self_pid());
     return Sys::ok(fd);
   }
-  // Apfelkern: a launchd activation fileport.
-  if (idx >= apfelkern::activation::tag) {
-    int fd = apfelkern::activation::copy(idx);
+  // Tuxintosh: a launchd activation fileport.
+  if (idx >= tuxintosh::activation::tag) {
+    int fd = tuxintosh::activation::copy(idx);
     if (fd < 0) return Sys::fail(d::err(errno));
     ILOG(kFrames, "ikernel: activated Unix listener in guest pid %d", proc::self_pid());
     return Sys::ok(fd);
@@ -325,14 +325,14 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      // Apfelkern: an accepted reboot also commits the shutdown if no earlier IOPM write did.
+      // Tuxintosh: an accepted reboot also commits the shutdown if no earlier IOPM write did.
       proc::will_shutdown().store(1, std::memory_order_release);
 #ifdef __x86_64__
-      proc::finish_reboot();  // Apfelkern
+      proc::finish_reboot();  // Tuxintosh
 #endif
       // Said twice: in the file, and in launchd's exit status ('H' or 'R'), which the app
       // reads when the file could not be written whole.
-#ifndef __x86_64__  // Apfelkern: the window reads the exit status. No file beside the root of the user.
+#ifndef __x86_64__  // Tuxintosh: the window reads the exit status. No file beside the root of the user.
       char marker[path::kMax + 32];
       snprintf(marker, sizeof marker, "%s/../ikernel.reboot", path::root());
       const char* word = halt ? "halt\n" : "restart\n";
@@ -353,7 +353,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       uint32_t cmd = static_cast<uint32_t>(a[0]);
       switch (cmd) {
         case 1: {  // GET_PRIORITY_LIST
-          // Apfelkern: with a pid, the entry of that process (memorystatus_priority_entry_t of
+          // Tuxintosh: with a pid, the entry of that process (memorystatus_priority_entry_t of
           // XNU's sys/kern_memorystatus.h: pid, priority, user data, limit, state, 24 bytes).
           // launchd asks for its jobs this way and logs ENOBUFS for an empty answer. No
           // process is ever ended for memory here, so every one has the default band.
@@ -419,7 +419,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       // (cmd, data, length)
       const int32_t cmd = static_cast<int32_t>(a[0]);
       const uint32_t len = static_cast<uint32_t>(a[2]);
-      // Apfelkern: audit sessions exist, but no BSM trail is attached.
+      // Tuxintosh: audit sessions exist, but no BSM trail is attached.
       // Both condition queries must fill the caller's integer. Preserve the
       // existing read-only query policy. Never claim a record was committed.
       if (cmd == 37 /*A_GETCOND*/ || cmd == 20 /*A_OLDGETCOND*/) {
@@ -687,7 +687,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_thread_selfusage:
 #ifdef __x86_64__
     {
-      // Apfelkern: the processor time of the calling thread, in the units of
+      // Tuxintosh: the processor time of the calling thread, in the units of
       // mach_absolute_time (nanoseconds on x86_64). clock_gettime of libsystem with
       // CLOCK_THREAD_CPUTIME_ID takes the value 0 as an error, and Chromium stops the
       // process then. A guest thread is a host thread, so the host has the number.
@@ -728,7 +728,7 @@ bool misc_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_setrlimit:
       *out = Sys::ok();
       return true;
-#ifndef __x86_64__  // Apfelkern: the Intel guest uses guest_sigpending.
+#ifndef __x86_64__  // Tuxintosh: the Intel guest uses guest_sigpending.
     case B_sigpending:
       if (a[0]) memset(gp<uint8_t>(a[0]), 0, 4);
       *out = Sys::ok();

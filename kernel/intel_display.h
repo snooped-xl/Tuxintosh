@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: the Intel display services. Included by iokit.cpp inside its private
+// Tuxintosh: the Intel display services. Included by iokit.cpp inside its private
 // namespace, next to the registry helpers. Layouts from the Reims GPU driver
 // (guest/kext/src/RgfxDeviceControl.cpp, RgfxAgdcDisplays.hpp, ReimsGraphics.cpp
 // and RgfxAccelerator.cpp, revision 35ae0d81) and IOGraphicsTypes.h (WSAA).
@@ -62,14 +62,14 @@ Value boolean(bool b) {
 // IOAccelIndex per display. Keep display0 under each independent framebuffer.
 void attach_right(uint64_t last_id) {
   const int fb = display.framebuffer;
-  if (last_id > UINT64_MAX - 3 || display.edid.size() != 128) return;
+  if (last_id > UINT64_MAX - 3 || (display.edid.size() != 128 && display.edid.size() != 256)) return;
   int connection = -1, screen = -1;
   for (int c : g_nodes[fb].children) {
     if (!conforms(g_nodes[c], "IODisplayConnect")) continue;
     for (int d : g_nodes[c].children) {
       if (!conforms(g_nodes[d], "IODisplay")) continue;
       const Value* edid = g_nodes[d].props.get("IODisplayEDID");
-      if (!edid || edid->t != Value::kData || edid->s.size() != 128) continue;
+      if (!edid || edid->t != Value::kData || edid->s.size() != display.edid.size()) continue;
       connection = c;
       screen = d;
       break;
@@ -112,7 +112,7 @@ void attach_right(uint64_t last_id) {
           value.s.replace(start, needle.size(), "/" + name + "/");
       }
       if ((key != "IODisplayEDID" && key != "IODisplayEDIDOriginal") ||
-          value.t != Value::kData || value.s.size() != 128) continue;
+          value.t != Value::kData || value.s.size() != display.edid.size()) continue;
       auto* data = reinterpret_cast<uint8_t*>(value.s.data());
       for (unsigned b = 0; b < 4; ++b) data[12 + b] = static_cast<uint8_t>(serial >> (8 * b));
       uint8_t sum = 0;
@@ -173,16 +173,16 @@ void attach() {
   device_id.t = Value::kData;
   device_id.s.assign(reinterpret_cast<const char*>(&kDevice), sizeof(kDevice));
   set_prop(g_nodes[card].props, "device-id", std::move(device_id));
-  // Apfelkern: System Information uses the PCI model (NUL-terminated data)
+  // Tuxintosh: System Information uses the PCI model (NUL-terminated data)
   // and VRAM,totalMB (OSNumber), as in Reims RgfxAccelerator::start. Its
   // display lookup also keys the PCI providers by AAPL,address. Use this
   // virtual card's unique registry ID, never a host pointer or a real BAR.
   uint32_t vram_mib = 0;
   const std::string model = gpu::display_model(vram_mib);
-  if (apfelkern::pc::discrete_mib && model == apfelkern::pc::discrete_name)
-    vram_mib = apfelkern::pc::discrete_mib;
+  if (tuxintosh::pc::discrete_mib && model == tuxintosh::pc::discrete_name)
+    vram_mib = tuxintosh::pc::discrete_mib;
   Value& pci = g_nodes[card].props;
-  // Apfelkern: the Intel display reporter enumerates both a PCI display
+  // Tuxintosh: the Intel display reporter enumerates both a PCI display
   // class and a device-tree display type independently. This PCI function
   // already has class 0x03. Avoid advertising it a second time as a DT GPU.
   const Value* code = pci.get("class-code");

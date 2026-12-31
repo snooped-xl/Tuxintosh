@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: launchd's activated Unix listeners are shared as Mach fileports.
+// Tuxintosh: launchd's activated Unix listeners are shared as Mach fileports.
 // On Linux a child may not be allowed to duplicate its parent's socket with
 // pidfd_getfd. Use inherited unnamed queues instead, with one immutable slot
 // per distinct listener. Based on the shared-queue approach in tiann/iDroid
@@ -16,7 +16,7 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-namespace apfelkern::activation {
+namespace tuxintosh::activation {
 constexpr unsigned count = 16;
 constexpr uint64_t tag = 0x4000000000000000ULL;
 struct Slot {
@@ -114,4 +114,4 @@ inline int copy(uint64_t key) {
   errno = EBADF;
   return -1;
 }
-}  // namespace apfelkern::activation
+}  // namespace tuxintosh::activation

@@ -340,12 +340,7 @@ pub const MAX_DOORBELL_ROUTES: u32 = 128;
 /// window ends at 0xE000_0000 (the ECAM area follows), so a 1 GiB BAR needs the window to start
 /// at or below 0x4000_0000: the host caps the guest's RAM below 4 GiB at 1 GiB (QEMU's
 /// `-machine max-ram-below-4g=1G`). With q35's default of 2 GiB there the BAR gets no address.
-/// 16 GiB for Linux/ikernel hosts (which map the region as a sparse memfd with MADV_REMOVE hole
-/// punching, matching kernel/gpu.cpp's 16 GiB limit): untouched pages consume 0 physical RAM,
-/// while heavy Metal games that burst-allocate hundreds of multi-MiB staging buffers before
-/// retiring a loading command buffer (e.g. Roblox Driving Empire's 10 MiB Terrain TextureArray
-/// uploads) never exhaust the region and fail newBufferWithLength: with nil.
-pub const REGION_SIZE: u64 = 16 << 30;
+pub const REGION_SIZE: u64 = 1 << 30;
 
 // BAR 5's bytes are named right past BAR 2's (`RGFX_FEATURE_EXT_DISPLAY_CONNECT`).
 const _: () = assert!(RGFX_SCANOUTS_OFFSET == REGION_SIZE);

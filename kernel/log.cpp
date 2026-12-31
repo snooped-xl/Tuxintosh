@@ -22,7 +22,7 @@ char g_log_only[256];
 namespace {
 uint32_t g_full = 0;
 
-// Apfelkern: restrict the trace to the audio services and known playback probes.
+// Tuxintosh: restrict the trace to the audio services and known playback probes.
 // Reserve a separate allowance for failures and possible broken aliases, even
 // after normal traffic has used up the budget for this program.
 const char* g_audio_role = nullptr;
@@ -34,7 +34,7 @@ const char* audio_role_for(const char* base) {
   if (!strcmp(base, "com.apple.audio.Core-Audio-Driver-Service.helper")) return "helper";
   if (!strcmp(base, "audiomxd")) return "mixer";
   if (!strcmp(base, "afplay")) return "afplay";
-  if (!strcmp(base, "probe") || !strcmp(base, "audio-probe") || !strcmp(base, "apfelkern-audio-probe"))
+  if (!strcmp(base, "probe") || !strcmp(base, "audio-probe") || !strcmp(base, "tuxintosh-audio-probe"))
     return "probe";
   return nullptr;
 }
@@ -53,7 +53,7 @@ const char* audio_vm_role(bool unusual) {
 }
 
 void log_program(const char* base) {
-  // Apfelkern: reset the per-image log allowance after fork/exec.
+  // Tuxintosh: reset the per-image log allowance after fork/exec.
   if (log_on(Log::kAudioVm)) {
     g_audio_role = audio_role_for(base);
     for (auto& n : g_audio_lines) n.store(0, std::memory_order_relaxed);

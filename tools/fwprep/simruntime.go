@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: the simulator runtime of Xcode. Xcode downloads it as an asset: an encrypted
+// Tuxintosh: the simulator runtime of Xcode. Xcode downloads it as an asset: an encrypted
 // Apple Archive (.aar) that holds a disk image with the runtime. The catalog of the asset
 // (com_apple_MobileAsset_iOSSimulatorRuntime.xml) names the address and the key.
 package main
@@ -96,7 +96,7 @@ func installSimRuntimes(dmg, root string) error {
 		name := filepath.Base(from)
 		fmt.Printf("runtime %s\n", name)
 		final := filepath.Join(dir, name)
-		fresh := filepath.Join(dir, "."+name+".apfelkern-new")
+		fresh := filepath.Join(dir, "."+name+".tuxintosh-new")
 		if err := removeTree(fresh); err != nil {
 			return err
 		}

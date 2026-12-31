@@ -1179,11 +1179,11 @@ pub enum PrecisionNote {
     /// Native device sampling: the module hands a sample, gather, comparison or level query to
     /// the device's own sampler on a device whose sampler is not Metal's (the module requires
     /// `VkProperty::DeviceSampling`). Its filter, footprint, level selection, anisotropy, decode
-    /// and comparison are the device's. So are its level clamp, the sampler descriptor's
-    /// `lodMinClamp` and `lodMaxClamp` as given, which Metal holds on its `1/64` grid
-    /// (`metal::sampler::vk_sampler`), a nearest mip filter's level at a clamp halfway between two
-    /// levels (Metal reads the lower, `ceil(λ + 0.5) - 1`; Vulkan lets the device round either
-    /// way, and lavapipe reads the upper at `lodMinClamp` 1.5), and its reading of a subnormal normalized coordinate, which
+    /// and comparison depend on the device. For ordinary color sampling with a nearest
+    /// mip filter, the translator adjusts the clamp bounds around half levels to match
+    /// Metal's lower-level choice on its 1/64 grid (`metal::sampler::vk_sampler`). This
+    /// does not change unconstrained ties or the other filter and comparison paths.
+    /// A further difference is the reading of a subnormal normalized coordinate, which
     /// Metal's texture unit reads as the zero of its sign before the address mode decides (a
     /// clamp-to-zero axis then reads texel 0 just outside the level, measured on an Apple M3 Max
     /// on `R32Float`).

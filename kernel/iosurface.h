@@ -41,9 +41,9 @@ void reset();
 // In a fork's child: a lock a thread of the parent's held is not held here.
 void reset_after_fork(bool child = true);
 void port_gone(uint32_t id);
-// Apfelkern: release this image's holds on normal exit or remote reaping.
+// Tuxintosh: release this image's holds on normal exit or remote reaping.
 void task_gone(int task, int32_t pid);
-// Apfelkern: call outside the process and IPC locks after a terminal host wait.
+// Tuxintosh: call outside the process and IPC locks after a terminal host wait.
 void after_wait(int32_t pid);
 void task_owner(int task, int32_t pid);
 
@@ -52,6 +52,10 @@ void task_owner(int task, int32_t pid);
 constexpr int32_t kValuesRetry = -1;
 int32_t read_values(uint32_t id, uint32_t* generation, std::vector<uint8_t>& bytes);
 int32_t write_values(uint32_t id, uint32_t* generation, const std::vector<uint8_t>& bytes);
+
+// Create one client reference, released by trap 5 or task teardown. Only
+// IOSurface.framework needs the serialized reply.
+int32_t create(const Props& props, uint32_t& id, std::vector<uint8_t>* result = nullptr);
 
 // A user-client method (io_connect_method on IOSurfaceRoot). props is set for selector 0.
 // Returns an IOReturn; struct_out is resized to the bytes produced.
@@ -74,7 +78,7 @@ void unhold(uint32_t id);
 bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, uint64_t* pages_length);
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
-// Apfelkern: on failure skip the frame and release the scanout hold.
-bool cpu_reads(uint32_t id);
+// Tuxintosh: on failure skip the frame and release the scanout hold.
+bool cpu_reads(uint32_t id, unsigned head = 0);
 
 }  // namespace idroid::iosurface

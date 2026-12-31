@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: macOS audio branch of guest/audio/idroid_audio.c from
+// Tuxintosh: macOS audio branch of guest/audio/idroid_audio.c from
 // tiann/iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6. The HAL supplies
 // interleaved stereo floats. Send its mix to the speaker, never to disk.
 // The input has independent IO and never opens for speaker playback.
@@ -31,11 +31,11 @@ static UInt64 gAnchorHostTime[kDeviceCount];  // guarded by gLock: host time of 
 static UInt64 gPeriods[kDeviceCount];         // guarded by gLock: time stamps given so far
 static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
-static _Atomic(float) gVolume = 0.75f;  // Apfelkern: read without a lock in WriteMix
+static _Atomic(float) gVolume = 0.75f;  // Tuxintosh: read without a lock in WriteMix
 static _Atomic(bool) gMuted = false;
 static UInt32 gBufferFrames[kDeviceCount] = {kDefaultBufferFrames, kDefaultBufferFrames};  // guarded by gLock
 
-// Apfelkern: keep the original float mix all the way to PulseAudio. Converting
+// Tuxintosh: keep the original float mix all the way to PulseAudio. Converting
 // quiet samples to integer PCM here can discard them before the final mix.
 static const AudioStreamBasicDescription kFormat = {
     .mSampleRate = kSampleRate,
@@ -56,7 +56,7 @@ static const AudioStreamBasicDescription kInputFormat = {
     .mChannelsPerFrame = 1, .mBitsPerChannel = 32,
 };
 
-// Apfelkern: local sequenced packets keep each block float-aligned. The HAL
+// Tuxintosh: local sequenced packets keep each block float-aligned. The HAL
 // serializes this device's IO cycles between StartIO and StopIO. No waits,
 // allocation, or logging on the real-time thread.
 enum { kPacketFrames = 480, kDontWait = 0x80 };
@@ -146,7 +146,7 @@ static void read_input(int index, Float32* dst, UInt32 frames) {
   if (frames) memset(dst, 0, frames * sizeof(Float32));
 }
 
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
 // A read-only, synthetic-test diagnostic. Remember only which stages ran
 // in this I/O session, never any samples, filenames, client IDs or levels.
 enum { kMixed = 1, kSent = 2, kDropped = 4, kOutputCalled = 8, kOutputSignal = 16,
@@ -183,7 +183,7 @@ static float clamp_scalar(float s) {
 }
 
 static float scalar_to_db(float s) {
-  // Apfelkern: a quadratic volume curve, with the dB control in sync.
+  // Tuxintosh: a quadratic volume curve, with the dB control in sync.
   s = clamp_scalar(s);
   if (s <= 0.0f) return kMinVolumeDB;
   float db = 40.0f * log10f(s);
@@ -259,7 +259,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioPlugInClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kAudioObjectUnknown);
-        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Apfelkern"));
+        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Tuxintosh"));
         case kAudioObjectPropertyOwnedObjects:
         case kAudioPlugInPropertyDeviceList:
           return put_array(kDevices, count, sizeof(AudioObjectID), inSize, outSize, out);
@@ -282,7 +282,7 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
     case kObjInput:
     case kObjDevice:
       switch (a->mSelector) {
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
         // AudioServerPlugInCustomPropertyInfo, per AudioServerPlugIn.h.
         case 'cust': {
           static const UInt32 info[] = {'apmx', 'cfst', 0};
@@ -293,9 +293,9 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyBaseClass: PUT(AudioClassID, kAudioObjectClassID);
         case kAudioObjectPropertyClass: PUT(AudioClassID, kAudioDeviceClassID);
         case kAudioObjectPropertyOwner: PUT(AudioObjectID, kObjPlugIn);
-        case kAudioObjectPropertyName: PUT(CFStringRef, !input ? CFSTR("Apfelkern Speakers") :
+        case kAudioObjectPropertyName: PUT(CFStringRef, !input ? CFSTR("Tuxintosh Speakers") :
           index==kInput ? CFSTR("Linux Default Input") : CFStringCreateWithCString(NULL,gInfo[index].label,0x08000100));
-        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Apfelkern"));
+        case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Tuxintosh"));
         case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, input ? mic_uid(index) : kDeviceUID);
         case kAudioDevicePropertyModelUID: PUT(CFStringRef, input ? CFSTR("ApfelkernInput") : CFSTR("ApfelkernAudio"));
         case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
@@ -621,7 +621,7 @@ static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device,
   if (i < 0) return kAudioHardwareBadObjectError;
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]++ == 0) {
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
     gMixState = 0;
 #endif
     if (i >= kInput) {
@@ -678,7 +678,7 @@ static OSStatus WillDoIOOperation(AudioServerPlugInDriverRef driver, AudioObject
                                   UInt32 operation, Boolean* outWillDo, Boolean* outWillDoInPlace) {
   *outWillDo = (device == kObjDevice && operation == kAudioServerPlugInIOOperationWriteMix) ||
                (device_index(device)>=kInput && operation == kAudioServerPlugInIOOperationReadInput);
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
   if (device == kObjDevice && (operation == 'pout' || operation == 'pmix')) *outWillDo = true;
 #endif
   *outWillDoInPlace = true;
@@ -701,7 +701,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
       read_input(i,mainBuffer,frames);
     return kAudioHardwareNoError;
   }
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
   // The two canonical-format stages are pass-through. Track a single
   // presence bit per stage and I/O session, never the audio or client.
   if (operation == 'pout' || operation == 'pmix') {
@@ -720,11 +720,11 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (stream != kObjStream) return kAudioHardwareNoError;
   if (gSpeaker < 0) return kAudioHardwareNoError;
   if (gMuted || !mainBuffer || frames == 0) return kAudioHardwareNoError;
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
   if (cycle && (cycle->now.flags & cycle->output.flags & 1))
     mark_stage(cycle->now.sample > cycle->output.sample + frames ? kLate : kOnTime);
 #endif
-  // Apfelkern: adjust this stream only. Leave the host mixer untouched.
+  // Tuxintosh: adjust this stream only. Leave the host mixer untouched.
   float volume = gVolume;
   float gain = volume * volume;
   const Float32* src = (const Float32*)mainBuffer;
@@ -735,7 +735,7 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
     if (chunk > 1024) chunk = 1024;
     size_t samples = (size_t)chunk * kChannels;
     const Float32* in = src + (size_t)done * kChannels;
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
     bool nonzero = false;
 #endif
     for (size_t i = 0; i < samples; ++i) {
@@ -743,13 +743,13 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
       if (s != s || s == 0.0f) s = 0.0f;  // canonicalize NaN and negative zero
       if (s > 1.0f) s = 1.0f;
       else if (s < -1.0f) s = -1.0f;
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
       nonzero |= s != 0.0f;
 #endif
       pcm[i] = s;
     }
     size_t bytes = (size_t)chunk * kBytesPerFrame;
-#ifdef APFELKERN_AUDIO_DIAGNOSTICS
+#ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
     long sent = write(gSpeaker, pcm, bytes);
     UInt32 bits = kMixed | (sent != (long)bytes ? kDropped : nonzero ? kSent : 0);
     mark_stage(bits);
@@ -766,7 +766,7 @@ static OSStatus EndIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID 
   return kAudioHardwareNoError;
 }
 
-// Apfelkern: AudioServerPlugInDriverInterface ABI in CoreAudio callback order.
+// Tuxintosh: AudioServerPlugInDriverInterface ABI in CoreAudio callback order.
 struct DriverVTable {
   void* reserved;
   __typeof__(QueryInterface)* fnQueryInterface;

@@ -14,13 +14,13 @@
 //	fwprep job -root DIR                                      iDroid's own daemons into launchd's
 //	                                                         job cache (launchd.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
-//	fwprep cacheinfo FILE                                     Apfelkern: a shared cache's header
-//	fwprep intel -root DIR PKG                                Apfelkern: a root from the Intel installer package
-//	fwprep metal -root DIR -bundle PATH                       Apfelkern: install the Intel Metal driver
-//	fwprep audio -root DIR -driver PATH                       Apfelkern: install the Intel audio output
-//	fwprep app -root DIR IMAGE.dmg|ARCHIVE.xip                Apfelkern: the applications of a disk image or a .xip archive into the root
+//	fwprep cacheinfo FILE                                     Tuxintosh: a shared cache's header
+//	fwprep intel -root DIR PKG                                Tuxintosh: a root from the Intel installer package
+//	fwprep metal -root DIR -bundle PATH [-skip-gva]           Tuxintosh: install the Intel Metal driver
+//	fwprep audio -root DIR -driver PATH                       Tuxintosh: install the Intel audio output
+//	fwprep app -root DIR IMAGE.dmg|ARCHIVE.xip                Tuxintosh: the applications of a disk image or a .xip archive into the root
 //
-// Apfelkern: install and cache take -arch x86_64 for the x86_64 cache (x86_64.go).
+// Tuxintosh: install and cache take -arch x86_64 for the x86_64 cache (x86_64.go).
 //
 // Progress goes to stdout, one line at a time, for the app to show:
 //
@@ -57,31 +57,31 @@ func main() {
 		err = decryptCmd(os.Args[2:])
 	case "job":
 		err = jobCmd(os.Args[2:])
-	case "cacheinfo": // Apfelkern
+	case "cacheinfo": // Tuxintosh
 		err = cacheInfoCmd(os.Args[2:])
-	case "wallpaper": // Apfelkern: set a built-in picture in a stopped Intel system
+	case "wallpaper": // Tuxintosh: set a built-in picture in a stopped Intel system
 		err = stillPictureCmd(os.Args[2:])
-	case "metal": // Apfelkern: install the Metal driver in a stopped Intel system
+	case "metal": // Tuxintosh: install the Metal driver in a stopped Intel system
 		err = metalCmd(os.Args[2:])
-	case "audio": // Apfelkern: install or remove the output driver in a stopped Intel system
+	case "audio": // Tuxintosh: install or remove the output driver in a stopped Intel system
 		err = intelAudioCmd(os.Args[2:])
-	case "host-name": // Apfelkern: personalize a stopped Intel system
+	case "host-name": // Tuxintosh: personalize a stopped Intel system
 		err = hostNameCmd(os.Args[2:])
-	case "host-session": // Apfelkern: update only an existing Intel login helper
+	case "host-session": // Tuxintosh: update only an existing Intel login helper
 		err = hostSessionCmd(os.Args[2:])
-	case "intel-cloud-jobs": // Apfelkern: restore only the Intel iCloud service definitions
+	case "intel-cloud-jobs": // Tuxintosh: restore only the Intel iCloud service definitions
 		err = cloudJobsCmd(os.Args[2:])
-	case "intel": // Apfelkern
+	case "intel": // Tuxintosh
 		err = intelCmd(os.Args[2:])
-	case "simruntime": // Apfelkern
+	case "simruntime": // Tuxintosh
 		err = simruntimeCmd(os.Args[2:])
-	case "host-volumes": // Apfelkern: update the helpers in a stopped Intel system
+	case "host-volumes": // Tuxintosh: update the helpers in a stopped Intel system
 		err = hostVolumesCmd(os.Args[2:])
-	case "serve-dmg": // Apfelkern: read-only user-space disk images on Linux
+	case "serve-dmg": // Tuxintosh: read-only user-space disk images on Linux
 		err = serveDiskCmd(os.Args[2:])
-	case "open-dmg": // Apfelkern: isolated Finder staging
+	case "open-dmg": // Tuxintosh: isolated Finder staging
 		err = openDiskCmd(os.Args[2:])
-	case "app": // Apfelkern
+	case "app": // Tuxintosh
 		err = appCmd(os.Args[2:])
 	default:
 		usage()
@@ -96,7 +96,7 @@ func main() {
 func usage() {
 	fmt.Fprintln(os.Stderr, `usage: fwprep install -firmware DIR -root DIR -ikernel PATH [-device MODEL] [-arch x86_64]
        fwprep wallpaper -root DIR -picture NAME.heic
-       fwprep metal -root DIR -bundle PATH
+       fwprep metal -root DIR -bundle PATH [-skip-gva]
        fwprep audio -root DIR (-driver PATH | -remove)
        fwprep host-name -root DIR -name NAME
        fwprep host-session -root DIR -session PATH

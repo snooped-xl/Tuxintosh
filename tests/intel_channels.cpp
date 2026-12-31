@@ -18,7 +18,7 @@
 #include <thread>
 #include <unistd.h>
 
-namespace ch = apfelkern::channels;
+namespace ch = tuxintosh::channels;
 
 namespace {
 

@@ -43,9 +43,8 @@ pub(crate) const SPAN_ALIGN: u64 = 256;
 pub(crate) const REGION_LEN: u64 = 16 << 20;
 
 /// The staging regions a device holds at most: the first, and the further ones copies that find
-/// no room take, [`REGION_LEN`] bytes each, 128 MiB in all (prevents staging stalls and repeat
-/// vkAllocateMemory churn during large 3D game asset loads).
-pub(crate) const REGIONS: usize = 8;
+/// no room take, [`REGION_LEN`] bytes each, 64 MiB in all.
+pub(crate) const REGIONS: usize = 4;
 
 /// The longest band of a copy ([`bands`]): a quarter of a region, so two bands the GPU copies
 /// and two the host writes meanwhile fit one together.

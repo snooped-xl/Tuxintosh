@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: the processor number of the nano allocator, with no trap.
+// Tuxintosh: the processor number of the nano allocator, with no trap.
 #include "sidt.h"
 
 #include <cpuid.h>
@@ -10,7 +10,7 @@
 
 #include "vm.h"
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 
 template <typename T>
@@ -53,7 +53,7 @@ bool read_follows(const uint8_t* op, size_t len, const uint8_t* end, const uint8
 // Some sites index an array of that size with the number and no range test.
 bool rdpid_usable() {
   static const bool usable = [] {
-    if (getenv("APFELKERN_NO_RDPID")) return false;
+    if (getenv("TUXINTOSH_NO_RDPID")) return false;
     unsigned a, b, c, d;
     if (!__get_cpuid_count(7, 0, &a, &b, &c, &d) || !(c & (1u << 22))) return false;
     long ncpu = sysconf(_SC_NPROCESSORS_CONF);
@@ -132,7 +132,7 @@ size_t rdpid_form(const uint8_t* b, size_t len, const uint8_t* limit, uint8_t* c
 }  // namespace
 
 size_t rewrite_sidt(uint64_t image) {
-  if (getenv("APFELKERN_NO_SIDT_REWRITE")) return 0;
+  if (getenv("TUXINTOSH_NO_SIDT_REWRITE")) return 0;
   uint32_t mh[8];
   memcpy(mh, reinterpret_cast<const void*>(image), sizeof mh);
   if (mh[0] != 0xFEEDFACF || mh[5] > (1u << 20)) return 0;
@@ -176,4 +176,4 @@ size_t rewrite_sidt(uint64_t image) {
   return sites;
 }
 
-}  // namespace apfelkern
+}  // namespace tuxintosh

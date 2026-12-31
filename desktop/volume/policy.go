@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"unicode/utf8"
 
@@ -20,16 +21,22 @@ type volume struct {
 	excluded     []string
 	root, state  int
 	events       *notifier
+	// Immutable component spelling only. No path, inode, link or access
+	// decisions are reused across requests.
+	componentParent atomic.Pointer[string]
 }
 
 func within(p, base string) bool {
-	return base == "/" || p == base || strings.HasPrefix(p, base+"/")
+	return base == "/" || p == base ||
+		(len(p) > len(base) && p[len(base)] == '/' && strings.HasPrefix(p, base))
 }
 func validPath(p string) bool {
 	return strings.HasPrefix(p, "/") && len(p) < 4096 && utf8.ValidString(p) && path.Clean(p) == p && !strings.ContainsAny(p, "\x00\r\n")
 }
 func validName(name string) bool {
-	return name != "" && name != "." && name != ".." && !strings.Contains(name, "/") && validPath("/"+name)
+	// A single component needs no path cleaning. Reserve a byte for "/".
+	return name != "" && name != "." && name != ".." && len(name) < 4095 &&
+		utf8.ValidString(name) && !strings.ContainsAny(name, "/\x00\r\n")
 }
 
 var maskedRoots = []string{
@@ -67,11 +74,18 @@ var privateNames = func() map[string]bool {
 }()
 
 func blockedName(s string) bool {
-	if privateNames[s] || strings.HasPrefix(s, ".env.") || strings.HasPrefix(s, ".wine") ||
+	if privateNames[s] {
+		return true
+	}
+	// The shortest remaining matches are "auth" and four-byte suffixes.
+	if len(s) < 4 {
+		return false
+	}
+	if strings.HasPrefix(s, ".env.") || strings.HasPrefix(s, ".wine") ||
 		strings.HasPrefix(s, ".steam") || strings.HasPrefix(s, ".trash-") || strings.HasPrefix(s, ".go-fuse") {
 		return true
 	}
-	for _, token := range strings.FieldsFunc(s, func(c rune) bool { return c == '.' || c == '_' || c == '-' || c == ' ' }) {
+	for token := range strings.FieldsFuncSeq(s, func(c rune) bool { return c == '.' || c == '_' || c == '-' || c == ' ' }) {
 		switch token {
 		case "password", "passwords", "passwd", "passphrase", "passphrases", "token", "tokens", "credential", "credentials", "secret", "secrets", "apikey", "apikeys", "oauth", "auth", "cookies":
 			return true
@@ -82,53 +96,85 @@ func blockedName(s string) bool {
 			return true
 		}
 	}
-	for _, suffix := range []string{".p12", ".pfx", ".key", ".kdb", ".keystore", ".jks", ".secret", ".wallet", ".env", ".vdf", ".gpg", ".pgp", ".pem", ".kdbx", ".keyring", ".ovpn", ".save", ".sav", ".srm", ".dxvk-cache"} {
-		if strings.HasSuffix(s, suffix) {
-			return true
-		}
+	switch path.Ext(s) {
+	case ".p12", ".pfx", ".key", ".kdb", ".keystore", ".jks", ".secret", ".wallet", ".env", ".vdf", ".gpg", ".pgp", ".pem", ".kdbx", ".keyring", ".ovpn", ".save", ".sav", ".srm", ".dxvk-cache":
+		return true
 	}
 	return false
 }
 
-func (v *volume) allowed(p string) bool {
+// Check rules that depend on the complete path, even when the parent
+// already passed. The returned folded path still needs component checks.
+func (v *volume) checkPath(p string) (string, bool) {
 	if !validPath(p) {
-		return false
+		return "", false
 	}
+	return v.checkCanonicalPath(p)
+}
+
+func (v *volume) checkCanonicalPath(p string) (string, bool) {
 	if p == "/" {
-		return true
+		return "/", true
 	}
 	if within(p, "/home") && p != "/home" && !within(p, v.home) {
-		return false
+		return "", false
 	}
 	for _, x := range v.excluded {
 		if within(p, x) {
-			return false
+			return "", false
 		}
 	}
 	folded := strings.ToLower(p)
 	for _, x := range maskedRoots {
 		if within(folded, x) {
-			return false
+			return "", false
 		}
 	}
-	for _, name := range strings.Split(folded[1:], "/") {
-		if blockedName(name) {
-			return false
-		}
+	return folded, true
+}
+
+func (v *volume) allowed(p string) bool {
+	folded, ok := v.checkPath(p)
+	if !ok || folded == "/" {
+		return ok
 	}
-	return true
+	// Adjacent lookups usually share their parent. Avoid re-tokenizing
+	// its components after checkPath has revalidated the complete path.
+	// Only the pure blockedName result for identical folded bytes is
+	// reusable. A different parent or a concurrent replacement is a miss.
+	last := strings.LastIndexByte(folded, '/')
+	if last == 0 {
+		return !blockedName(folded[1:])
+	}
+	if cached := v.componentParent.Load(); cached == nil || *cached != folded[:last] {
+		for part := range strings.SplitSeq(folded[1:last], "/") {
+			if blockedName(part) {
+				return false
+			}
+		}
+		parent := strings.Clone(folded[:last])
+		v.componentParent.Store(&parent)
+	}
+	return !blockedName(folded[last+1:])
 }
 
 func (v *volume) mutable(p string) bool {
+	return v.mutationError(p) == nil
+}
+
+func (v *volume) mutationError(p string) error {
+	if !v.allowed(p) {
+		return syscall.ENOENT
+	}
 	if p == "/" || p == "/.Trashes" || within(v.home, p) {
-		return false
+		return syscall.EPERM
 	}
 	for _, x := range v.excluded {
 		if within(x, p) {
-			return false
+			return syscall.EPERM
 		}
 	}
-	return v.allowed(p)
+	return nil
 }
 
 func openVolume(source, home string, exclusions []string) (*volume, error) {
@@ -193,41 +239,58 @@ func (p *pinned) reopen(flags int) (int, error) {
 const resolveFlags = unix.RESOLVE_BENEATH | unix.RESOLVE_NO_SYMLINKS | unix.RESOLVE_NO_MAGICLINKS | unix.RESOLVE_NO_XDEV
 
 func pinAt(root int, name string) (*pinned, error) {
-	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: resolveFlags})
-	if err != nil {
+	o := &pinned{}
+	if err := o.pinAt(root, name); err != nil {
 		return nil, err
 	}
-	o := &pinned{fd: fd}
+	return o, nil
+}
+
+// Share the exact pin policy with callers that only need stack storage.
+// The receiver must be fresh. On success the caller owns the descriptor.
+func (o *pinned) pinAt(root int, name string) error {
+	fd, err := unix.Openat2(root, name, &unix.OpenHow{Flags: unix.O_PATH | unix.O_NOFOLLOW | unix.O_CLOEXEC, Resolve: resolveFlags})
+	if err != nil {
+		return err
+	}
+	o.fd = fd
 	if err = syscall.Fstat(fd, &o.st); err != nil {
 		o.close()
-		return nil, err
+		return err
 	}
 	switch o.kind() {
 	case unix.S_IFDIR, unix.S_IFREG, unix.S_IFLNK:
-		return o, nil
+		return nil
 	}
 	o.close()
-	return nil, syscall.ENOENT
+	return syscall.ENOENT
 }
 
 func (v *volume) pin(p string) (*pinned, error) {
+	o := &pinned{}
+	if err := v.pinInto(p, o); err != nil {
+		return nil, err
+	}
+	return o, nil
+}
+
+func (v *volume) pinInto(p string, o *pinned) error {
 	if !v.allowed(p) {
-		return nil, syscall.ENOENT
+		return syscall.ENOENT
 	}
 	base, name, err := v.location(p)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	o, err := pinAt(base, name)
-	if err != nil {
-		return nil, err
+	if err := o.pinAt(base, name); err != nil {
+		return err
 	}
 	// A second hard link could otherwise give a restricted file a public name.
 	if o.restrictedLink(p, v.home) {
 		o.close()
-		return nil, syscall.ENOENT
+		return syscall.ENOENT
 	}
-	return o, nil
+	return nil
 }
 
 // Follow only policy-checked, pinned links. Never let the kernel follow a

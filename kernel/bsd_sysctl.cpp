@@ -3,14 +3,14 @@
 // sysctl: the values an iPhone 14 (iPhone14,7, D27AP, A15) on iOS 27.2.1 (24B156) reports,
 // with host counts for CPUs and memory, and the device and system of the root (identity.h).
 #ifdef __x86_64__
-#include "pc_hardware.h"  // Apfelkern
-#include "about_table.h"  // Apfelkern
+#include "pc_hardware.h"  // Tuxintosh
+#include "about_table.h"  // Tuxintosh
 #endif
 #include <sys/sysinfo.h>
 #ifdef __x86_64__
 #include <sys/stat.h>
-#include "halt_protocol.h"  // Apfelkern
-#include "path.h"  // Apfelkern: private shutdown request in this boot's scratch directory
+#include "halt_protocol.h"  // Tuxintosh
+#include "path.h"  // Tuxintosh: private shutdown request in this boot's scratch directory
 #endif
 #include <sys/uio.h>
 #include <unistd.h>
@@ -27,7 +27,7 @@
 #include "proc.h"
 #include "trap.h"
 #include "vm.h"
-#include "will_shutdown.h"  // Apfelkern
+#include "will_shutdown.h"  // Tuxintosh
 
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
@@ -56,10 +56,10 @@ struct Entry {
 };
 
 int ncpu() { return static_cast<int>(sysconf(_SC_NPROCESSORS_CONF)); }
-// Apfelkern: CPU packages expose a pair of physical and logical counts.
+// Tuxintosh: CPU packages expose a pair of physical and logical counts.
 int physical() {
 #ifdef __x86_64__
-  return apfelkern::pc::physical(ncpu());
+  return tuxintosh::pc::physical(ncpu());
 #else
   return ncpu();
 #endif
@@ -69,7 +69,7 @@ int64_t memsize() {
   sysinfo(&si);
   const uint64_t total = static_cast<uint64_t>(si.totalram) * si.mem_unit;
 #ifdef __x86_64__
-  return apfelkern::pc::memory(total);  // Apfelkern: installed DIMMs
+  return tuxintosh::pc::memory(total);  // Tuxintosh: installed DIMMs
 #else
   return total;
 #endif
@@ -83,11 +83,11 @@ struct timeval32x { int64_t sec; int32_t usec; int32_t pad; };
 timeval32x g_boottime;
 const timeval32x kZeroTimeval{};
 
-// Apfelkern: the answers that name the Apple silicon Mac of iDroid are for a root with no
+// Tuxintosh: the answers that name the Apple silicon Mac of iDroid are for a root with no
 // identity of its own kernel. The root from the Intel installer has one (kern_version).
 bool kArmMac() { return loader::is_macos() && !identity::get().kern_version_set; }
 
-// Apfelkern: share the same typed entry for named and numeric requests.
+// Tuxintosh: share the same typed entry for named and numeric requests.
 Value will_shutdown_value() { return i32(proc::will_shutdown().load(std::memory_order_acquire)); }
 
 const Entry kEntries[] = {
@@ -118,7 +118,7 @@ const Entry kEntries[] = {
     // ("chip boot failure"), exits, and launchd starts it again, for as long as the system runs, with
     // securityd, runningboardd and its clients busy each time. In a virtual machine it stays, idle.
     {"kern.hv_vmm_present", {0}, [] { return i32(identity::ios() && strcmp(g_exe_path, "/usr/sbin/bluetoothd") == 0); }},
-    {"kern.willshutdown", {0}, will_shutdown_value},  // Apfelkern
+    {"kern.willshutdown", {0}, will_shutdown_value},  // Tuxintosh
     {"kern.development", {0}, [] { return i32(0); }},
     {"kern.num_tasks", {0}, [] { return i32(4096); }},
     {"kern.num_threads", {0}, [] { return i32(20480); }},
@@ -155,7 +155,7 @@ const Entry kEntries[] = {
     {"kern.bootobjectspath", {0}, [] { return str(""); }},
     {"kern.memorystatus_level", {0}, [] { return i32(proc::memorystatus_level()); }},
 #ifdef __x86_64__
-    // Apfelkern: what x86_64 code is told. The values 7 (CPU_TYPE_X86) and 3 (the "all"
+    // Tuxintosh: what x86_64 code is told. The values 7 (CPU_TYPE_X86) and 3 (the "all"
     // subtype) are those of the public mach/machine.h; that a translated process on an
     // Apple Silicon Mac gets the same answers is an assumption until an ABI test on a Mac
     // records them (PLAN.md, phase 4).
@@ -168,7 +168,7 @@ const Entry kEntries[] = {
     {"hw.byteorder", {6, 4}, [] { return i32(1234); }},
     {"hw.physmem", {6, 5}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
     {"hw.usermem", {6, 6}, [] { return i32(memsize() > 0x7fffffff ? 0x7fffffff : memsize()); }},
-    {"hw.pagesize", {6, 7}, [] { return i64(vm::kPage); }},  // Apfelkern: the guest page, 4 KiB on x86_64 (iDroid: 16384)
+    {"hw.pagesize", {6, 7}, [] { return i64(vm::kPage); }},  // Tuxintosh: the guest page, 4 KiB on x86_64 (iDroid: 16384)
     {"hw.memsize", {6, 24}, [] { return i64(memsize()); }},
     {"hw.availcpu", {6, 25}, [] { return i32(ncpu()); }},
     {"hw.activecpu", {0}, [] { return i32(ncpu()); }},
@@ -177,19 +177,19 @@ const Entry kEntries[] = {
     {"hw.logicalcpu", {0}, [] { return i32(ncpu()); }},
     {"hw.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
 #ifdef __x86_64__
-    // Apfelkern: Darwin HW_CPU_FREQ is selector 15. Named clocks use Hz.
-    {"hw.cpufrequency", {6, 15}, [] { return i64(apfelkern::pc::base_hz); }},
+    // Tuxintosh: Darwin HW_CPU_FREQ is selector 15. Named clocks use Hz.
+    {"hw.cpufrequency", {6, 15}, [] { return i64(tuxintosh::pc::base_hz); }},
     {"hw.cpufrequency_max", {0}, [] {
-      // Apfelkern: Intel About prefers boost over base, then saturates the
+      // Tuxintosh: Intel About prefers boost over base, then saturates the
       // result at 32 bits. Leave the optional boost out of that formatter
       // when only the base clock is representable. Other clients use u64.
-      using namespace apfelkern::pc;
+      using namespace tuxintosh::pc;
       if (max_hz > UINT32_MAX && base_hz && base_hz <= UINT32_MAX &&
-          !strcmp(g_exe_path, apfelkern::about::program)) return i64(0);
+          !strcmp(g_exe_path, tuxintosh::about::program)) return i64(0);
       return i64(max_hz);
     }},
-    {"machdep.cpu.brand_string", {0}, [] { return str(apfelkern::pc::brand); }},
-    {"machdep.cpu.vendor", {0}, [] { return str(apfelkern::pc::vendor); }},
+    {"machdep.cpu.brand_string", {0}, [] { return str(tuxintosh::pc::brand); }},
+    {"machdep.cpu.vendor", {0}, [] { return str(tuxintosh::pc::vendor); }},
     {"machdep.cpu.core_count", {0}, [] { return i32(physical()); }},
     {"machdep.cpu.thread_count", {0}, [] { return i32(ncpu()); }},
     {"hw.packages", {0}, [] { return i32(1); }},
@@ -203,7 +203,7 @@ const Entry kEntries[] = {
     {"hw.cpufamily", {0}, [] { return i32(static_cast<int32_t>(loader::is_macos() ? 0x1b588bb3u : 0xda33d83du)); }},
     {"hw.cpusubfamily", {0}, [] { return i32(2); }},
 #ifdef __x86_64__
-    {"hw.cachelinesize", {0}, [] { return i64(64); }},  // Apfelkern: commpage + 0x026
+    {"hw.cachelinesize", {0}, [] { return i64(64); }},  // Tuxintosh: commpage + 0x026
 #else
     {"hw.cachelinesize", {0}, [] { return i64(128); }},
 #endif
@@ -211,7 +211,7 @@ const Entry kEntries[] = {
     {"hw.l1dcachesize", {0}, [] { return i64(65536); }},
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
-    {"hw.pagesize32", {0}, [] { return i64(vm::kPage); }},  // Apfelkern: the guest page, 4 KiB on x86_64 (iDroid: 16384)
+    {"hw.pagesize32", {0}, [] { return i64(vm::kPage); }},  // Tuxintosh: the guest page, 4 KiB on x86_64 (iDroid: 16384)
     {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
     {"hw.product", {0}, [] { return str(kArmMac() ? "MacBookAir10,1" : identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
@@ -220,7 +220,7 @@ const Entry kEntries[] = {
     {"hw.perflevel0.physicalcpu_max", {0}, [] { return i32(physical()); }},
     {"hw.perflevel0.logicalcpu_max", {0}, [] { return i32(ncpu()); }},
 #ifdef __x86_64__
-    // Apfelkern: XNU derives these answers from _COMM_PAGE_CPU_CAPABILITIES64.
+    // Tuxintosh: XNU derives these answers from _COMM_PAGE_CPU_CAPABILITIES64.
     // Match the exact guest capabilities used by the optimized system libraries.
     {"hw.optional.mmx", {0}, [] { return i32(commpage::cpu_has(0x1ull)); }},
     {"hw.optional.sse", {0}, [] { return i32(commpage::cpu_has(0x2ull)); }},
@@ -266,7 +266,7 @@ const Entry kEntries[] = {
 #endif
     {"vm.memory_pressure", {0}, [] { return i32(proc::memorystatus_level() < 25 ? 1 : 0); }},
     {"kern.memorystatus_vm_pressure_level", {0}, [] {
-      // Apfelkern: pressure level and the notification must agree.
+      // Tuxintosh: pressure level and the notification must agree.
       return i32(proc::dispatch_pressure_level());
     }},
     {"vm.swapusage", {2, 5}, [] {
@@ -322,7 +322,7 @@ const Entry* by_oid(const int* oid, unsigned n) {
   return nullptr;
 }
 
-// Apfelkern: validated I/O for both paths, including requests that read and write together.
+// Tuxintosh: validated I/O for both paths, including requests that read and write together.
 Sys will_shutdown_request(const uint64_t* a) {
   return will_shutdown_ctl(proc::will_shutdown(), proc::cred().euid, a[2], a[3], a[4], a[5]);
 }
@@ -373,40 +373,18 @@ constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
 
 #ifdef __x86_64__
-// Apfelkern: a read-only host request, outside the guest's POSIX shared
+// Tuxintosh: a read-only host request, outside the guest's POSIX shared
 // memory directory. Reserve both forms so g_dyn can never override it.
 constexpr char kHaltName[] = "kern.apfelkern_halt_requested";
 constexpr int32_t kHaltOid = 0x1ffd;
 
-// Apfelkern: fixed-size monitor API. Legacy remains read-only, even on
+// Tuxintosh: fixed-size monitor API. Legacy remains read-only, even on
 // interactive boots. Neither reserved name can fall through to dynamic keys.
 constexpr char kTransitionName[] = "kern.apfelkern_halt_transition";
 constexpr int32_t kTransitionOid = 0x1ffc;
-constexpr char kFrontWatchName[] = "kern.apfelkern_front_watch";
-constexpr int32_t kFrontWatchOid = 0x1ffb;
-
-Sys front_watch_request(const uint64_t* a, bool name_to_oid) {
-  if (!strstr(g_exe_path, "/loginwindow")) return Sys::fail(d::EPERM_);
-  int32_t value = kFrontWatchOid;
-  if (!name_to_oid) {
-    int32_t watch_pid = 0;
-    if (a[4]) {
-      if (a[5] != sizeof watch_pid) return Sys::fail(d::EINVAL_);
-      if (!copy_in(&watch_pid, a[4], sizeof watch_pid)) return Sys::fail(d::EFAULT_);
-    }
-    value = proc::front_exit_watch(watch_pid, watch_pid >= 0 ? 10 : 0);
-  }
-  if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
-  uint64_t cap = 0, size = sizeof value;
-  if (a[2] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
-  if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
-  if (!a[2]) return Sys::ok();
-  if (cap < size) return Sys::fail(d::ENOMEM_);
-  return copy_out(a[2], &value, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
-}
 
 Sys halt_transition(const uint64_t* a, bool name_to_oid) {
-  auto& protocol = apfelkern::halt::protocol;
+  auto& protocol = tuxintosh::halt::protocol;
   const int32_t pid = proc::self_pid(), parent = proc::ppid_of(pid);
   const auto& cred = proc::cred();
   char image[128]{};
@@ -417,9 +395,9 @@ Sys halt_transition(const uint64_t* a, bool name_to_oid) {
     int32_t action = 0;
     if (a[2] || a[3] || !a[4] || a[5] != sizeof action) return Sys::fail(d::EINVAL_);
     if (!copy_in(&action, a[4], sizeof action)) return Sys::fail(d::EFAULT_);
-    if (action < apfelkern::halt::Ready || action > apfelkern::halt::Cancel)
+    if (action < tuxintosh::halt::Ready || action > tuxintosh::halt::Cancel)
       return Sys::fail(d::EINVAL_);
-    if (action == apfelkern::halt::Confirm) proc::app_exit_fence();
+    if (action == tuxintosh::halt::Confirm) proc::app_exit_fence();
     const int result = protocol.step(action);
     if (result >= 0) proc::app_exit_phase(action);
     return result < 0 ? Sys::fail(d::err(-result)) : Sys::ok();
@@ -430,7 +408,7 @@ Sys halt_transition(const uint64_t* a, bool name_to_oid) {
   if (!copy_out(a[3], &size, sizeof size)) return Sys::fail(d::EFAULT_);
   if (!a[2]) return Sys::ok();
   if (cap < size) return Sys::fail(d::ENOMEM_);
-  const int32_t value = name_to_oid ? kTransitionOid : protocol.step(apfelkern::halt::Inspect);
+  const int32_t value = name_to_oid ? kTransitionOid : protocol.step(tuxintosh::halt::Inspect);
   if (value < 0) return Sys::fail(d::err(-value));
   return copy_out(a[2], &value, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
 }
@@ -452,12 +430,12 @@ Sys halt_request(const uint64_t* a, bool name_to_oid) {
   memcpy(file + (suffix - dir), marker, sizeof marker);
   int32_t value = kHaltOid;
   if (!name_to_oid) {
-    // Apfelkern: getppid() keeps the original pid after a session exits.
+    // Tuxintosh: getppid() keeps the original pid after a session exits.
     // Retire an orphaned monitor before a replacement login can request a halt.
     const int32_t parent = proc::ppid_of(proc::self_pid());
     if (parent > 1 && proc::task_of_pid(parent) < 0) return Sys::fail(d::ESRCH_);
     struct stat st{};
-    value = !apfelkern::halt::protocol.interactive() && lstat(file, &st) == 0 &&
+    value = !tuxintosh::halt::protocol.interactive() && lstat(file, &st) == 0 &&
             S_ISREG(st.st_mode) && st.st_uid == getuid();
     if (value) proc::app_exit_phase(5);
   }
@@ -564,7 +542,7 @@ Sys kern_proc_pid(int32_t pid, uint64_t oldp, uint64_t oldlenp) {
 }
 
 #ifdef __x86_64__
-// Apfelkern: KERN_PROC with a list selector (KERN_PROC_ALL 0, KERN_PROC_PGRP 2,
+// Tuxintosh: KERN_PROC with a list selector (KERN_PROC_ALL 0, KERN_PROC_PGRP 2,
 // KERN_PROC_SESSION 3, KERN_PROC_TTY 4, KERN_PROC_UID 5, KERN_PROC_RUID 6): one record for
 // each process, as kern_proc_pid writes it. The ps command reads the process list this way,
 // and Titanium runs "ps -ef" to find the simulator. The selectors 3 and 4 give all
@@ -650,11 +628,9 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     while (nl && nm[nl - 1] == 0) --nl;
 #ifdef __x86_64__
     if (nl == sizeof kTransitionName - 1 && !memcmp(nm, kTransitionName, nl))
-      return halt_transition(a, true);  // Apfelkern
+      return halt_transition(a, true);  // Tuxintosh
     if (nl == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, nl))
-      return halt_request(a, true);  // Apfelkern
-    if (nl == sizeof kFrontWatchName - 1 && !memcmp(nm, kFrontWatchName, nl))
-      return front_watch_request(a, true);  // Apfelkern
+      return halt_request(a, true);  // Tuxintosh
 #endif
     if (nl == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, nl)) {
       if (!a[3]) return a[2] ? Sys::fail(d::EFAULT_) : Sys::ok();
@@ -713,7 +689,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n >= 3 && name[0] == 0 && name[1] == 1) {
-    // Apfelkern: sysctl.name, the name of the OID that follows. The sysctl command prints it.
+    // Tuxintosh: sysctl.name, the name of the OID that follows. The sysctl command prints it.
     const Entry* e = by_oid(name + 2, n - 2);
     if (!e) return Sys::fail(d::ENOENT_);
     uint64_t cap = 0, len = strlen(e->name) + 1;
@@ -726,7 +702,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n >= 3 && name[0] == 0 && name[1] == 4) {
-    // Apfelkern: sysctl.oidfmt, which the sysctl command asks before it prints a value: the
+    // Tuxintosh: sysctl.oidfmt, which the sysctl command asks before it prints a value: the
     // kind of the OID that follows (its access flags and type, as XNU's sys/sysctl.h
     // numbers them) and its format string. Not specific to x86_64.
     const Entry* e = by_oid(name + 2, n - 2);
@@ -740,7 +716,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       case T::kI64: out.kind = kRead | 4; out.fmt[0] = 'Q'; break;     // CTLTYPE_QUAD
       case T::kOpaque: out.kind = kRead | 5; out.fmt[0] = 'S'; break;  // CTLTYPE_OPAQUE
     }
-    if (e->get == will_shutdown_value) out.kind |= 0x40000000u;  // Apfelkern: CTLFLAG_WR
+    if (e->get == will_shutdown_value) out.kind |= 0x40000000u;  // Tuxintosh: CTLFLAG_WR
     uint64_t cap = 0, len = 4 + 2;
     if (a[3] && !copy_in(&cap, a[3], sizeof cap)) return Sys::fail(d::EFAULT_);
     if (a[2]) {
@@ -752,9 +728,8 @@ Sys sysctl(Ctx&, const uint64_t* a) {
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
 #ifdef __x86_64__
-  if (n == 1 && name[0] == kTransitionOid) return halt_transition(a, false);  // Apfelkern
-  if (n == 1 && name[0] == kHaltOid) return halt_request(a, false);  // Apfelkern
-  if (n == 1 && name[0] == kFrontWatchOid) return front_watch_request(a, false);  // Apfelkern
+  if (n == 1 && name[0] == kTransitionOid) return halt_transition(a, false);  // Tuxintosh
+  if (n == 1 && name[0] == kHaltOid) return halt_request(a, false);  // Tuxintosh
 #endif
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
@@ -779,7 +754,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       return kern_proc_pid(name[3], a[2], a[3]);
 #ifdef __x86_64__
     if (n >= 3 && name[0] == 1 && name[1] == 14 && (name[2] == 0 || (name[2] >= 2 && name[2] <= 6)))
-      return kern_proc_list(name[2], n > 3 ? name[3] : 0, n > 3, a[2], a[3]);  // Apfelkern
+      return kern_proc_list(name[2], n > 3 ? name[3] : 0, n > 3, a[2], a[3]);  // Tuxintosh
 #endif
     if (n >= 2 && name[0] == 1 && name[1] == 14) {  // KERN_PROC: no process list yet
       ILOG(kMissing, "sysctl kern.proc %d", n > 2 ? name[2] : -1);
@@ -789,7 +764,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     ILOG(kMissing, "sysctl oid %d.%d (%u)", n > 0 ? name[0] : -1, n > 1 ? name[1] : -1, n);
     return Sys::fail(d::ENOENT_);
   }
-  if (e->get == will_shutdown_value) return will_shutdown_request(a);  // Apfelkern
+  if (e->get == will_shutdown_value) return will_shutdown_request(a);  // Tuxintosh
   if (a[4]) return Sys::ok();  // writes are accepted and ignored
   return read_value(*e, a[2], a[3]);
 }
@@ -800,11 +775,9 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   const char* nm = reinterpret_cast<const char*>(a[0]);
 #ifdef __x86_64__
   if (a[1] == sizeof kTransitionName - 1 && !memcmp(nm, kTransitionName, a[1]))
-    return halt_transition(a, false);  // Apfelkern
+    return halt_transition(a, false);  // Tuxintosh
   if (a[1] == sizeof kHaltName - 1 && !memcmp(nm, kHaltName, a[1]))
-    return halt_request(a, false);  // Apfelkern
-  if (a[1] == sizeof kFrontWatchName - 1 && !memcmp(nm, kFrontWatchName, a[1]))
-    return front_watch_request(a, false);  // Apfelkern
+    return halt_request(a, false);  // Tuxintosh
 #endif
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
@@ -832,7 +805,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
     ILOG(kMissing, "sysctlbyname %.*s", static_cast<int>(a[1]), nm);
     return Sys::fail(d::ENOENT_);
   }
-  if (e->get == will_shutdown_value) return will_shutdown_request(a);  // Apfelkern
+  if (e->get == will_shutdown_value) return will_shutdown_request(a);  // Tuxintosh
   if (a[4]) return Sys::ok();
   return read_value(*e, a[2], a[3]);
 }

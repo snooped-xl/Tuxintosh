@@ -604,6 +604,8 @@ func batteryService(id *ids) *regNode {
 			{"NominalChargeCapacity", vNum(3279)}, {"DesignCapacity", vNum(3279)},
 			{"Voltage", vNum(0)}, {"Amperage", vNum(0)}, {"InstantAmperage", vNum(0)},
 			{"Temperature", vNum(0)}, {"CycleCount", vNum(0)},
+			{"DesignCycleCount9C", vNum(1000)}, {"PermanentFailureStatus", vNum(0)},
+			{"BatteryHealth", vStr("Good")},
 			{"BatteryData", vDict{{"DesignCapacity", vNum(3279)}, {"NominalChargeCapacity", vNum(3279)},
 				{"FullAvailableCapacity", vNum(3279)}, {"AppleRawMaxCapacity", vNum(3279)},
 				{"AppleRawCurrentCapacity", vNum(0)}, {"StateOfCharge", vNum(0)},

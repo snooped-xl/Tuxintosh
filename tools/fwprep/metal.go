@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: install the Intel Metal driver in a stopped macOS root.
+// Tuxintosh: install the Intel Metal driver in a stopped macOS root.
 package main
 
 import (
@@ -27,7 +27,7 @@ type metalFile struct {
 }
 
 // The x86_64 bundle in steelbrain/reims-vgpu, commit 35ae0d81e4ed4563c852cbee201f7913cca32817,
-// guest/prebuilt/RgfxGate.kext/Contents/MacOS/RgfxGate. Only these four files go into the root.
+// guest/prebuilt/RgfxGate.kext/Contents/MacOS/RgfxGate. Only these four files go into the driver bundle.
 var metalFiles = map[string]metalFile{
 	"Contents/Info.plist":                   {886, "573c1f2fca18f70c3311818493247c3a6843cee92554a6ceffce042e476c1a97", 0644},
 	"Contents/MacOS/reims-graphics":         {2359520, "1363fa76add88aeb9d53a2077e5bc05f2d4f57e891a3a823cfe5e2bc48e012d4", 0755},
@@ -38,16 +38,36 @@ var metalFiles = map[string]metalFile{
 var metalDirs = []string{".", "Contents", "Contents/MacOS", "Contents/Resources", "Contents/_CodeSignature"}
 
 func metalCmd(args []string) error {
+	return prepareMetal(args, metalFiles, os.Stderr)
+}
+
+func prepareMetal(args []string, want map[string]metalFile, warnings io.Writer) error {
 	f := flag.NewFlagSet("metal", flag.ContinueOnError)
 	root := f.String("root", "", "stopped Intel system")
 	bundle := f.String("bundle", "", "directory of the x86_64 reims-graphics.bundle")
+	skipGVA := f.Bool("skip-gva", false, "leave the AppleGVA preference untouched")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
 	if *root == "" || *bundle == "" || f.NArg() != 0 {
-		return fmt.Errorf("use metal -root DIR -bundle PATH")
+		return fmt.Errorf("use metal -root DIR -bundle PATH [-skip-gva]")
 	}
-	return installMetal(*root, *bundle, metalFiles)
+	// Pin the guest once for both the driver and the optional preference.
+	guest, err := openMetal(unix.AT_FDCWD, *root, unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer guest.Close()
+	fd := int(guest.Fd())
+	if err := installMetalBundle(fd, *bundle, want); err != nil {
+		return err
+	}
+	if !*skipGVA {
+		if err := seedMetalGVA(fd); err != nil {
+			fmt.Fprintf(warnings, "fwprep metal: warning: cannot seed /Library/Preferences/%s: %v\n", metalGVAName, err)
+		}
+	}
+	return nil
 }
 
 // Refuse links in every component, including the paths supplied on the command line.
@@ -122,7 +142,7 @@ func readMetalBundle(bundle *os.File, want map[string]metalFile, installed bool)
 	return files, nil
 }
 
-func installMetal(root, bundle string, want map[string]metalFile) error {
+func installMetalBundle(guest int, bundle string, want map[string]metalFile) error {
 	src, err := openMetal(unix.AT_FDCWD, bundle, unix.O_DIRECTORY)
 	if err != nil {
 		return err
@@ -132,7 +152,7 @@ func installMetal(root, bundle string, want map[string]metalFile) error {
 	if err != nil {
 		return fmt.Errorf("source %s: %w", bundle, err)
 	}
-	ext, err := openMetal(unix.AT_FDCWD, root+"/"+metalExtensions, unix.O_DIRECTORY)
+	ext, err := openMetal(guest, metalExtensions, unix.O_DIRECTORY)
 	if err != nil {
 		return err
 	}
@@ -188,10 +208,62 @@ func installMetal(root, bundle string, want map[string]metalFile) error {
 		return err
 	}
 	err = unix.Renameat2(fd, filepath.Base(temp), fd, metalBundle, unix.RENAME_NOREPLACE)
-	if errors.Is(err, unix.EEXIST) {
-		if found, checkErr := existing(); found || checkErr != nil {
-			return checkErr
-		}
+	if err != nil && !errors.Is(err, unix.EEXIST) {
+		return err
 	}
-	return err
+	// Verify the actual destination even when we won the install race.
+	if found, err := existing(); found || err != nil {
+		return err
+	}
+	return fmt.Errorf("%s disappeared during installation", metalBundle)
+}
+
+const metalGVAName = "com.apple.AppleGVA.plist"
+
+// The guest kernel matches this minimal system preference byte for byte.
+const metalGVAPlist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>gvaForceAMDKE</key>
+	<true/>
+</dict>
+</plist>
+`
+
+// Only publish a complete file into the pinned system preferences directory.
+// Never open the destination. Linkat fails if any entry, even a dangling
+// symlink, already occupies this name or another writer wins the race.
+func seedMetalGVA(guest int) error {
+	dir, err := openMetal(guest, "Library/Preferences", unix.O_DIRECTORY)
+	if err != nil {
+		return err
+	}
+	defer dir.Close()
+	fd := int(dir.Fd())
+	tmp, err := unix.Openat(fd, ".", unix.O_TMPFILE|unix.O_WRONLY|unix.O_CLOEXEC, 0o600)
+	if err != nil {
+		return err
+	}
+	f := os.NewFile(uintptr(tmp), metalGVAName)
+	defer f.Close()
+	if _, err := f.WriteString(metalGVAPlist); err != nil {
+		return err
+	}
+	// Two zero uint32s represent root:wheel inside the guest. Linux ownership stays unchanged.
+	if err := unix.Fsetxattr(tmp, "user.idroid.owner", make([]byte, 8), unix.XATTR_CREATE); err != nil {
+		return err
+	}
+	if err := f.Chmod(0o644); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	// Only follow our own anonymous descriptor. No elevated capability needed.
+	source := fmt.Sprintf("/proc/self/fd/%d", tmp)
+	if err := unix.Linkat(unix.AT_FDCWD, source, fd, metalGVAName, unix.AT_SYMLINK_FOLLOW); err != nil {
+		return err
+	}
+	return dir.Sync()
 }

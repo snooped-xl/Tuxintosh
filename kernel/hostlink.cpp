@@ -2,9 +2,10 @@
 
 #include "signals.h"
 #include "hostlink.h"
-// Apfelkern: optional BGRX updates on the desktop panel link.
+// Tuxintosh: optional BGRX updates on the desktop panel link.
 #include "../link/panel_link.h"
 #include "panel_damage.h"
+#include "../link/panel_shared.h"
 #include "panel_transport.h"
 
 #include <arpa/inet.h>
@@ -15,7 +16,6 @@
 #include <pthread.h>
 #include <sys/eventfd.h>
 #include <sys/file.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
@@ -42,7 +42,6 @@
 #include <vector>
 
 #include "battery.h"
-#include "gpu.h"
 #include "log.h"
 #include "shm.h"
 #include "torch.h"
@@ -52,10 +51,12 @@ namespace idroid::hostlink {
 static pid_t g_audio_owner = 0;  // the process that opened the speaker (audiomxd)
 int g_port = kDefaultPort;
 bool g_dual_panel = false;
-bool g_unpaced = false;  // Apfelkern: optional throughput measurements.
-int g_refresh_hz = kPanelDefaultHz;  // Apfelkern: shared with the shell.
+bool g_unpaced = false;  // Tuxintosh: optional throughput measurements.
+bool g_early_readback = false;
+bool g_prepare_scanout = false;
+int g_refresh_hz = kPanelDefaultHz;  // Tuxintosh: shared with the shell.
 
-// Apfelkern: copied before the first guest program. No truncation or
+// Tuxintosh: copied before the first guest program. No truncation or
 // fallback to a TCP listener when the caller requested a private endpoint.
 static sockaddr_un g_speaker_address{};
 bool set_speaker_socket(const char* path) {
@@ -67,7 +68,7 @@ bool set_speaker_socket(const char* path) {
   return true;
 }
 
-// Apfelkern: an absolute deadline avoids adding each sleep's overshoot to
+// Tuxintosh: an absolute deadline avoids adding each sleep's overshoot to
 // every subsequent frame. A signal does not move the deadline.
 void PanelPacer::wait(int hz) {
   timespec ts{};
@@ -86,7 +87,7 @@ constexpr uint32_t kPowerMagic = 0x57504449;  // 'IDPW'
 constexpr uint32_t kTouchMagic = 0x43544449;  // 'IDTC'
 constexpr uint32_t kKeyMagic = 0x594b4449;    // 'IDKY'
 constexpr uint32_t kWheelMagic = 0x52434449;  // 'IDCR'
-constexpr uint32_t kPointerMagic = 0x52504449;  // 'IDPR' (Apfelkern): x, y (floats, 0..1), buttons
+constexpr uint32_t kPointerMagic = 0x52504449;  // 'IDPR' (Tuxintosh): x, y (floats, 0..1), buttons
 constexpr uint32_t kTimeMagic = 0x4d544449;   // 'IDTM'
 constexpr uint32_t kNoPicturesMagic = 0x504e4449;  // 'IDNP'
 constexpr uint32_t kSensorRateMagic = 0x52534449;  // 'IDSR'
@@ -101,16 +102,35 @@ std::atomic<bool (*)(Picture*, unsigned)> g_scanout_lock[2]{};
 std::atomic<void (*)()> g_scanout_unlock[2]{};
 bool g_power = true;
 uint32_t g_sensor_us[kSensors + 1] = {};  // by Sensor: how often iOS wants its samples, 0 none (under g_lock)
+#ifdef __x86_64__
+// Only the first negotiated GPU connection may borrow the device slots.
+// Neither a second panel nor a reconnect can retire a previous reader's work.
+std::atomic<bool> g_gpu_claimed{false};
+#endif
 // A client of the panel link: the app that shows the panel, a tool beside it (tools/panel.py).
 struct PanelClient {
   int fd;
+  std::mutex wire{};
+  panel_ipc::Sender shared{};
+  std::atomic<uint32_t> right_epoch{0};
   bool gone = false;  // its connection ended (under g_lock)
   bool host_shown = true;  // it takes the pictures the GPU's host shows itself too (under g_lock)
-  bool relative_query = false;  // Apfelkern: reply from the sender thread, between frames
-  bool shm_query = false;  // Apfelkern: local client requested zero-copy SHM ring
-  bool shm_ready = false;  // Apfelkern: client attached to SHM ring
-  bool bgrx = false;  // Apfelkern: this connection requested native updates (under g_lock)
+  bool relative_query = false;  // Tuxintosh: reply from the sender thread, between frames
+  bool bgrx = false;  // Tuxintosh: this connection requested native updates (under g_lock)
   bool dual = false;  // Only negotiated clients receive the right display.
+#ifdef __x86_64__
+  std::atomic<bool> gpu{false}, forceCpu{false};
+  void disableGpu(bool refresh) {
+    if (!gpu.exchange(false)) return;
+    set_gpu_panel(false);
+    // A renderer error can be the last event on a stationary desktop.
+    // Request an ordinary frame even if no subsequent swap arrives.
+    if (refresh) {
+      forceCpu.store(true);
+      changed(false, 0);
+    }
+  }
+#endif
 };
 std::atomic<InputSink> g_sink{nullptr};
 std::atomic<bool> g_started{false};
@@ -209,29 +229,34 @@ void* touch_main(void* arg) {
       continue;
 #ifdef __x86_64__
     } else if (magic == kPanelBgrx) {
-      // Apfelkern: wake this sender even if the screen has not changed since its RGBA frame.
-      if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
+      // Tuxintosh: wake this sender even if the screen has not changed since its RGBA frame.
+      if ((w[0] == panel_ipc::offer || w[0] == panel_ipc::pairOffer ||
+           w[0] == panel_ipc::gpuOffer) && client->bgrx) {
+        client->shared.connectOnce(fd, w + 1, client->dual, w[0] != panel_ipc::offer,
+                                   w[0] == panel_ipc::gpuOffer);
+      } else if (w[0] == panel_ipc::ready && !w[1] && !w[2] && !w[3]) {
+        client->shared.accept();
+        if (client->shared.peer.value >= 0 && !g_gpu_claimed.exchange(true)) {
+          set_gpu_panel(true);
+          client->gpu.store(true);
+        }
+      } else if (w[0] == panel_ipc::gpuRelease) {
+        if (w[3]) client->disableGpu(true);
+        else if (client->gpu.load() && client->shared.releaseGpu(w[1], w[2]))
+          release_gpu_slot(w[1]);
+      } else if (w[0] == panel_ipc::consumed && !w[3]) {
+        client->shared.release(w[1], w[2]);
+      } else if (!w[0] && w[1] == kPanelRelative && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->relative_query = true;
-        pthread_cond_broadcast(&g_cond);
-        pthread_mutex_unlock(&g_lock);
-      } else if (!w[0] && w[1] == kPanelShm && !w[2] && !w[3]) {
-        pthread_mutex_lock(&g_lock);
-        client->shm_query = true;
         pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_lock);
       } else if (w[0] == 1 && (!w[1] || w[1] == kPanelBgrx2) && !w[2] && !w[3]) {
         pthread_mutex_lock(&g_lock);
         client->bgrx = true;
-        client->dual = g_dual_panel && w[1] == kPanelBgrx2;
-        pthread_cond_broadcast(&g_cond);
-        pthread_mutex_unlock(&g_lock);
-      }
-      continue;
-    } else if (magic == kPanelShm) {
-      if (w[0] == 1 && !w[1] && !w[2] && !w[3]) {
-        pthread_mutex_lock(&g_lock);
-        client->shm_ready = true;
+        const bool dual = g_dual_panel && w[1] == kPanelBgrx2;
+        if (dual != client->dual) ++client->right_epoch;
+        client->dual = dual;
         pthread_cond_broadcast(&g_cond);
         pthread_mutex_unlock(&g_lock);
       }
@@ -250,10 +275,13 @@ void* touch_main(void* arg) {
   client->gone = true;
   pthread_cond_broadcast(&g_cond);
   pthread_mutex_unlock(&g_lock);
+  // A stalled peer may have stopped reading in the middle of a frame.
+  // Release a blocked writer before the control thread joins the workers.
+  shutdown(fd, SHUT_RDWR);
   return nullptr;
 }
 
-// Apfelkern: the caller holds the scanout for either path. The original RGBA path
+// Tuxintosh: the caller holds the scanout for either path. The original RGBA path
 // remains available to older clients and for floating-point scanouts.
 uint64_t scan(const Picture& p, std::vector<uint8_t>* out) {
   out->resize(static_cast<size_t>(p.width) * p.height * 4);
@@ -317,6 +345,164 @@ uint64_t scan(const Picture& p, std::vector<uint8_t>* out) {
   return hash ? hash : 1;
 }
 
+// A display owns its worker, snapshot and one outstanding read. No queue of
+// pictures can build up. Only a complete wire packet takes the client mutex.
+struct PanelSender {
+  PanelClient& client;
+  const unsigned head;
+  pthread_t worker{};
+  pthread_cond_t wake = PTHREAD_COND_INITIALIZER;
+  bool started = false, inline_only = false;
+
+  // The dispatcher changes these under g_lock only when the worker is idle.
+  bool busy = false, native = false;
+  uint32_t seen, seen_host, epoch = 0;
+  unsigned failures = 0;
+  PanelDamage damage;
+  std::vector<uint8_t> out;
+  uint64_t sent_hash = 0;
+
+  PanelSender(PanelClient& c, unsigned index)
+      : client(c), head(index), seen(g_changes[index] - 1), seen_host(g_host_changes[index]) {}
+
+  bool pending() const {
+    return !busy && (!head || client.dual) &&
+        (seen != g_changes[head] || native != client.bgrx ||
+         (head && epoch != client.right_epoch) || failures);
+  }
+
+  // Called under g_lock at the shared refresh deadline. Leave any changes
+  // arriving during readback for the next deadline, even after a failure.
+  bool schedule() {
+    if (!pending()) return false;
+    const uint32_t changes = g_changes[head] - seen;
+    const uint32_t host_changes = g_host_changes[head] - seen_host;
+    const bool reset = native != client.bgrx || (head && epoch != client.right_epoch);
+    native = client.bgrx;
+    epoch = client.right_epoch;
+    seen = g_changes[head];
+    seen_host = g_host_changes[head];
+    if (reset) {
+      damage.reset();
+      sent_hash = 0;
+    }
+    if (reset || (changes && (client.host_shown || changes != host_changes))) failures = 0;
+    else if (!failures) return false;
+    busy = true;
+    if (!started && !inline_only) {
+      started = create_host_thread(&worker, nullptr, run, this) == 0;
+      inline_only = !started;  // Resource pressure: retain the original synchronous path.
+    }
+    if (started) pthread_cond_signal(&wake);
+    return inline_only;
+  }
+
+  bool alternate = false;
+  uint32_t sizedWidth = 0, sizedHeight = 0;  // Last complete native primary picture size.
+  enum Result { Done, Missed, Disconnected };
+  Result capture() {
+#ifdef __x86_64__
+    if (!head && client.forceCpu.exchange(false)) {
+      damage.reset();
+      sent_hash = 0;
+    }
+    if (!head && native && sizedWidth && sizedHeight && client.gpu.load()) {
+      GpuFrame frame;
+      if (take_gpu_frame(&frame)) {
+        panel_ipc::FD fd;
+        fd.reset(frame.fd);
+        if (frame.width == sizedWidth && frame.height == sizedHeight) {
+          // The CPU snapshot predates this frame. Even if the next CPU
+          // pixels compare equal, the receiver needs a complete upload.
+          damage.reset();
+          sent_hash = 0;
+          const panel_ipc::GpuInfo info{frame.slot, seen, frame.size, frame.offset, frame.serial};
+          if (client.gpu.load() && client.shared.sendGpu(info, fd.value, frame.width, frame.height)) {
+            const uint32_t hdr[4] = {panel_ipc::gpuFrame, frame.width, frame.height, seen};
+            std::lock_guard<std::mutex> write(client.wire);
+            return write_all(client.fd, hdr, sizeof hdr) ? Done : Disconnected;
+          }
+          // No TCP header was written. Retire this transport and serve the
+          // very same change over the normal path below.
+          client.disableGpu(false);
+        } else {
+          // Resolution changed: release unused slot and fall back to CPU so Qt
+          // updates its panel geometry before the next GPU frame arrives.
+          release_gpu_slot(frame.slot);
+        }
+      }
+    }
+#endif
+    auto lock = g_scanout_lock[head].load();
+    auto unlock = g_scanout_unlock[head].load();
+    Picture p;
+    if (!lock || !unlock) return Done;
+    if (!lock(&p, head)) return Missed;
+    if (native && !p.rgba16f) {
+      // Prefer the last slot for sparse damage. While Qt retains that
+      // image, use the other slot or fall back to the ordinary transfer.
+      unsigned index = head + (alternate ? 2 : 0);
+      auto* slot = client.shared.buffer(index);
+      if (!slot) slot = client.shared.buffer(index ^= 2);
+      const bool changed = damage.capture(p, slot, panel_ipc::capacity);
+      unlock();
+      if (!changed) return Done;
+      sizedWidth = p.width;
+      sizedHeight = p.height;
+      sent_hash = 0;
+      uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen,
+                                  damage.x, damage.y, damage.width, damage.height};
+      const auto rows = damage.rows(out);
+      std::lock_guard<std::mutex> write(client.wire);
+      if (head && epoch != client.right_epoch) return Done;
+      if (damage.isExternal()){
+        alternate = index >= 2;
+        client.shared.hold(index, seen);
+        update[0] = alternate ? (head ? panel_ipc::secondaryAlt : panel_ipc::primaryAlt)
+                              : (head ? panel_ipc::secondary : panel_ipc::primary);
+        return write_all(client.fd, update, sizeof update) ? Done : Disconnected;
+      }
+      return sendPanelFrame(client.fd, update, sizeof update, rows.pixels, size_t{damage.width} * 4,
+                            rows.stride, damage.height) ? Done : Disconnected;
+    }
+    const uint64_t hash = scan(p, &out);
+    unlock();
+    sizedWidth = sizedHeight = 0;
+    if (hash == sent_hash) return Done;
+    damage.reset();
+    sent_hash = hash;
+    const uint32_t hdr[4] = {head ? kPanelFrame2 : kPanelFrame, p.width, p.height, seen};
+    std::lock_guard<std::mutex> write(client.wire);
+    if (head && epoch != client.right_epoch) return Done;
+    return sendPanelFrame(client.fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1)
+               ? Done : Disconnected;
+  }
+
+  void deliver() {
+    const Result result = capture();
+    pthread_mutex_lock(&g_lock);
+    busy = false;
+    if (result == Disconnected) client.gone = true;
+    // The final static frame deserves another chance even without a new
+    // change notification. Never poll a dead surface indefinitely.
+    failures = result == Missed && failures < 3 ? failures + 1 : 0;
+    if (client.gone || pending()) pthread_cond_broadcast(&g_cond);
+    pthread_mutex_unlock(&g_lock);
+  }
+
+  static void* run(void* arg) {
+    auto& s = *static_cast<PanelSender*>(arg);
+    for (;;) {
+      pthread_mutex_lock(&g_lock);
+      while (!s.busy && !s.client.gone) pthread_cond_wait(&s.wake, &g_lock);
+      const bool stop = s.client.gone;
+      pthread_mutex_unlock(&g_lock);
+      if (stop) return nullptr;
+      s.deliver();
+    }
+  }
+};
+
 // One client, on a thread of its own: it gets the picture as it is now, then every change of
 // it. Each client's input goes to the one sink.
 void* serve_client(void* arg) {
@@ -324,71 +510,19 @@ void* serve_client(void* arg) {
   const int fd = client.fd;
   int one = 1;
   setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-  int sndbuf = 4 * 1024 * 1024;
-  setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof sndbuf);
   pthread_mutex_lock(&g_lock);
   // A separate cursor per head avoids rereading the idle screen on every
   // mouse move. Negotiation and reconnect always send a complete first frame.
-  uint32_t seen[2] = {g_changes[0] - 1, g_changes[1] - 1};
-  uint32_t seen_host[2] = {g_host_changes[0], g_host_changes[1]};
+  PanelSender senders[2] = {{client, 0}, {client, 1}};
   pthread_mutex_unlock(&g_lock);
   pthread_t reader;
   if (create_host_thread(&reader, nullptr, touch_main, &client) != 0) {
     close(fd);
     return nullptr;
   }
-  std::vector<uint8_t> out;
-  uint64_t sent_hash[2] = {};
-  PanelPacer pacer;  // Apfelkern: this client's frame deadlines.
-  bool bgrx = false, dual = false, shm_active = false;
-  PanelDamage damage[2];
+  PanelPacer pacer;
   int sent_power = -1;
   uint32_t sent_sensor_us[kSensors + 1] = {};  // a new client samples nothing
-#ifdef __x86_64__
-  uint8_t* shm_base = nullptr;
-  size_t shm_size = 0;
-  std::string shm_path;
-  bool shm_offered = false;
-  uint32_t shm_seq = 0;
-  uint32_t shm_slot = 0;
-  uint32_t fast_streak = 0;
-  uint32_t fast_frames = 0;
-  uint64_t shm_stat_since = 0, shm_stat_frames = 0, shm_stat_fast = 0;
-  uint64_t shm_stat_dmg_ns = 0, shm_stat_cpy_ns = 0, shm_stat_waits = 0, shm_stat_bytes = 0;
-  auto record_shm_stats = [&](uint64_t now_ns, uint64_t dmg_ns, uint64_t cpy_ns,
-                              uint64_t bytes, uint32_t waits, bool fast) {
-    if (!shm_stat_since) shm_stat_since = now_ns;
-    ++shm_stat_frames;
-    if (fast) ++shm_stat_fast;
-    shm_stat_dmg_ns += dmg_ns;
-    shm_stat_cpy_ns += cpy_ns;
-    shm_stat_waits += waits;
-    shm_stat_bytes += bytes;
-    if (now_ns - shm_stat_since >= 2000000000ull) {
-      logf("panel shm: sent=%llu fast=%llu dmg_avg_us=%llu copy_avg_us=%llu avg_kib=%llu shm_waits=%llu",
-           (unsigned long long)shm_stat_frames,
-           (unsigned long long)shm_stat_fast,
-           (unsigned long long)(shm_stat_dmg_ns / shm_stat_frames / 1000),
-           (unsigned long long)(shm_stat_cpy_ns / shm_stat_frames / 1000),
-           (unsigned long long)(shm_stat_bytes / shm_stat_frames / 1024),
-           (unsigned long long)shm_stat_waits);
-      shm_stat_since = now_ns;
-      shm_stat_frames = shm_stat_fast = shm_stat_dmg_ns = shm_stat_cpy_ns = shm_stat_waits = shm_stat_bytes = 0;
-    }
-  };
-  auto cleanup_shm = [&]() {
-    if (!shm_path.empty()) {
-      unlink(shm_path.c_str());
-      shm_path.clear();
-    }
-    if (shm_base) {
-      munmap(shm_base, shm_size);
-      shm_base = nullptr;
-      shm_size = 0;
-    }
-    shm_active = false;
-  };
-#endif
   auto sensor_changed = [&]() {
     for (int s = 1; s <= kSensors; ++s)
       if (sent_sensor_us[s] != g_sensor_us[s]) return s;
@@ -397,34 +531,29 @@ void* serve_client(void* arg) {
   while (true) {
     uint32_t hdr[4] = {};
     pthread_mutex_lock(&g_lock);
-    while (!client.gone && !client.relative_query && !client.shm_query &&
-           !(client.shm_ready && !shm_active) && client.bgrx == bgrx &&
-           client.dual == dual && g_changes[0] == seen[0] && (!dual || g_changes[1] == seen[1]) &&
-           sent_power == g_power && !sensor_changed())
+    while (!client.gone && !client.relative_query && !senders[0].pending() &&
+           !senders[1].pending() && sent_power == g_power && !sensor_changed())
       pthread_cond_wait(&g_cond, &g_lock);
-    bool gone = client.gone;
+    const bool gone = client.gone;
     const bool requested = client.bgrx;
+    const bool retry = (senders[0].pending() && senders[0].failures) ||
+                       (senders[1].pending() && senders[1].failures);
     bool power_changed = !gone && sent_power != g_power;
     const bool relative_reply = !gone && !power_changed && client.relative_query;
-    const bool shm_offer = !gone && !power_changed && !relative_reply && client.shm_query;
-    const bool shm_ack = !gone && !power_changed && !relative_reply && !shm_offer &&
-                         client.shm_ready && !shm_active;
-    const int sensor = gone || power_changed || relative_reply || shm_offer || shm_ack ? 0 : sensor_changed();
+    const int sensor = gone || power_changed || relative_reply ? 0 : sensor_changed();
     if (power_changed) {
       sent_power = g_power;
       hdr[0] = kPowerMagic;
       hdr[1] = g_power;
-      hdr[2] = static_cast<uint32_t>(panelRefreshHz());  // Apfelkern: guest timing.
+      hdr[2] = static_cast<uint32_t>(panelRefreshHz());  // Tuxintosh: guest timing.
 #ifdef __x86_64__
-      hdr[3] = kPanelBgrx;  // Apfelkern: an offer only. A silent client still gets IDFB.
+      hdr[3] = kPanelBgrx;  // Tuxintosh: an offer only. A silent client still gets IDFB.
 #endif
     } else if (relative_reply) {
       client.relative_query = false;
       hdr[0] = kPanelRelative;
       hdr[1] = 1;
       hdr[2] = 1;  // accept host-accelerated relative pointer deltas
-    } else if (shm_offer) {
-      client.shm_query = false;
     } else if (sensor) {
       sent_sensor_us[sensor] = g_sensor_us[sensor];
       hdr[0] = kSensorRateMagic;
@@ -433,242 +562,35 @@ void* serve_client(void* arg) {
     }
     pthread_mutex_unlock(&g_lock);
     if (gone) break;
-#ifdef __x86_64__
-    if (shm_offer) {
-      if (!shm_offered) {
-        shm_offered = true;
-        static std::atomic<uint32_t> g_shm_id{0};
-        const size_t total = size_t{kPanelShmHeaderBytes} + size_t{kPanelShmSlots} * kPanelShmSlotBytes;
-        char name[96];
-        int shm_fd = -1;
-        for (int attempt = 0; attempt < 8 && shm_fd < 0; ++attempt) {
-          const uint32_t seq = g_shm_id.fetch_add(1, std::memory_order_relaxed);
-          timespec ts{};
-          clock_gettime(CLOCK_MONOTONIC, &ts);
-          snprintf(name, sizeof name, "/dev/shm/apfelkern-fb-%d-%u-%x",
-                   static_cast<int>(getpid()), seq, static_cast<unsigned>(ts.tv_nsec ^ (attempt * 0x9e3779b9u)));
-          shm_fd = open(name, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0600);
-        }
-        if (shm_fd >= 0) {
-          if (ftruncate(shm_fd, static_cast<off_t>(total)) == 0) {
-            void* map = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
-            if (map != MAP_FAILED) {
-#ifdef MADV_HUGEPAGE
-              madvise(map, total, MADV_HUGEPAGE);
-#endif
-              shm_base = static_cast<uint8_t*>(map);
-              shm_size = total;
-              shm_path = name;
-              auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
-              memset(sh, 0, sizeof *sh);
-              sh->magic = kPanelShm;
-              sh->version = kPanelShmVersion;
-              sh->slot_count = kPanelShmSlots;
-              sh->slot_bytes = kPanelShmSlotBytes;
-              __atomic_thread_fence(__ATOMIC_RELEASE);
-            }
-          }
-          close(shm_fd);
-          if (!shm_base) unlink(name);
-        }
-        if (shm_base) {
-          const uint32_t offer[4] = {kPanelShm, kPanelShmOffer, kPanelShmSlotBytes,
-                                     static_cast<uint32_t>(shm_path.size())};
-          if (!write_all(fd, offer, sizeof offer) || !write_all(fd, shm_path.data(), shm_path.size())) break;
-        }
-      }
-      continue;
-    }
-    if (shm_ack) {
-      if (!shm_path.empty()) {
-        unlink(shm_path.c_str());
-        shm_path.clear();
-      }
-      if (shm_base) shm_active = true;
-      continue;
-    }
-#endif
     if (power_changed || relative_reply || sensor) {
+      std::lock_guard<std::mutex> write(client.wire);
       if (!write_all(fd, hdr, sizeof hdr)) break;
       continue;
     }
-    // Apfelkern: when the Intel display pipe is active, intel_pipe::refresh()
-    // already paces WindowServer VBlanks to panelRefreshHz(). Avoid a second
-    // unsynchronized sleep here that adds jitter and frame coalescing.
-    if (!requested || (!g_unpaced && !gpu::glass())) pacer.wait(panelSendHz(requested));
+    // Share the pacing deadline, never the GPU wait. Even an uncapped
+    // benchmark must pace retries when no new frames are arriving.
+    if (!requested || !g_unpaced || retry) pacer.wait(panelSendHz(requested));
     pthread_mutex_lock(&g_lock);
-    // Take a pair of sequence numbers at the same pacing deadline. Let both
-    // heads send once per tick, even when the primary is continuously busy.
-    const bool new_right = !dual && client.dual;
-    dual = client.dual;
-    bool send_head[2] = {};
-    for (unsigned head = 0; head < (dual ? 2u : 1u); ++head) {
-      const uint32_t changes = g_changes[head] - seen[head];
-      const uint32_t host_changes = g_host_changes[head] - seen_host[head];
-      send_head[head] = (head && new_right) || bgrx != client.bgrx ||
-                        (changes && (client.host_shown || changes != host_changes));
-      seen[head] = g_changes[head];
-      seen_host[head] = g_host_changes[head];
+    bool fallback[2]{};
+    if (!client.gone) {
+      for (auto& s : senders) fallback[s.head] = s.schedule();
     }
-    bgrx = client.bgrx;
     pthread_mutex_unlock(&g_lock);
-    if (new_right) {
-      damage[1].reset();
-      sent_hash[1] = 0;
-    }
-    bool ok = true;
-    for (unsigned head = 0; head < (dual ? 2u : 1u) && ok; ++head) {
-      if (!send_head[head]) continue;
-      auto lock = g_scanout_lock[head].load();
-      auto unlock = g_scanout_unlock[head].load();
-      if (!lock || !unlock) continue;
-#ifdef __x86_64__
-      // Wait for the next SHM ring slot before taking the scanout lock so we
-      // never stall the guest scanout producer if the host viewer lags behind.
-      uint32_t shm_waited = 0;
-      if (head == 0 && bgrx && shm_active && shm_base) {
-        auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
-        const uint32_t prev_seq = sh->slot_seq[shm_slot];
-        if (prev_seq) {
-          for (int spin = 0; spin < 200; ++spin) {
-            const uint32_t done = __atomic_load_n(&sh->consumed_seq, __ATOMIC_ACQUIRE);
-            if (static_cast<int32_t>(done - prev_seq) >= 0) break;
-            ++shm_waited;
-            timespec ts{0, 50000};  // 50 us
-            nanosleep(&ts, nullptr);
-          }
-        }
-      }
-#endif
-      Picture p;
-      if (!lock(&p, head)) continue;
-      auto& delta = damage[head];
-      if (bgrx && !p.rgba16f) {
-        timespec ts0{}, ts1{}, ts2{};
-        clock_gettime(CLOCK_MONOTONIC, &ts0);
-#ifdef __x86_64__
-        // Direct-to-SHM fast path for sustained fullscreen 3D / video workloads:
-        // skip the 27.6 MiB/frame AVX-512 damage diff + snapshot copy and memcpy
-        // straight from the scanout into the SHM slot. Periodically re-seed the
-        // snapshot and probe one diff frame so idle/desktop transitions revert
-        // immediately to tight dirty-rect mode.
-        const size_t full_row_bytes = size_t{p.width} * 4;
-        const size_t full_bytes = full_row_bytes * p.height;
-        const bool try_fast =
-            head == 0 && shm_active && shm_base && fast_streak >= 1 && fast_frames < 63 &&
-            p.pixels && p.width && p.height &&
-            p.width == delta.screenWidth() && p.height == delta.screenHeight() &&
-            p.bytes_per_row >= full_row_bytes && full_bytes <= kPanelShmSlotBytes &&
-            p.width <= 0xffffu && p.height <= 0xffffu;
-        if (try_fast) {
-          auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
-          const uint32_t slot = shm_slot;
-          shm_slot = (shm_slot + 1) % kPanelShmSlots;
-          uint8_t* dst = shm_base + kPanelShmHeaderBytes + size_t{slot} * kPanelShmSlotBytes;
-          if (p.bytes_per_row == full_row_bytes) {
-            memcpy(dst, p.pixels, full_bytes);
-          } else {
-            for (uint32_t i = 0; i < p.height; ++i)
-              memcpy(dst + size_t{i} * full_row_bytes, p.pixels + size_t{i} * p.bytes_per_row,
-                     full_row_bytes);
-          }
-          unlock();
-          clock_gettime(CLOCK_MONOTONIC, &ts1);
-          sent_hash[head] = 0;
-          const uint32_t frame_seq = ++shm_seq ? shm_seq : ++shm_seq;
-          sh->slot_seq[slot] = frame_seq;
-          __atomic_thread_fence(__ATOMIC_RELEASE);
-          const uint32_t update[8] = {
-              kPanelShm, kPanelShmFrame | (slot << 8), p.width, p.height,
-              frame_seq, 0u, 0u, (p.width & 0xffffu) | (p.height << 16)};
-          ok = write_all(fd, update, sizeof update);
-          if (++fast_frames == 63) delta.seedSnapshot(p.width, p.height, dst);
-          if (ok) {
-            clock_gettime(CLOCK_MONOTONIC, &ts2);
-            const uint64_t now_ns = uint64_t(ts2.tv_sec) * 1000000000ull + ts2.tv_nsec;
-            const uint64_t t0_ns = uint64_t(ts0.tv_sec) * 1000000000ull + ts0.tv_nsec;
-            const uint64_t t1_ns = uint64_t(ts1.tv_sec) * 1000000000ull + ts1.tv_nsec;
-            record_shm_stats(now_ns, 0, t1_ns > t0_ns ? t1_ns - t0_ns : 0, full_bytes, shm_waited, true);
-          }
-          continue;
-        }
-#endif
-        const bool changed = delta.capture(p);
-        unlock();
-        if (!changed) {
-#ifdef __x86_64__
-          if (head == 0) {
-            fast_streak = 0;
-            fast_frames = 0;
-          }
-#endif
-          continue;
-        }
-        clock_gettime(CLOCK_MONOTONIC, &ts1);
-        sent_hash[head] = 0;
-#ifdef __x86_64__
-        if (head == 0) {
-          fast_frames = 0;
-          const uint64_t dirty_px = uint64_t{delta.width} * delta.height;
-          const uint64_t total_px = uint64_t{p.width} * p.height;
-          if (dirty_px * 2 >= total_px) {
-            if (fast_streak < 2) ++fast_streak;
-          } else {
-            fast_streak = 0;
-          }
-        }
-        const size_t row_bytes = size_t{delta.width} * 4;
-        const size_t total_bytes = row_bytes * delta.height;
-        if (head == 0 && shm_active && shm_base && total_bytes <= kPanelShmSlotBytes &&
-            delta.width <= 0xffffu && delta.height <= 0xffffu) {
-          auto* sh = reinterpret_cast<PanelShmHeader*>(shm_base);
-          const uint32_t slot = shm_slot;
-          shm_slot = (shm_slot + 1) % kPanelShmSlots;
-          uint8_t* dst = shm_base + kPanelShmHeaderBytes + size_t{slot} * kPanelShmSlotBytes;
-          delta.copyTo(dst);
-          const uint32_t frame_seq = ++shm_seq ? shm_seq : ++shm_seq;
-          sh->slot_seq[slot] = frame_seq;
-          __atomic_thread_fence(__ATOMIC_RELEASE);
-          const uint32_t update[8] = {
-              kPanelShm, kPanelShmFrame | (slot << 8), p.width, p.height,
-              frame_seq, delta.x, delta.y, (delta.width & 0xffffu) | (delta.height << 16)};
-          ok = write_all(fd, update, sizeof update);
-          if (ok) {
-            clock_gettime(CLOCK_MONOTONIC, &ts2);
-            const uint64_t now_ns = uint64_t(ts2.tv_sec) * 1000000000ull + ts2.tv_nsec;
-            const uint64_t t0_ns = uint64_t(ts0.tv_sec) * 1000000000ull + ts0.tv_nsec;
-            const uint64_t t1_ns = uint64_t(ts1.tv_sec) * 1000000000ull + ts1.tv_nsec;
-            record_shm_stats(now_ns, t1_ns > t0_ns ? t1_ns - t0_ns : 0,
-                             now_ns > t1_ns ? now_ns - t1_ns : 0, total_bytes, shm_waited, false);
-          }
-          continue;
-        }
-#endif
-        const uint32_t update[8] = {head ? kPanelBgrx2 : kPanelBgrx, p.width, p.height, seen[head],
-                                    delta.x, delta.y, delta.width, delta.height};
-        const auto rows = delta.rows(out);
-        ok = sendPanelFrame(fd, update, sizeof update, rows.pixels, size_t{delta.width} * 4,
-                            rows.stride, delta.height);
-        continue;
-      }
-      const uint64_t hash = scan(p, &out);
-      unlock();
-      if (hash == sent_hash[head]) continue;
-      delta.reset();
-      sent_hash[head] = hash;
-      hdr[0] = head ? kPanelFrame2 : kPanelFrame;
-      hdr[1] = p.width;
-      hdr[2] = p.height;
-      hdr[3] = seen[head];
-      ok = sendPanelFrame(fd, hdr, sizeof hdr, out.data(), out.size(), out.size(), 1);
-    }
-    if (!ok) break;
+    for (auto& s : senders) if (fallback[s.head]) s.deliver();
   }
-#ifdef __x86_64__
-  cleanup_shm();
-#endif
+  pthread_mutex_lock(&g_lock);
+  client.gone = true;
+  for (auto& s : senders) pthread_cond_signal(&s.wake);
+  pthread_mutex_unlock(&g_lock);
   shutdown(fd, SHUT_RDWR);
   pthread_join(reader, nullptr);
+  for (auto& s : senders) {
+    if (s.started) pthread_join(s.worker, nullptr);
+    pthread_cond_destroy(&s.wake);
+  }
+#ifdef __x86_64__
+  client.disableGpu(false);
+#endif
   close(fd);
   return nullptr;
 }
@@ -918,7 +840,7 @@ int listen_unix(const char* path, const char* name) {
 
 constexpr uint32_t kAudioMagic = 0x55414449;  // 'IDAU'
 
-// Apfelkern: the launcher creates a private per-boot directory. A driver
+// Tuxintosh: the launcher creates a private per-boot directory. A driver
 // service may restart in that same boot, leaving a stale socket. Never
 // remove a non-socket, a different user's node or an active listener.
 struct SpeakerSocket {
@@ -933,7 +855,7 @@ struct SpeakerSocket {
            current.st_dev == original.st_dev && current.st_ino == original.st_ino;
   }
 
-  // Apfelkern: release even a partially initialized endpoint before retrying.
+  // Tuxintosh: release even a partially initialized endpoint before retrying.
   // Drop the lock after cleanup, including when a fork inherited the dir fd.
   void reset() {
     if (dir < 0) return;
@@ -982,7 +904,7 @@ struct SpeakerSocket {
 void* audio_main(void* arg) {
   const int in = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   int ls = -1;
-  // Apfelkern: use only the selected transport.
+  // Tuxintosh: use only the selected transport.
   const bool local = g_speaker_address.sun_family == AF_UNIX;
   SpeakerSocket endpoint;
   if (!local && g_port > 0 && g_port < 65535) {
@@ -993,7 +915,7 @@ void* audio_main(void* arg) {
     sockaddr_in sa{};
     sa.sin_family = AF_INET;
     sa.sin_port = htons(static_cast<uint16_t>(g_port + 1));
-    // Apfelkern: the desktop audio player is local, even if the user has
+    // Tuxintosh: the desktop audio player is local, even if the user has
     // explicitly allowed a remote panel. Never expose the mix on the LAN.
     sa.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     if (ls < 0 || bind(ls, reinterpret_cast<sockaddr*>(&sa), sizeof sa) != 0 || listen(ls, 1) != 0) {
@@ -1015,7 +937,7 @@ void* audio_main(void* arg) {
     client = -1;
     out.clear();
   };
-  // Apfelkern: a new HAL may open the device before the previous one has
+  // Tuxintosh: a new HAL may open the device before the previous one has
   // released the socket. Keep draining cycles and retain the format while
   // waiting. A monotonic deadline works even if the HAL never goes idle.
   auto now_ms = []() -> uint64_t {
@@ -1079,7 +1001,7 @@ void* audio_main(void* arg) {
       ssize_t r = recv(client, &byte, 1, MSG_DONTWAIT);
       if (r == 0 || (r < 0 && errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) drop_client();
     }
-    // Apfelkern: rebuild just the failed listener. A connected client can
+    // Tuxintosh: rebuild just the failed listener. A connected client can
     // continue receiving the stream, as can the next one after rebind.
     if (local && (fds[1].revents & (POLLERR | POLLHUP | POLLNVAL))) {
       if (!(fds[1].revents & POLLNVAL)) close(ls);
@@ -1089,7 +1011,7 @@ void* audio_main(void* arg) {
     } else if (fds[1].revents & POLLIN) {
       int fd = accept4(ls, nullptr, nullptr, SOCK_CLOEXEC);
       if (fd >= 0 && local) {
-        // Apfelkern: the launcher and audio server share the same Linux UID.
+        // Tuxintosh: the launcher and audio server share the same Linux UID.
         ucred cred{};
         socklen_t size = sizeof cred;
         if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &size) != 0 ||

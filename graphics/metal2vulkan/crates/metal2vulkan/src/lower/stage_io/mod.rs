@@ -1246,21 +1246,36 @@ fn indirect_range(
     Ok(())
 }
 
-/// Fetch every pulled attribute at entry, after [`emit_draw_entry`] found what the invocation
+/// Fetch pulled attributes and narrow fixed-function `half` vertex inputs once at entry,
+/// after [`emit_draw_entry`] found what the invocation
 /// draws and before the walk emits any instruction of the body, and hold each value for all its
 /// uses. The block it emits in dominates every block, and the fetch is straight-line code, so each
 /// value is defined in a block every use follows; the body's writes, through the source buffer's
 /// slot or any other pointer to its memory, come after it in program order and never reach it, as
 /// Metal's attribute is fetched before its function runs.
 pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<()> {
-    let pulled: Vec<(u32, fetch::PulledRead)> = cx
-        .plan
-        .families
-        .stage_io
-        .params
-        .iter()
-        .filter_map(|p| match p.source {
-            Source::Pulled(read) => Some((p.param, read)),
+    let plan = cx.plan;
+    let io = &plan.families.stage_io;
+    for p in &io.params {
+        let x = match p.source {
+            Source::Pulled(read) => fetch::emit(cx, fb, &read)?,
+            // The format is link-time state. Any half vertex input can receive widened
+            // floats, normalized codes or scaled integers from the same fixed-function slot.
+            Source::Io(link)
+                if plan.stage == Stage::Vertex
+                    && link.form.float_fmt() == Some(FloatFmt::Half)
+                    && matches!(
+                        io.objects.get(link.object),
+                        Some(IoObject::User {
+                            dir: IoDir::Input,
+                            ..
+                        })
+                    ) =>
+            {
+                let ptr = pointer(cx, fb, &link)?;
+                let value = fb.load(ptr, MemAccess::default())?;
+                fetch::half_attribute(fb, link.form, value)?
+            }
             Source::Io(_)
             | Source::PixelCenter(_)
             | Source::LoopSample(_)
@@ -1275,22 +1290,19 @@ pub fn emit_entry(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>) -> BResult<
             | Source::CapturedBaseVertex(_)
             | Source::Uniform(_)
             | Source::QuadPrimitive(_)
-            | Source::Interpolant { .. } => None,
-        })
-        .collect();
-    for (param, read) in pulled {
-        let Some(v) = cx.plan.values.id(Value::Arg(ArgIdx::new(param))) else {
-            return Err(cx.fail(format!("pulled parameter {param} is out of range")));
+            | Source::Interpolant { .. } => continue,
         };
-        let x = fetch::emit(cx, fb, &read)?;
+        let Some(v) = plan.values.id(Value::Arg(ArgIdx::new(p.param))) else {
+            return Err(cx.fail(format!("stage input {} is out of range", p.param)));
+        };
         cx.hold(v, x);
     }
     Ok(())
 }
 
 /// The value of stage-IO parameter `b` in its lowered representation, loaded at each use (the
-/// use may sit in a construct whose values do not dominate the rest of the block). A pulled
-/// attribute's value is the one [`emit_entry`] holds, so it never reaches here.
+/// use may sit in a construct whose values do not dominate the rest of the block). The inputs
+/// held by [`emit_entry`] never reach here.
 pub fn param_value(
     cx: &mut EmitCx<'_>,
     fb: &mut FunctionBuilder<'_>,

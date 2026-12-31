@@ -88,14 +88,15 @@ func (v *volume) location(p string) (int, string, error) {
 		return v.root, ".", nil
 	}
 	// Sidecars have no routable descendants.
-	if strings.Contains(path.Dir(p), "/._") || strings.Contains(path.Dir(p), "/.DS_Store/") || path.Base(path.Dir(p)) == ".DS_Store" {
+	dir := path.Dir(p)
+	if strings.Contains(dir, "/._") || strings.Contains(dir, "/.DS_Store/") || path.Base(dir) == ".DS_Store" {
 		return -1, "", syscall.ENOENT
 	}
 	if internal(p) && v.state < 0 {
 		return -1, "", syscall.ENOENT
 	}
 	if sidecar(path.Base(p)) {
-		parent, err := v.pin(path.Dir(p))
+		parent, err := v.pin(dir)
 		if err != nil {
 			return -1, "", err
 		}

@@ -16,7 +16,7 @@ def check(binary, case, screens, expected, output=None):
     with tempfile.TemporaryDirectory(prefix="panel-layout-") as folder:
         layout = Path(folder) / "screens.json"
         layout.write_text(json.dumps({"screens": screens}))
-        env = dict(HOME=folder, XDG_RUNTIME_DIR=folder, APFELKERN_SOFTWARE="1",
+        env = dict(HOME=folder, XDG_RUNTIME_DIR=folder, TUXINTOSH_SOFTWARE="1",
                    QT_QPA_PLATFORM=f"offscreen:configfile={layout}")
         args = [binary, "--no-start"]
         if output:
@@ -54,7 +54,7 @@ def check(binary, case, screens, expected, output=None):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, nargs="?", default=Path("build/bin/apfelkern"))
+    parser.add_argument("binary", type=Path, nargs="?", default=Path("build/bin/tuxintosh"))
     shell = parser.parse_args().binary.resolve(strict=True)
     left = dict(name="Left", x=0, y=0, width=640, height=480)
     right = dict(left, name="Right", x=640)

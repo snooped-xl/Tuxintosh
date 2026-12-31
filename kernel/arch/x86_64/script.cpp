@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: exec of a script, a text file that starts with "#!".
+// Tuxintosh: exec of a script, a text file that starts with "#!".
 //
 // XNU starts the interpreter that the first line names, and gives it the words of the line,
 // the path of the script and the arguments of the caller. iDroid has no such path: a shell
@@ -17,7 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 constexpr int kENOEXEC = 8;  // Darwin and Linux have the same number
 }
@@ -73,4 +73,4 @@ char** script_argv(char** argv, const ScriptLine& line, const char* script_path)
   free(argv);
   return r;
 }
-}  // namespace apfelkern
+}  // namespace tuxintosh

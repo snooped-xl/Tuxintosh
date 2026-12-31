@@ -28,14 +28,18 @@ mkdir -p "$driver"
 stage=$(mktemp -d "$driver/.tux-guest.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT
 cc=("${CLANG:-clang}" -target x86_64-apple-macos13.0 -isysroot "$sdk" -fblocks -fobjc-arc
-    -fno-modules -O3 -Wall -Wextra -Werror -Wno-deprecated-declarations)
+    -fno-modules -O2 -Wall -Wextra -Werror -Wno-deprecated-declarations)
 link=("$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk"
       -adhoc_codesign -no_fixup_chains -lSystem -lobjc -framework Foundation)
 "${cc[@]}" -fno-objc-arc -c RealtimeVideo.c -o "$stage/RealtimeVideo.o"
 "$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk" \
-    -adhoc_codesign -no_fixup_chains -lSystem -framework CoreFoundation -framework VideoToolbox \
+    -adhoc_codesign -no_fixup_chains -lSystem -framework CoreFoundation -framework VideoToolbox -framework CoreMedia \
     -dylib -install_name @rpath/TuxRealtimeVideo.dylib -o "$stage/TuxRealtimeVideo.dylib" "$stage/RealtimeVideo.o"
 install -m755 "$stage/TuxRealtimeVideo.dylib" "$driver/TuxRealtimeVideo.dylib"
+"${cc[@]}" -fno-objc-arc -c LauncherGL.m -o "$stage/LauncherGL.o"
+"${link[@]}" -framework AppKit -dylib -install_name @rpath/TuxLauncherGL.dylib \
+    -o "$stage/TuxLauncherGL.dylib" "$stage/LauncherGL.o"
+install -m755 "$stage/TuxLauncherGL.dylib" "$driver/TuxLauncherGL.dylib"
 "${cc[@]}" -c TuxBridge.m -o "$stage/TuxBridge.o"
 "${link[@]}" -framework AppKit -framework ImageIO -framework CoreFoundation \
     -framework CoreAudio -framework CoreGraphics -o "$stage/TuxBridge" "$stage/TuxBridge.o"
@@ -81,6 +85,12 @@ for name in LinuxFiles.app TuxIndex.app TuxMetadata org.tuxintosh.metadata.plist
     mv -T -- "$stage/$name" "$driver/$name"
 done
 install -D -m755 "$stage/TuxBridge" "$driver/../bin/TuxBridge"
+
+# Optional companion shortcut. Installation requires an explicit one-shot request.
+"${cc[@]}" -fno-objc-arc -c skydive/OpenSkydive.c -o "$stage/OpenSkydive.o"
+"$ld" -arch x86_64 -platform_version macos 13.0 "$version" -syslibroot "$sdk" \
+    -adhoc_codesign -no_fixup_chains -lSystem -o "$stage/OpenSkydive" "$stage/OpenSkydive.o"
+install -D -m755 "$stage/OpenSkydive" "$driver/../bin/TuxOpenSkydive"
 
 screenshot="$driver/../bin/Tuxintosh Screenshot.app/Contents"
 install -D -m644 screenshot/Info.plist "$screenshot/Info.plist"

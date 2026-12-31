@@ -5,14 +5,14 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
-#include <sys/types.h>  // Apfelkern: pid_t
+#include <sys/types.h>  // Tuxintosh: pid_t
 
 namespace idroid::vm {
 
 #ifdef __x86_64__
-// Apfelkern: macOS for x86_64. Pages are 4 KiB, as the host's. The allocator's range (programs,
+// Tuxintosh: macOS for x86_64. Pages are 4 KiB, as the host's. The allocator's range (programs,
 // stacks, heaps) is the low one, as on arm64; the shared region and the commpage are far
-// above it, in the high range that arch/x86_64/start.c reserves (APFELKERN_HIGH_LO): fixed
+// above it, in the high range that arch/x86_64/start.c reserves (TUXINTOSH_HIGH_LO): fixed
 // addresses the allocator never gives out. Both ranges are the guest's (in_guest).
 inline constexpr uint64_t kPage = 0x1000;
 inline constexpr uint64_t kGuestLo = 0x100000000ull;    // 4 GiB: end of __PAGEZERO
@@ -93,14 +93,14 @@ inline bool range_in_guest(uint64_t a, uint64_t len) {
 }
 #endif
 
-// Apfelkern: the end of the low range, for code of later iDroid commits that asks for it
+// Tuxintosh: the end of the low range, for code of later iDroid commits that asks for it
 // (iDroid 5ebd970 makes it depend on the guest there). Fixed here.
 inline uint64_t guest_hi() { return kGuestHi; }
 
 // Reserves the whole range PROT_NONE. Called once, before anything else maps.
 void reserve_all();
 
-// Apfelkern: fork with a consistent, unlocked-on-return copy of the page map.
+// Tuxintosh: fork with a consistent, unlocked-on-return copy of the page map.
 pid_t fork_with_map_lock();
 
 // Drops every guest mapping and starts over (exec).
@@ -120,7 +120,7 @@ void clear_ro_cache_dirty();
 // Marks [addr, addr+len) used or free in the allocator (no host mapping change).
 void mark(uint64_t addr, uint64_t len, bool used);
 bool is_free(uint64_t addr, uint64_t len);
-// Apfelkern: true and the pages marked as used if all of [addr, addr+len) was free, in one
+// Tuxintosh: true and the pages marked as used if all of [addr, addr+len) was free, in one
 // step under the lock of the page bitmap.
 bool claim(uint64_t addr, uint64_t len);
 // Guest virtual bytes currently mapped (excluding the unused PROT_NONE reservation).

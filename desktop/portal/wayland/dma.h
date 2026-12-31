@@ -109,7 +109,16 @@ class Dma {
         create(c,r,0,w,h,f,fl);
     }
     static void makeParams(wl_client* c,wl_resource* r,uint32_t id){
-        static const struct zwp_linux_buffer_params_v1_interface iface{destroy,add,asyncCreate,create,nullptr};
+        // Newer wayland-protocols append a request for version 6. The global stops at
+        // version 4, so leave that entry out: it is null where the header has it.
+        static const auto iface=[]{
+            struct zwp_linux_buffer_params_v1_interface handlers{};
+            handlers.destroy=destroy;
+            handlers.add=add;
+            handlers.create=asyncCreate;
+            handlers.create_immed=create;
+            return handlers;
+        }();
         auto* v=wl_resource_create(c,&zwp_linux_buffer_params_v1_interface,wl_resource_get_version(r),id);
         if(!v){wl_client_post_no_memory(c);return;}
         wl_resource_set_implementation(v,&iface,new Params{owner(r)},[](wl_resource* p){delete params(p);});
@@ -188,8 +197,8 @@ public:
         (void)::send(socket,&f,sizeof f,MSG_DONTWAIT|MSG_NOSIGNAL);
     }
     void initialize(QWaylandCompositor& comp) {
-        if(qEnvironmentVariableIsSet("APFELKERN_SHM_ONLY"))return;
-        const auto path=qgetenv("APFELKERN_GPU_SOCKET");
+        if(qEnvironmentVariableIsSet("TUXINTOSH_SHM_ONLY"))return;
+        const auto path=qgetenv("TUXINTOSH_GPU_SOCKET");
         if(path.isEmpty())return;
         sockaddr_un sa{};sa.sun_family=AF_UNIX;
         if(!path.startsWith('/') || path.size()>=qsizetype(sizeof sa.sun_path))qFatal("dma: bad socket path");

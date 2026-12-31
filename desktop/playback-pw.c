@@ -187,7 +187,7 @@ int main(int argc,char **argv) {
         PW_KEY_NODE_VIRTUAL,"true",
         PW_KEY_PRIORITY_SESSION,"-100000",
         PW_KEY_PRIORITY_DRIVER,"0",
-        PW_KEY_NODE_LATENCY,"1024/48000",
+        PW_KEY_NODE_LATENCY,"256/48000",
         PW_KEY_NODE_AUTOCONNECT,"false",
         PW_KEY_AUDIO_CHANNELS,"2",
         "audio.position","[ FL FR ]",
@@ -196,7 +196,10 @@ int main(int argc,char **argv) {
         "node.always-process","false",
         "node.pause-on-idle","true",NULL);
     s.stream=pw_stream_new_simple(loop,name,props,&events,&s);
-    if(!s.stream || !pw_loop_add_io(loop,0,SPA_IO_IN|SPA_IO_ERR|SPA_IO_HUP,false,done,&s))return 1;
+    // A window can exit while its app is silent. No write means no EPIPE.
+    // Watch for reader loss without waking on a continuously writable pipe.
+    if(!s.stream || !pw_loop_add_io(loop,0,SPA_IO_IN|SPA_IO_ERR|SPA_IO_HUP,false,done,&s) ||
+            !pw_loop_add_io(loop,s.pipe,SPA_IO_ERR|SPA_IO_HUP,false,done,&s))return 1;
     uint8_t scratch[1024];
     struct spa_pod_builder b=SPA_POD_BUILDER_INIT(scratch,sizeof scratch);
     struct spa_audio_info_raw raw={
@@ -205,7 +208,7 @@ int main(int argc,char **argv) {
     };
     const struct spa_pod *format=spa_format_audio_raw_build(&b,SPA_PARAM_EnumFormat,&raw);
     if(!format||pw_stream_connect(s.stream,PW_DIRECTION_INPUT,PW_ID_ANY,
-                    PW_STREAM_FLAG_MAP_BUFFERS|PW_STREAM_FLAG_RT_PROCESS,&format,1)<0)return 1;
+                    PW_STREAM_FLAG_MAP_BUFFERS,&format,1)<0)return 1;
     spa_list_init(&s.links);
     s.registry=pw_core_get_registry(pw_stream_get_core(s.stream),PW_VERSION_REGISTRY,0);
     if(!s.registry)return 1;

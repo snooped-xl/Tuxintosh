@@ -36,7 +36,7 @@ Ledger ledger_of(uint64_t index);
 // A port naming entry `index` is gone (its last send right was released).
 void port_gone(uint64_t index);
 
-// Apfelkern: what the port of a memory entry carries (its kernel object data). The low bits
+// Tuxintosh: what the port of a memory entry carries (its kernel object data). The low bits
 // are the index of the entry. kEntryNoWrite is set if the entry was made without
 // VM_PROT_WRITE: XNU keeps a protection for each named entry, and mach_vm_map with a current
 // or maximum protection that the entry does not have returns KERN_INVALID_RIGHT. Chromium
@@ -45,7 +45,7 @@ inline constexpr uint64_t kEntryNoWrite = 1ull << 32;
 inline uint64_t entry_index(uint64_t data) { return data & 0xffffffffull; }
 inline bool entry_no_write(uint64_t data) { return (data & kEntryNoWrite) != 0; }
 
-// Apfelkern: a direct MIG call borrows the named entry until it has installed
+// Tuxintosh: a direct MIG call borrows the named entry until it has installed
 // a mapping or acquired a reference of its own. A pinned view keeps its root.
 class PortPin {
  public:

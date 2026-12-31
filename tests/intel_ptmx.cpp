@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: native Linux host-only test, no guest image.
+// Tuxintosh: native Linux host-only test, no guest image.
 // c++ -std=c++20 -O2 -Ikernel tests/intel_ptmx.cpp -o build/host/check-ptmx
 // Run the ordinary test on Linux and in a bubblewrap --dev /dev namespace.
 // In an isolated dummy /dev with a replaced alias, pass "reject".
@@ -15,7 +15,7 @@ void logf(const char*, ...) {}
 bool is_log_file(int, const char*) { return false; }
 }
 namespace d = idroid::darwin;
-namespace v = apfelkern::vfs;
+namespace v = tuxintosh::vfs;
 int main(int argc, char** argv) {
   const bool reject = argc == 2 && !strcmp(argv[1], "reject");
   assert(argc == 1 || reject);

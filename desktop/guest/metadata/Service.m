@@ -63,7 +63,7 @@ static void openSearch(xpc_connection_t client,xpc_object_t req,xpc_object_t rep
     }};
     // Let a burst of keystrokes settle before committing to a Core Spotlight
     // query. Complete superseded streams promptly, and skip late queued work.
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(panel?8:0)*NSEC_PER_MSEC),mainQ,^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW,(panel?24:0)*NSEC_PER_MSEC),mainQ,^{
         if(!provider||!streams[task]||pending>=16||(panel&&latestPanel!=task.unsignedLongLongValue)){
             deliver(nil);return;
         }

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: the file system events of the guest.
+// Tuxintosh: the file system events of the guest.
 //
 // fseventsd reads the changes of the file system from the kernel and tells each program
 // that watches a folder (the Finder for each folder that it shows). It opens
@@ -55,7 +55,7 @@
 #include "signals.h"
 #include "vm.h"
 
-namespace apfelkern::fsevents {
+namespace tuxintosh::fsevents {
 namespace {
 using namespace idroid;
 
@@ -535,4 +535,4 @@ bool stream_ioctl(int fd, uint32_t request, uint64_t arg, int* result) {
   return true;
 }
 
-}  // namespace apfelkern::fsevents
+}  // namespace tuxintosh::fsevents

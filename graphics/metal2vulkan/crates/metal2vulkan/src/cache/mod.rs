@@ -60,8 +60,8 @@ mod tests;
 /// unchanged version, and its bless records the version. Independent of the crate's version and of
 /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
 /// history.
-// Apfelkern: reserve the AP range so the fork cannot reuse upstream lowerings.
-pub const SEMANTICS_VERSION: u32 = 0x4150_0003;
+// Tuxintosh: reserve the AP range so the fork cannot reuse upstream lowerings.
+pub const SEMANTICS_VERSION: u32 = 0x4150_0005;
 
 /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
 /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
@@ -94,7 +94,7 @@ pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
 /// changes no behaviour, and then updates that hash alone with the commit saying why, or changes
 /// behaviour and also bumps this version. The commit that bumps it says what changed; this comment
 /// keeps no history.
-// Apfelkern: stage the encoder scale for guarded Constant tessellation factors.
+// Tuxintosh: stage the encoder scale for guarded Constant tessellation factors.
 pub const RUNTIME_VERSION: u32 = 0x4150_0004;
 
 /// Writes a digest as lowercase hex.

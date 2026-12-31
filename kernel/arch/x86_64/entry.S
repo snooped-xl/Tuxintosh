@@ -89,7 +89,7 @@ idroid_guest_cas32_recover:
 //   every other register, the stack and the SSE state as the guest has them.
 // A real `syscall` destroys rcx and r11 too, so the guest expects nothing in them.
 // The thread's ThreadHost is found through the host's thread pointer (fs), which guest
-// code never changes: apfelkern_fast_th is a thread-local variable of signals.cpp.
+// code never changes: tuxintosh_fast_th is a thread-local variable of signals.cpp.
 // The guest's registers go into th->fast_uc, laid out as the signal handler's ucontext, so
 // trap::dispatch and all it calls (signal delivery, fork, sigreturn) work on it unchanged.
 // The way out restores every register, the flags and the SSE state from there: a call
@@ -120,8 +120,8 @@ idroid_guest_cas32_recover:
     .globl idroid_fast_syscall_entry
     .type idroid_fast_syscall_entry, @function
 idroid_fast_syscall_entry:
-    movq %r11, %fs:apfelkern_fast_restart@tpoff
-    movq %fs:apfelkern_fast_th@tpoff, %r11
+    movq %r11, %fs:tuxintosh_fast_restart@tpoff
+    movq %fs:tuxintosh_fast_th@tpoff, %r11
     movq %r8,  G(G_R8)(%r11)
     movq %r9,  G(G_R9)(%r11)
     movq %r10, G(G_R10)(%r11)
@@ -141,7 +141,7 @@ idroid_fast_syscall_entry:
     fxsave64 TH_FAST_Q(%r11)
     // The host stack: inside the thread's block, so current_thread() and the alternate
     // signal stack both know it. Nothing was written under the guest's stack pointer.
-    leaq APFELKERN_X86_HOST_STACK_SIZE - 32(%r11), %rsp
+    leaq TUXINTOSH_X86_HOST_STACK_SIZE - 32(%r11), %rsp
     pushfq
     popq G(G_EFL)(%r11)
     cld
@@ -152,10 +152,10 @@ idroid_fast_syscall_entry:
 
     // Back (also in a forked child, and in a workqueue thread that starts over).
     movq %rsp, %r11
-    andq $~(APFELKERN_X86_HOST_STACK_SIZE - 1), %r11
+    andq $~(TUXINTOSH_X86_HOST_STACK_SIZE - 1), %r11
     fxrstor64 TH_FAST_Q(%r11)
     movq G(G_RIP)(%r11), %rax
-    movq %rax, %fs:apfelkern_fast_pc@tpoff
+    movq %rax, %fs:tuxintosh_fast_pc@tpoff
     pushq G(G_EFL)(%r11)
     popfq
     movq G(G_R8)(%r11), %r8
@@ -174,7 +174,7 @@ idroid_fast_syscall_entry:
     movq G(G_RCX)(%r11), %rcx
     movq G(G_RSP)(%r11), %rsp
     movq G(G_R11)(%r11), %r11
-    jmp *%fs:apfelkern_fast_pc@tpoff
+    jmp *%fs:tuxintosh_fast_pc@tpoff
     .size idroid_fast_syscall_entry, .-idroid_fast_syscall_entry
 
     .section .note.GNU-stack,"",@progbits

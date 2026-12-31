@@ -2,7 +2,7 @@
 
 package main
 
-// Apfelkern: the x86_64 shared cache. The universal Mac firmware carries, beside the arm64e
+// Tuxintosh: the x86_64 shared cache. The universal Mac firmware carries, beside the arm64e
 // cache iDroid prepares (cache.go), the cache of the x86_64 slices: the one Rosetta's
 // processes map on an Apple Silicon Mac. ikernel on an x86_64 host maps it at its unslid
 // base and runs it as it is, so the preparation is the rebase alone:

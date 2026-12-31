@@ -9,4 +9,4 @@ tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 read -r -a flags <<<"$(pkg-config --cflags --libs x11 xi xfixes)"
 "${CC:-cc}" -O2 -Wall -Wextra -Werror "$here/xgrab.c" -o "$tmp/xgrab" "${flags[@]}"
-python3 -IB "$here/xgrab.py" "$out" "$tmp/xgrab"
+python3 -IB "$here/xgrab.py" "$out" "$tmp/xgrab" "${@:2}"

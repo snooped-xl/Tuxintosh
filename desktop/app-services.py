@@ -80,7 +80,12 @@ class Worker:
 class Services:
     def __init__(self,root,log,write):
         self.box=Path(root)/'Users/darwin/Library/Caches/Apfelkern/TuxBridge'
-        self.playback=runpy.run_path(str(HERE/'playback.py'))['Playback'](self.box)
+        playback=runpy.run_path(str(HERE/'playback.py'))
+        self.playback=playback['Playback'](self.box)
+        self.window_playback=playback['WindowPlayback']
+        self.routes={}
+        self.pending={}
+        self.suspended=False
         self.log=log
         self.write=write
         self.apps={}
@@ -114,15 +119,60 @@ class Services:
             except OSError:continue
         self.active=active
 
+    def window(self,inst,pid):
+        if not pid:return
+        route=self.routes.get(inst.app_id)
+        if inst.host_pid==pid and (not route or route.reader==pid or inst.app_id in self.pending):return
+        inst.host_pid=pid
+        if inst.meta.get('_session') or os.environ.get('TUX_WINDOW_AUDIO','1')!='1':return
+        if route:
+            self._reassign(inst,route,time.monotonic())
+        elif not getattr(inst,'service_token',None) and self.enabled():
+            try:self.routes[inst.app_id]=self.window_playback(inst.portal,pid)
+            except (OSError,ValueError,RuntimeError):
+                if self.log:self.log('Per-window playback unavailable')
+
+    def _reassign(self,inst,route,now,attempt=0):
+        # A running app inherited a particular sink name and config. Retire
+        # only the previous reader, even when the new endpoint cannot be made.
+        self.pending.pop(inst.app_id,None)
+        token=getattr(inst,'service_token',None)
+        try:route.publish(inst.host_pid)
+        except (OSError,ValueError,RuntimeError):
+            route.retire()
+            if token not in self.apps:
+                self._discard(inst)
+                return
+            delays=(.25,1,3)
+            if attempt<len(delays):
+                self.pending[inst.app_id]=(inst,attempt+1,now+delays[attempt])
+            elif self.log:self.log('Per-window playback unavailable until the next reopen')
+        if token in self.apps:
+            self.volume.send({'route':token,'sink':route.name if route.reader else None})
+
+    def _discard(self,inst):
+        key=getattr(inst,'app_id',None)
+        self.pending.pop(key,None)
+        route=self.routes.pop(key,None)
+        if route:
+            route.close()
+            token=getattr(inst,'service_token',None)
+            if token in self.apps:self.volume.send({'route':token,'sink':None})
+
     def _send_app(self,w,token):
         inst,pid=self.apps[token]
         msg={'add':token,'pid':pid}
         if w is self.tray:msg.update(title=str(inst.meta.get("name") or "")[:180],
                                      icon=str(inst.meta.get("icon") or "")[:384])
+        if w is self.volume:
+            route=self.routes.get(getattr(inst,'app_id',None))
+            if route and route.reader:msg['sink']=route.name
         w.send(msg)
 
     def prepare(self,inst,env,native=True):
-        if not self.enabled():return
+        if not self.enabled():
+            self._discard(inst)
+            return
         inst.service_token=secrets.token_hex(16)
         mark_audio(env,inst.service_token)
         # Use the manager's runtime, never a private per-app display or arbitrary
@@ -131,7 +181,8 @@ class Services:
         if env.get('DBUS_SESSION_BUS_ADDRESS'):
             self.env['DBUS_SESSION_BUS_ADDRESS']=env['DBUS_SESSION_BUS_ADDRESS']
         self.idle=0
-        self.playback.prepare(env,self.env,native=native)
+        if self.suspended:self.next_check=0
+        # Start the sink alongside the tray worker. Either can be ready first.
         self.tick(time.monotonic(),starting=True)
         p=self.tray.process
         if p and not self.tray.ready:
@@ -139,6 +190,16 @@ class Services:
             try:select.select([p.stdout],[],[],.45)
             except (ValueError,OSError):pass
             self.tick(time.monotonic(),starting=True)
+        # Choose the app's route only after the wait. The reader can appear
+        # or disappear during startup, and tick() can close these services.
+        if self.suspended:
+            self._discard(inst)
+        elif self.env is not None:
+            route=self.routes.get(getattr(inst,'app_id',None))
+            if route:
+                if route.acquire(env,self.env,native):return
+                self._discard(inst)
+            self.playback.prepare(env,self.env,native=native)
 
     def add(self,inst):
         token=getattr(inst,'service_token',None)
@@ -148,6 +209,7 @@ class Services:
         self.tick(time.monotonic())
 
     def remove(self,inst):
+        self._discard(inst)
         token=getattr(inst,'service_token',None)
         if token not in self.apps:return
         self.sync(self.active-{token})
@@ -162,32 +224,38 @@ class Services:
         if self.resident(inst):self.tray.send({'raise':inst.service_token})
 
     def tick(self,now,starting=False):
-        if self.env is None:
-            if (self.enabled() and os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0' and
-                    os.environ.get('DBUS_SESSION_BUS_ADDRESS','').startswith(('unix:path=','unix:abstract='))):
-                self.env=os.environ.copy()
-            else:
-                return
-        keep_tray = os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0'
+        if self.env is None:return
         if not self.apps and not starting:
             if not self.idle:self.idle=now+8
             if now>=self.idle:
-                if keep_tray:
-                    self.volume.close()
-                    self.playback.close()
-                else:
-                    self.close()
-                    return
-        if now>=self.next_check:
-            if not self.enabled():
                 self.close()
                 return
-            self.next_check=now+2
-        if self.apps or starting:
-            self.playback.tick(self.env)
+        if now>=self.next_check:
+            unavailable=not self.enabled()
+            if unavailable and not self.apps:
+                self.close()
+                return
+            if unavailable and not self.suspended:
+                # Stop publishing while the shared bridge is unavailable.
+                # Preserve identities, process configs and the tray grace
+                # period so recovery does not depend on a new app launch.
+                for w in self.workers:w.close()
+                self.playback.suspend()
+                for route in self.routes.values():route.suspend()
+                self.expire=now+6
+            self.suspended=unavailable
+            self.next_check=now+(.5 if unavailable else 2)
+        if self.suspended:
+            if self.expire and now>=self.expire:
+                self.sync(set())
+                self.expire=0
+            return
+        self.playback.tick(self.env)
+        for key,(inst,attempt,due) in list(self.pending.items()):
+            if now>=due:self._reassign(inst,self.routes[key],now,attempt)
+        for route in self.routes.values():route.tick(self.env)
         for w in self.workers:
-            allow_idle = (w is self.tray and keep_tray)
-            if w.process is None and (now<w.retry or (not starting and not self.apps and not allow_idle)):continue
+            if w.process is None and (now<w.retry or (not starting and not self.apps)):continue
             try:
                 if not w.process:
                     w.start(self.box,self.env)
@@ -208,6 +276,11 @@ class Services:
     def close(self):
         self.sync(set())
         for w in self.workers:w.close()
+        for route in self.routes.values():route.close()
+        self.routes.clear()
+        self.pending.clear()
+        self.suspended=False
+        self.next_check=0
         self.playback.close()
         self.env=None
         self.idle=self.expire=0

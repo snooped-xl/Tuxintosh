@@ -42,6 +42,22 @@ int main() {
       const uint64_t phase = start + (i * second + rate - 1) / rate;
       const uint64_t due = start + ((i + 1) * second + rate - 1) / rate;
       const uint64_t next = start + ((i + 2) * second + rate - 1) / rate;
+      const uint64_t prepare = PanelVBlank::prepareAt(due, rate);
+      assert(phase < prepare && prepare < due && due - prepare <= 4200000);
+      assert((due - prepare) * 3 <= due - phase);
+      if (rate == 72) assert(due - prepare == 4200000);
+      assert(PanelVBlank::prepareAt(0, rate) == 0);
+      PanelReadbackSlot left, right;
+      assert(left.available(phase, rate));
+      left.take(phase, rate);
+      assert(!left.available(phase, rate) && !left.available(due-1, rate));
+      assert(right.available(due-1, rate));
+      right.take(due-1, rate);
+      assert(left.available(due, rate) && right.available(due, rate));
+      left.take(due+1, rate);
+      assert(!left.available(next-1, rate) && left.available(next, rate));
+      left.take(next+2*second, rate);
+      assert(!left.available(next+2*second+1, rate));
       vbl = {};
       vbl.schedule(phase, rate, false, false);
       assert(vbl.due == due && vbl.next == next);  // Paced commits, including second rollover.

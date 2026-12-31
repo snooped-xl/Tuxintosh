@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: an application from a .xip archive into the Applications folder of a root.
+// Tuxintosh: an application from a .xip archive into the Applications folder of a root.
 // Apple distributes Xcode in this form.
 //
 //	NAME.xip        a xar archive with two files, Content and Metadata
@@ -225,7 +225,7 @@ func installXip(source io.ReaderAt, dir string, list bool) (apps []string, files
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, 0, 0, err
 	}
-	stage := filepath.Join(dir, ".apfelkern-xip-new")
+	stage := filepath.Join(dir, ".tuxintosh-xip-new")
 	if err := removeTree(stage); err != nil {
 		return nil, 0, 0, err
 	}
@@ -242,7 +242,7 @@ func installXip(source io.ReaderAt, dir string, list bool) (apps []string, files
 		return nil, files, size, err
 	}
 	for _, e := range entries {
-		final, old := filepath.Join(dir, e.Name()), filepath.Join(dir, "."+e.Name()+".apfelkern-old")
+		final, old := filepath.Join(dir, e.Name()), filepath.Join(dir, "."+e.Name()+".tuxintosh-old")
 		if err := removeTree(old); err != nil {
 			return apps, files, size, err
 		}

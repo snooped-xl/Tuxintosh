@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: jobs that pruneMacLaunchd takes out and an Intel root needs.
+// Tuxintosh: jobs that pruneMacLaunchd takes out and an Intel root needs.
 package main
 
 import (
@@ -32,7 +32,7 @@ var intelDisabledAgents = map[string]string{
 	"com.apple.BTServer.cloudpairing": "/System/Library/LaunchAgents/com.apple.cloudpaird.plist",
 }
 
-// Apfelkern: heard retries the hearing accessory service continuously if its
+// Tuxintosh: heard retries the hearing accessory service continuously if its
 // provider (normally cloudpaird) is missing. Keep the agent when another job
 // offers this service. Normal speaker and microphone jobs are independent.
 const hearingAgent = "/System/Library/LaunchAgents/com.apple.accessibility.heard.plist"
@@ -103,7 +103,7 @@ const (
 const powerJob = "/System/Library/LaunchDaemons/com.apple.powerd.plist"
 const powerProgram = "/System/Library/CoreServices/powerd.bundle/powerd"
 
-// Apfelkern: the guest power manager owns the Mach services required by
+// Tuxintosh: the guest power manager owns the Mach services required by
 // IOPMAssertionCreateWithName. Leave alternate providers and custom jobs
 // alone. The optional service is absent from some firmware versions.
 func checkIntelPower(root string, origJobs, jobs map[string]any) error {

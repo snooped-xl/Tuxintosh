@@ -143,7 +143,7 @@ func TestTrustAndDisplay(t *testing.T) {
 	if builtinAskpass("# Path askpass /usr/bin/foo") {
 		t.Fatal("disabled config active")
 	}
-	for _, s := range []string{"../wayland-0", "/tmp/socket", "apfelkern-0", "wayland-0/x", "wayland-0\n"} {
+	for _, s := range []string{"../wayland-0", "/tmp/socket", "tuxintosh-0", "wayland-0/x", "wayland-0\n"} {
 		if waylandName.MatchString(s) {
 			t.Fatal("unsafe display name")
 		}

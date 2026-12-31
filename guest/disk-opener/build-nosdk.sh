@@ -1,19 +1,20 @@
 #!/bin/sh
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Build Apfelkern Disk Image Opener.app and apfelkern-disk without MacOSX.sdk.
+# Build Tuxintosh Disk Image Opener.app and apfelkern-disk without MacOSX.sdk.
 set -eu
 cd "$(dirname "$0")"
 CLANG=${CLANG:-clang}
 LD64=${LD64:-ld64.lld}
 if ! command -v "$LD64" >/dev/null; then
-    for candidate in "$HOME"/Android/Sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld; do
+    for candidate in "${ANDROID_NDK:-}"/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld \
+                     "$HOME"/Android/Sdk/ndk/*/toolchains/llvm/prebuilt/linux-x86_64/bin/ld64.lld; do
         if [ -x "$candidate" ]; then LD64="$candidate"; break; fi
     done
 fi
-command -v "$LD64" >/dev/null || { echo "build-nosdk.sh: no $LD64 (install lld)" >&2; exit 1; }
+command -v "$LD64" >/dev/null || { echo "build-nosdk.sh: no $LD64 (install lld or set ANDROID_NDK)" >&2; exit 1; }
 
-app="$PWD/Apfelkern Disk Image Opener.app/Contents"
-exe="$app/MacOS/ApfelkernDiskImageOpener"
+app="$PWD/Tuxintosh Disk Image Opener.app/Contents"
+exe="$app/MacOS/TuxintoshDiskImageOpener"
 mkdir -p "$app/MacOS" "$app/Resources" "$PWD/build"
 cp Info.plist "$app/Info.plist"
 

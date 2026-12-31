@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Only render into Apfelkern Speakers. The HAL mixes native and bridged
+// Only render into Tuxintosh Speakers. The HAL mixes native and bridged
 // playback and applies its output gain. No input device or tap is opened.
 #include "Playback.h"
 #include <pthread.h>
+#include <poll.h>
 #include <time.h>
 static TXPlayback txPlayer;
 static uint64_t txPlaybackMS(void){
@@ -56,6 +57,19 @@ static bool txPlaybackPipe(int box,const struct stat *pipe){
         !fstatat(box,"playback",&st,AT_SYMLINK_NOFOLLOW) &&
         st.st_dev==pipe->st_dev && txPlaybackEndpoint(&st,pipe);
 }
+// The shared bridge uses its original daemon-scoped active file. A window
+// owner can additionally bind the endpoint to a particular launch request.
+typedef struct {
+    bool (*owns)(int box,const char *root);
+    const char *root;
+    _Atomic bool *stop;
+} TXPlaybackScope;
+static bool txOwnedPlayback(int box,const struct stat *pipe,const TXPlaybackScope *scope){
+    return txPlaybackPipe(box,pipe) && (!scope || scope->owns(box,scope->root));
+}
+static bool txStopped(const TXPlaybackScope *scope){
+    return scope && atomic_load(scope->stop);
+}
 static bool txPlaybackReady(int box){
     const char *tmp=".playback-stage";
     unlinkat(box,tmp,0);
@@ -69,25 +83,27 @@ static bool txPlaybackReady(int box){
     return true;
 }
 static void txPlayStream(int box,int fd,const struct stat *pipe,
-                         AudioDeviceID device,AudioDeviceIOProcID proc){
+                         AudioDeviceID device,AudioDeviceIOProcID proc,const TXPlaybackScope *scope){
     struct pollfd wait={.fd=fd,.events=POLLIN};
     bool running=false;
     uint64_t checked=0,lastWrite=0,primed=0,health=0;
     unsigned ticks=atomic_load(&txPlayer.ticks);
-    for(;;){
+    while(!txStopped(scope)){
         int rc=poll(&wait,1,primed?3:running?40:300);
         if(rc<0 && errno==EINTR)continue;
         if(rc<0 || (wait.revents&(POLLNVAL|POLLERR|POLLHUP)) || atomic_load(&txPlayer.failed))break;
         uint64_t now=txPlaybackMS();
         if(now-checked>=500){
             AudioDeviceID current=0;
-            if(!txPlaybackPipe(box,pipe) ||
+            if(!txOwnedPlayback(box,pipe,scope) ||
                !txGetControl(kAudioObjectSystemObject,&txDefaultOut,&current,sizeof current) ||
                current!=device)break;
             checked=now;
         }
         if(rc){
-            ssize_t n=read(fd,txPlayer.bytes+txPlayer.partial,sizeof(txPlayer.bytes)-txPlayer.partial);
+            unsigned partial=txPlayer.partial;
+            if(partial>=TXFrameBytes)break;
+            ssize_t n=read(fd,txPlayer.bytes+partial,sizeof(txPlayer.bytes)-partial);
             if(n<0 && (errno==EINTR || errno==EAGAIN))continue;
             if(n<=0)break;
             txAcceptPCM(&txPlayer,(unsigned)n);
@@ -109,14 +125,13 @@ static void txPlayStream(int box,int fd,const struct stat *pipe,
             }
         }
     }
-    if(txPlaybackPipe(box,pipe))unlinkat(box,"playback-ready",0);
+    if(txOwnedPlayback(box,pipe,scope))unlinkat(box,"playback-ready",0);
     if(running)AudioDeviceStop(device,proc);
 }
-static void *txPlaybackThread(void *arg){
-    int box=(int)(intptr_t)arg;
+static bool txPlaybackRun(int box,const TXPlaybackScope *scope){
     struct stat pipe;
-    if(fstatat(box,"playback",&pipe,AT_SYMLINK_NOFOLLOW) || !txPlaybackPipe(box,&pipe))return NULL;
-    while(txPlaybackPipe(box,&pipe)){
+    if(fstatat(box,"playback",&pipe,AT_SYMLINK_NOFOLLOW))return true;
+    while(!txStopped(scope) && txOwnedPlayback(box,&pipe,scope)){
         unlinkat(box,"playback-ready",0);
         AudioDeviceID device=0;
         AudioDeviceIOProcID proc=NULL;
@@ -127,16 +142,24 @@ static void *txPlaybackThread(void *arg){
             int fd=openat(box,"playback",O_NONBLOCK|O_RDWR|O_CLOEXEC|O_NOFOLLOW);
             struct stat st;
             if(fd>=0 && !fstat(fd,&st) && txPlaybackEndpoint(&st,&pipe) &&
-               txPlaybackPipe(box,&pipe) && txPlaybackReady(box))
-                txPlayStream(box,fd,&pipe,device,proc);
+               !txStopped(scope) && txOwnedPlayback(box,&pipe,scope) && txPlaybackReady(box))
+                txPlayStream(box,fd,&pipe,device,proc,scope);
             if(fd>=0)close(fd);
-            if(AudioDeviceDestroyIOProcID(device,proc)!=noErr)return NULL;
+            if(AudioDeviceDestroyIOProcID(device,proc)!=noErr)return false;
         }
-        sleep(2);
+        if(!scope)sleep(2);
+        else {
+            if(!txOwnedPlayback(box,&pipe,scope))break;
+            for(unsigned n=0;n<20 && !txStopped(scope);n++)usleep(100000);
+        }
     }
+    return true;
+}
+static void *txPlaybackThread(void *arg){
+    txPlaybackRun((int)(intptr_t)arg,NULL);
     return NULL;
 }
-static void txStartPlayback(int box){
+static inline void txStartPlayback(int box){
     struct stat st;
     if(fstatat(box,"playback",&st,AT_SYMLINK_NOFOLLOW) || !S_ISFIFO(st.st_mode))return;
     pthread_t thread;

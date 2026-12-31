@@ -2,6 +2,7 @@
 
 #include "PanelView.h"
 
+#include <QApplication>
 #include <QCursor>
 #include <QGuiApplication>
 #include <QEvent>
@@ -16,6 +17,7 @@
 #include <QMimeData>
 #include <QUrl>
 #include <QWheelEvent>
+#include <QWindow>
 
 #include "PanelLink.h"
 #include "GpuPanel.h"
@@ -101,7 +103,7 @@ quint32 capturedUsage(const QKeyEvent* e) {
     0x5a, 0x5b, 0x62, 0x63, 0, 0, 0x64, 0x44, 0x45, 0,
     0, 0, 0, 0, 0, 0, 0x58, 0xe4, 0x54, 0x46,
     0xe6, 0, 0x4a, 0x52, 0x4b, 0x50, 0x4f, 0x4d, 0x51, 0x4e,
-    0x49, 0x4c, 0, 0, 0, 0, 0, 0x67, 0, 0x48,
+    0x49, 0x4c, 0, 0x7f, 0x81, 0x80, 0, 0x67, 0, 0x48,
     0, 0x85, 0, 0, 0, 0xe3, 0xe7, 0x65
   };
   if (e->nativeScanCode() >= 8 && QGuiApplication::platformName() == QStringLiteral("xcb")) {
@@ -110,37 +112,6 @@ quint32 capturedUsage(const QKeyEvent* e) {
     if (code >= 183 && code <= 194) return 0x68 + code - 183;
   }
   return hidUsage(e->key());
-}
-
-// USB HID Consumer Control (usage page 0x0c) for hardware media/volume keys so
-// macOS displays its native volume HUD and routes Play/Pause/Next/Prev to media apps.
-quint32 consumerUsage(const QKeyEvent* e) {
-  if (e->nativeScanCode() >= 8 && QGuiApplication::platformName() == QStringLiteral("xcb")) {
-    switch (e->nativeScanCode() - 8) {
-      case 113: return 0xe2;  // KEY_MUTE -> Mute
-      case 114: return 0xea;  // KEY_VOLUMEDOWN -> Volume Decrement
-      case 115: return 0xe9;  // KEY_VOLUMEUP -> Volume Increment
-      case 163: return 0xb5;  // KEY_NEXTSONG -> Scan Next Track
-      case 164:               // KEY_PLAYPAUSE
-      case 200:               // KEY_PLAYCD
-      case 201: return 0xcd;  // KEY_PAUSECD -> Play/Pause
-      case 165: return 0xb6;  // KEY_PREVIOUSSONG -> Scan Previous Track
-      case 166: return 0xb7;  // KEY_STOPCD -> Stop
-      default: break;
-    }
-  }
-  switch (e->key()) {
-    case Qt::Key_VolumeMute: return 0xe2;
-    case Qt::Key_VolumeDown: return 0xea;
-    case Qt::Key_VolumeUp: return 0xe9;
-    case Qt::Key_MediaTogglePlayPause:
-    case Qt::Key_MediaPlay:
-    case Qt::Key_MediaPause: return 0xcd;
-    case Qt::Key_MediaNext: return 0xb5;
-    case Qt::Key_MediaPrevious: return 0xb6;
-    case Qt::Key_MediaStop: return 0xb7;
-    default: return 0;
-  }
 }
 
 // Apple uses the number row, even when Shift has changed Qt's logical key
@@ -248,7 +219,6 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
     else requestCapture();
   });
   setFocusPolicy(Qt::StrongFocus);
-  setAttribute(Qt::WA_InputMethodEnabled, false);
   setMouseTracking(true);
   setMinimumSize(320, 200);
   sampleTimer_.setTimerType(Qt::PreciseTimer);
@@ -258,10 +228,14 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
   // path as the default for software unless throughput testing was requested.
   if (gpu_ || unpaced_) link_->enableNativeFrames(gpu_ != nullptr);
   if (!gpu_) return;
+  if (!secondary_) connect(link_, &PanelLink::gpuFrame, gpu_, &GpuPanel::receiveGpu);
   connect(gpu_, &QOpenGLWidget::frameSwapped, this, &PanelView::framePresented);
+  if (timing_.staging())
+    connect(gpu_, &QOpenGLWidget::aboutToCompose, this, [this] { timing_.composing(); });
   connect(gpu_, &GpuPanel::renderer, this, &PanelView::rendererChanged);
   connect(gpu_, &GpuPanel::failed, this, [this] {
     if (!gpu_) return;
+    if (gpu_->showingGpu()) image_ = {};
     gpu_->hide();
     gpu_->deleteLater();
     gpu_ = nullptr;
@@ -269,6 +243,7 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
     if (image_.format() == QImage::Format_RGB32) {
       for (int y = 0; y < image_.height(); ++y) {
         QRgb* p = reinterpret_cast<QRgb*>(image_.scanLine(y));
+        if (!p) break;  // Detaching a borrowed image can fail under pressure.
         for (int x = 0; x < image_.width(); ++x) p[x] |= 0xff000000u;
       }
     }
@@ -302,8 +277,8 @@ void PanelView::setPerformanceOverlay(bool enabled) {
   }
   // Start a fresh sample on every enable, excluding all time the label was hidden.
   delivered_ = sampled_ = painted_ = presented_ = 0;
-  drawn_ = rendered_ = intervals_ = uploads_ = 0;
-  intervalNs_ = uploadNs_ = sampleNs_ = 0;
+  drawn_ = rendered_ = intervals_ = 0;
+  intervalNs_ = sampleNs_ = 0;
   lastPresentNs_ = -1;
   clock_.start();
   sampleTimer_.start(1000);
@@ -330,22 +305,25 @@ void PanelView::positionOverlay() {
 // coalesced into one draw. Count that draw once, only when it reaches a swap.
 // Resizing, exposing the window and repainting the label do not add frames.
 void PanelView::framePainted() {
+  if (gpu_) timing_.painted(image_.width(), image_.height());
   if (!sampleTimer_.isActive() || painted_ == delivered_) return;
   painted_ = delivered_;
   ++drawn_;
 }
 
 void PanelView::framePresented() {
+  if (timing_.pending() && gpu_ && on_ && !image_.isNull()) {
+    const QWindow* top = window()->windowHandle();
+    timing_.swapped(secondary_, isVisible() && top && top->isExposed() &&
+                    top->windowState() != Qt::WindowMinimized);
+  }
   if (!sampleTimer_.isActive() || !on_ || image_.isNull() || presented_ == painted_) return;
   presented_ = painted_;
   ++rendered_;
   const qint64 now = clock_.nsecsElapsed();
   if (lastPresentNs_ >= 0) {
-    const qint64 dt = now - lastPresentNs_;
-    if (dt < 50000000) {
-      intervalNs_ += dt;
-      ++intervals_;
-    }
+    intervalNs_ += now - lastPresentNs_;
+    ++intervals_;
   }
   lastPresentNs_ = now;
 }
@@ -372,22 +350,20 @@ void PanelView::samplePerformance() {
     overlay_->setText(text);
     positionOverlay();
   }
-  const double uploadMs = uploads_ ? uploadNs_ / (1e6 * uploads_) : 0.0;
-  qInfo().noquote() << QStringLiteral("Apfelkern performance t_ms=%1 elapsed_ms=%2 rendered=%3 delivered=%4 "
-                                     "rendered_fps=%5 delivered_fps=%6 target_hz=%7 frame_ms=%8 upload_ms=%9 renderer=%10 "
-                                     "draws=%11 draw_fps=%12 idle=%13 unpaced=%14")
+  qInfo().noquote() << QStringLiteral("Tuxintosh performance t_ms=%1 elapsed_ms=%2 rendered=%3 delivered=%4 "
+                                     "rendered_fps=%5 delivered_fps=%6 target_hz=%7 frame_ms=%8 renderer=%9 "
+                                     "draws=%10 draw_fps=%11 idle=%12 unpaced=%13")
                            .arg(now / 1000000).arg(elapsed / 1e6, 0, 'f', 2).arg(rendered_).arg(received)
                            .arg(fps, 0, 'f', 2).arg(incoming, 0, 'f', 2).arg(targetHz_)
                            .arg(intervals_ ? QString::number(ms, 'f', 3) : QStringLiteral("na"))
-                           .arg(uploads_ ? QString::number(uploadMs, 'f', 3) : QStringLiteral("na"))
                            .arg(gpu_ ? QStringLiteral("OpenGL") : QStringLiteral("QPainter"))
                            .arg(drawn_).arg(drawFps, 0, 'f', 2).arg(int(idle)).arg(int(unpaced_));
   if (!rendered_) lastPresentNs_ = -1;
-  drawn_ = rendered_ = intervals_ = uploads_ = 0;
-  intervalNs_ = uploadNs_ = 0;
+  drawn_ = rendered_ = intervals_ = 0;
+  intervalNs_ = 0;
 }
 
-void PanelView::setFrame(const QImage& image) {
+void PanelView::setFrame(const QImage& image, QRect area) {
   // A failed GL context can leave a native connection delivering BGRX.
   // The raster path needs opaque alpha even when the packet is a full picture.
   if (!gpu_ && image.format() == QImage::Format_RGB32) {
@@ -395,9 +371,10 @@ void PanelView::setFrame(const QImage& image) {
              QByteArrayView(reinterpret_cast<const char*>(image.constBits()), image.sizeInBytes()));
     return;
   }
+  if (gpu_) timing_.received();
   const bool resized = image.size() != image_.size();
   image_ = image;
-  repaintArea(image_.rect(), resized);
+  repaintArea(resized || area.isEmpty() ? image_.rect() : area, resized);
 }
 
 void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
@@ -407,8 +384,12 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
     image_ = QImage(canvas, QImage::Format_RGB32);
   }
   if (image_.isNull()) return;
+  if (gpu_) timing_.received();
   const int stride = 4 * area.width();
-  auto* dst = image_.scanLine(area.y()) + 4 * area.x();
+  // A read-only shared image detaches on the first small patch.
+  auto* line = image_.scanLine(area.y());
+  if (!line) return;
+  auto* dst = line + 4 * area.x();
   const qsizetype pitch = image_.bytesPerLine();
   if (pitch == stride) {
     memcpy(dst, bytes.data(), bytes.size());
@@ -423,37 +404,6 @@ void PanelView::setPatch(QSize canvas, QRect area, QByteArrayView bytes) {
     }
   }
   repaintArea(area, resized);
-}
-
-void PanelView::clearShm() {
-  if (gpu_) gpu_->clearPendingShm();
-}
-
-void PanelView::setShmPatch(QSize canvas, QRect area, const uchar* bytes, qsizetype size,
-                            quint32 seq, quint32* consumedSeq) {
-  const bool resized = image_.size() != canvas;
-  if (!gpu_ || !gpu_->isReady() || (resized && area != QRect(QPoint(), canvas))) {
-    setPatch(canvas, area, QByteArrayView(reinterpret_cast<const char*>(bytes), size));
-    if (consumedSeq) __atomic_store_n(consumedSeq, seq, __ATOMIC_RELEASE);
-    return;
-  }
-  if (resized || image_.format() != QImage::Format_RGB32) {
-    image_ = QImage(canvas, QImage::Format_RGB32);
-    requestCapture();
-    updateGeometry();
-    positionOverlay();
-    refreshHostCursor();
-  }
-  if (sampleTimer_.isActive()) ++delivered_;
-  if (gpu_->geometry() != rect()) gpu_->setGeometry(rect());
-  if (!gpu_->queueShm(canvas, area, bytes, seq, consumedSeq)) {
-    setPatch(canvas, area, QByteArrayView(reinterpret_cast<const char*>(bytes), size));
-    if (consumedSeq) __atomic_store_n(consumedSeq, seq, __ATOMIC_RELEASE);
-  }
-}
-
-void PanelView::flushFrame() {
-  if (gpu_) gpu_->flushUpdate();
 }
 
 void PanelView::repaintArea(QRect area, bool resized) {
@@ -486,9 +436,10 @@ void PanelView::resizeEvent(QResizeEvent* e) {
 }
 
 void PanelView::setPower(bool on) {
+  if (!on && gpu_) gpu_->saveDirect();
   if (on && !on_) requestCapture();
   on_ = on;
-  if (!on) releaseInput();
+  if (!on) { timing_.clear(); releaseInput(); }
   refreshHostCursor();
   positionOverlay();
   if (gpu_) gpu_->update();
@@ -496,6 +447,7 @@ void PanelView::setPower(bool on) {
 }
 
 void PanelView::clear() {
+  timing_.clear();
   releaseInput();
   if (gpu_) gpu_->hide();
   image_ = QImage();
@@ -644,7 +596,6 @@ void PanelView::pointer(QMouseEvent* e) {
 
 void PanelView::mousePressEvent(QMouseEvent* e) {
   setFocus();
-  if (!capture_.active() && link_->captureWanted()) requestCapture();
   pointer(e);
 }
 
@@ -656,8 +607,6 @@ void PanelView::wheel(float x, float y) {
   if (!on_ || image_.isNull() || (!x && !y)) return;
   superCandidate_ = 0;
   endMissionControl(true);
-  // A mechanical notch is one HID unit. The old Digital Crown conversion
-  // multiplied it by ten before the Mac applied its own acceleration.
   link_->sendWheel(-y, -x);
 }
 
@@ -665,7 +614,10 @@ void PanelView::wheelEvent(QWheelEvent* e) {
   e->accept();
   if (capture_.active() || !pictureRect().contains(e->position())) return;
   const QPoint a = e->angleDelta(), p = e->pixelDelta();
-  if (!a.isNull()) wheel(a.x() / 120.f, a.y() / 120.f);
+  // Keep zoom gestures and the separate F6 grab path at one step per notch.
+  const bool shortcut = e->modifiers() & (Qt::ControlModifier | Qt::MetaModifier | Qt::AltModifier);
+  const float lines = shortcut ? 1.f : qBound(1, QApplication::wheelScrollLines(), 10);
+  if (!a.isNull()) wheel(a.x() * lines / 120.f, a.y() * lines / 120.f);
   else wheel(p.x() / 40.f, p.y() / 40.f);
 }
 
@@ -781,22 +733,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
     return;
   }
   if (e->isAutoRepeat()) return;  // the guest makes its own repeats
-  if (const quint32 cusage = consumerUsage(e)) {
-    superCandidate_ = 0;
-    if (down) {
-      if (consumerKeysDown_.contains(cusage)) link_->sendKey(0x0c, cusage, false);
-      consumerKeysDown_.insert(cusage);
-      link_->sendKey(0x0c, cusage, true);
-    } else if (consumerKeysDown_.remove(cusage)) {
-      link_->sendKey(0x0c, cusage, false);
-    }
-    e->accept();
-    return;
-  }
-  // Always prefer physical evdev scancodes on XCB even if the grab is
-  // momentarily inactive, so shifted punctuation and key-up tracking never desync.
-  quint32 usage = capturedUsage(e);
-  if (!usage) usage = hidUsage(key);
+  quint32 usage = capture_.active() ? capturedUsage(e) : hidUsage(key);
   const auto mods = down ? screenshotModifiers(e, keysDown_) : Qt::NoModifier;
   if (mods || screenshotKeys_ || (!down && !usage)) {
     if (const quint32 digit = screenshotDigit(e)) {
@@ -822,11 +759,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
   if (down && (!usage || !keysDown_.contains(usage))) superCandidate_ = 0;
   if (!usage) return;
   if (down) {
-    if (keysDown_.contains(usage)) {
-      // A prior key-up was lost (e.g. XWayland focus transition). Release the
-      // stale state and still deliver this fresh press instead of dropping it.
-      link_->sendKey(7, usage, false);
-    }
+    if (keysDown_.contains(usage)) return;
     if (capture_.active() && (usage == 0xe3 || usage == 0xe7) &&
         keysDown_.isEmpty() && !pointerButtons_ && !f5Down_ && !f6Down_) {
       superCandidate_ = usage;
@@ -983,8 +916,6 @@ void PanelView::releaseInput() {
   if (notice_) notice_->hide();
   for (const quint32 usage : std::as_const(keysDown_)) link_->sendKey(7, usage, false);
   keysDown_.clear();
-  for (const quint32 usage : std::as_const(consumerKeysDown_)) link_->sendKey(0x0c, usage, false);
-  consumerKeysDown_.clear();
   screenshotKeys_ = 0;
   if (pointerButtons_) {
     if (relative || (peer_ && link_->supportsRelative())) link_->sendRelative(0, 0, 0);

@@ -5,9 +5,9 @@
 <dict>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleIdentifier</key><string>org.apfelkern.diskimageopener</string>
-    <key>CFBundleExecutable</key><string>ApfelkernDiskImageOpener</string>
-    <key>CFBundleName</key><string>Apfelkern Disk Image Opener</string>
-    <key>CFBundleDisplayName</key><string>Apfelkern Disk Image Opener</string>
+    <key>CFBundleExecutable</key><string>TuxintoshDiskImageOpener</string>
+    <key>CFBundleName</key><string>Tuxintosh Disk Image Opener</string>
+    <key>CFBundleDisplayName</key><string>Tuxintosh Disk Image Opener</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>

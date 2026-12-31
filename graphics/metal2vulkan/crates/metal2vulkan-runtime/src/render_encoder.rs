@@ -291,6 +291,45 @@ const STENCIL: u32 = 128;
 const LOCATIONS: u32 = 256;
 const ALL: u32 = 511;
 
+/// Keep the Metal colour untouched so a switch back to an ordinary pipeline restores it.
+/// The first draw of a command buffer marks BLEND dirty even when the mode is unchanged.
+fn blend_update(
+    color: &[f32; 4],
+    dirty: bool,
+    inverse: bool,
+    previous: &mut bool,
+) -> Option<[f32; 4]> {
+    if !dirty && *previous == inverse {
+        return None;
+    }
+    *previous = inverse;
+    Some(if inverse {
+        color.map(metal2vulkan::metal::state::inverse_half_blend_constant)
+    } else {
+        *color
+    })
+}
+
+#[test]
+fn inverse_half_blend_switch_restores_original_constants() {
+    let mut previous = false;
+    let raw = [0.3, 0.6, 0.9, 0.45];
+    let mut update = |dirty, inverse| blend_update(&raw, dirty, inverse, &mut previous);
+    assert_eq!(update(true, false), Some(raw));
+    assert_eq!(update(false, false), None);
+    let rounded = Some([0.7001953125, 0.39990234375, 0.0999755859375, 0.5498046875]);
+    assert_eq!(update(false, true), rounded);
+    assert_eq!(update(false, true), None);
+    assert_eq!(update(true, true), rounded);
+    assert_eq!(update(false, false), Some(raw));
+    let special = [1.0, -70000.0, f32::INFINITY, f32::NAN];
+    let out = blend_update(&special, true, true, &mut previous).unwrap();
+    assert_eq!(out[..3], [0.0, 70001.0, f32::NEG_INFINITY]);
+    assert!(out[3].is_nan());
+    let restored = blend_update(&special, false, false, &mut previous).unwrap();
+    assert_eq!(restored.map(f32::to_bits), special.map(f32::to_bits));
+}
+
 /// An image the pass moved whole to the feedback layout, which its second barrier moves home.
 struct Moved {
     /// Its textures' hazard id.
@@ -506,7 +545,7 @@ impl Facts {
         self.levels = false;
         for &(_, table, value) in &draws.fields {
             match value {
-                // Apfelkern: a live dynamic fetch supplies a stride field. An indirect command
+                // Tuxintosh: a live dynamic fetch supplies a stride field. An indirect command
                 // supplies its own buffers. Individual out-of-bounds loads still read zero.
                 FieldValue::VertexStride(slot) if !executes => {
                     tables[table].vertex_binding(slot)?;
@@ -1045,6 +1084,7 @@ pub struct RenderCommandEncoder {
     /// The front and back stencil references, saturated to 8 bits.
     stencil_reference: [u32; 2],
     blend_color: [f32; 4],
+    inverse_half_blend: bool,
     /// The alpha test reference's 8-bit unorm code (`metal2vulkan::bind::alpha_test_code`),
     /// Metal's 1 until set.
     alpha_test: u32,
@@ -1223,6 +1263,7 @@ impl CommandBuffer {
                     winding: Winding::Clockwise,
                     stencil_reference: [0; 2],
                     blend_color: [0.0; 4],
+                    inverse_half_blend: false,
                     alpha_test: alpha_test_code(1.0),
                     line_width: 1.0,
                     raster,
@@ -5026,6 +5067,7 @@ impl RenderCommandEncoder {
         }
         let pipeline = compiled.pipeline(topology, self.raster, words, own_inputs)?;
         let discards = compiled.discards();
+        let inverse_half_blend = compiled.inverse_half_blend;
         let writes_memory = draws.writes_memory;
         // Only extend the split run past ordinary colour draws. Other draws (including
         // executions, storage writes and shadow fetches) keep the old restart rule.
@@ -5422,7 +5464,11 @@ impl RenderCommandEncoder {
                     (enable.fp().cmd_set_attachment_feedback_loop_enable_ext)(command, aspects);
                 }
             }
-            self.record_state((!mesh).then_some((topology, restart)), hidden);
+            self.record_state(
+                (!mesh).then_some((topology, restart)),
+                hidden,
+                inverse_half_blend,
+            );
             // A mode's query begins at its first draw, after what that draw ended the rendering
             // to record first: the command buffer is inside the pass's rendering, and keeps the
             // query's pool until it retires. A draw by bits whose depth draw the query counts
@@ -6443,6 +6489,7 @@ impl RenderCommandEncoder {
         &mut self,
         primitives: Option<(vk::PrimitiveTopology, bool)>,
         hidden: bool,
+        inverse_half_blend: bool,
     ) {
         let device = &self.core.device;
         let command = self.command;
@@ -6498,8 +6545,13 @@ impl RenderCommandEncoder {
             if dirty & REFERENCE != 0 {
                 record_reference(device, command, self.stencil_reference);
             }
-            if dirty & BLEND != 0 {
-                device.cmd_set_blend_constants(command, &self.blend_color);
+            if let Some(color) = blend_update(
+                &self.blend_color,
+                dirty & BLEND != 0,
+                inverse_half_blend,
+                &mut self.inverse_half_blend,
+            ) {
+                device.cmd_set_blend_constants(command, &color);
             }
             // Metal biases triangles alone, where the bias or the slope scale is not zero.
             let [constant, slope, clamp] = self.depth_bias;

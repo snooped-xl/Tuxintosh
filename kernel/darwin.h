@@ -43,7 +43,7 @@ inline constexpr int AT_FDCWD_ = -2;
 inline constexpr int AT_EACCESS_ = 0x10;
 inline constexpr int AT_SYMLINK_NOFOLLOW_ = 0x20;
 inline constexpr int AT_REMOVEDIR_ = 0x80;
-// Apfelkern: Darwin sys/fcntl.h, fstatat(2) must not traverse links.
+// Tuxintosh: Darwin sys/fcntl.h, fstatat(2) must not traverse links.
 inline constexpr int AT_SYMLINK_NOFOLLOW_ANY_ = 0x800;
 
 // struct stat64 (Darwin, 144 bytes).
@@ -85,7 +85,7 @@ int set_guest_mode(const char* host_path, int fd, uint32_t mode, bool follow = t
 // Puts the guest's mode into a host stat result (owner/mode lookups can be skipped when unneeded).
 void apply_guest_mode(struct ::stat& st, const char* host_path, int fd, bool follow = true,
                       bool need_owner = true, bool need_mode = true);
-// Apfelkern: the writable /Applications directory on the Mac and the caller's
+// Tuxintosh: the writable /Applications directory on the Mac and the caller's
 // R/W/X access bits after resolving guest ownership and mode.
 bool mac_applications_dir(const char* host_path, int fd);
 uint32_t guest_access_bits(const struct ::stat& st, const char* host_path, int fd,
@@ -94,7 +94,7 @@ uint32_t guest_access_bits(const struct ::stat& st, const char* host_path, int f
 // Returns 0 or a Darwin errno when the owner could not be recorded (a symbolic link's
 // cannot: Linux gives a link no user xattrs, and answers EPERM).
 int set_owner(const char* host_path, int fd, uint32_t uid, uint32_t gid, bool follow = true, bool is_new = false);
-// Apfelkern: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
+// Tuxintosh: document tracking from iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // BSD file flags (chflags/fchflags, e.g. UF_DATAVAULT), persisted in user.idroid.flags.
 // On macOS, tracking a document assigns it an ID unless a safe save supplies
 // the existing one. UF_TRACKED and ATTR_CMN_DOCUMENT_ID: Darwin sys/stat.h, sys/attr.h.

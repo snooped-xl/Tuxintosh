@@ -1139,7 +1139,9 @@ impl FnDecoder {
                 let opty = bc_ty(s, cx, r.next(s)?)?;
                 let count = self.absolute(s, cx, r.next(s)?, opty)?;
                 let rec = r.next(s)?;
-                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0 {
+                if rec & (ALLOCA_INALLOCA | ALLOCA_SWIFTERROR) != 0
+                    || rec & ALLOCA_EXPLICIT_TYPE == 0
+                {
                     return Err(s.unsupported(Feature::Instruction { code }));
                 }
                 let upper = rec >> ALLOCA_ALIGN_UPPER_SHIFT;
@@ -1147,44 +1149,16 @@ impl FnDecoder {
                     return Err(bad());
                 }
                 let align = align((rec & ALLOCA_ALIGN_LOWER) | (upper << 5)).ok_or_else(bad)?;
-                let (ty, ptr, tid) = if rec & ALLOCA_EXPLICIT_TYPE != 0 {
-                    let ty = bc_ty(s, cx, ty_raw)?;
-                    let raw_space = match r.opt() {
-                        Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
-                        None => cx.alloca_space,
-                    };
-                    let space = AddrSpace::from_raw(raw_space)
-                        .map_err(|u| s.unsupported(u.feature))?;
-                    let ptr = self.intern(cx, Type::Ptr { space }, m)?;
-                    // `getVirtualTypeID(AI->getType(), TyID)`.
-                    let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
-                    let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
-                    (ty, ptr, tid)
-                } else {
-                    // Pre-3.8 typed-pointer alloca spelling (used by older Apple AIR shaders,
-                    // e.g. Roblox): `ty_raw` is the result pointer type whose contained pointee
-                    // type is the allocated element type (`BitcodeReader.cpp`).
-                    let ptr = bc_ty(s, cx, ty_raw)?;
-                    let ptr_space = match cx.types.get(ptr) {
-                        Some(Type::Ptr { space }) => *space,
-                        _ => return Err(bad()),
-                    };
-                    if let Some(sp) = r.opt() {
-                        let raw_space = u32::try_from(sp).map_err(|_| bad())?;
-                        let space = AddrSpace::from_raw(raw_space)
-                            .map_err(|u| s.unsupported(u.feature))?;
-                        if space != ptr_space {
-                            return Err(bad());
-                        }
-                    }
-                    let tid = u32::try_from(ty_raw).map_err(|_| bad())?;
-                    let elem_tid = Self::contained(cx, tid, 0);
-                    let ty = cx
-                        .type_ids
-                        .ty(cx.bc_types, elem_tid)
-                        .ok_or_else(|| s.err(BitcodeError::BadType))?;
-                    (ty, ptr, tid)
+                let ty = bc_ty(s, cx, ty_raw)?;
+                let raw_space = match r.opt() {
+                    Some(sp) => u32::try_from(sp).map_err(|_| bad())?,
+                    None => cx.alloca_space,
                 };
+                let space = AddrSpace::from_raw(raw_space).map_err(|u| s.unsupported(u.feature))?;
+                let ptr = self.intern(cx, Type::Ptr { space }, m)?;
+                // `getVirtualTypeID(AI->getType(), TyID)`.
+                let ty_id = u32::try_from(ty_raw).map_err(|_| bad())?;
+                let tid = cx.type_ids.id(cx.bc_types, ptr, &[ty_id], m)?;
                 let kind = InstKind::Alloca { ty, count, align };
                 self.push(s, cx, code, (ptr, tid), kind, m)
             }
@@ -1227,40 +1201,6 @@ impl FnDecoder {
                     speculative: false,
                 };
                 self.push(s, cx, code, (ty, tid), kind, m)
-            }
-            FUNC_STORE_OLD | FUNC_STOREATOMIC_OLD => {
-                // Pre-3.8 typed-pointer store spelling (used by older Apple AIR shaders,
-                // e.g. Roblox): `val` is decoded with the fixed pointee type of `ptr`
-                // (`BitcodeReader.cpp`: `getValue(ValID, Ptr->getType()->getPointerElementType())`).
-                let (ptr, ptr_ty, ptr_tid) = self.pair_id(s, cx, &mut r, m)?;
-                if !matches!(cx.types.get(ptr_ty), Some(Type::Ptr { .. })) {
-                    return Err(bad());
-                }
-                let val_tid = Self::contained(cx, ptr_tid, 0);
-                let val_ty = cx
-                    .type_ids
-                    .ty(cx.bc_types, val_tid)
-                    .ok_or_else(|| s.err(BitcodeError::BadType))?;
-                let val = self.typed(s, cx, &mut r, val_ty, m)?;
-                let fixed = if code == FUNC_STORE_OLD { 2 } else { 4 };
-                if r.left() != fixed {
-                    return Err(bad());
-                }
-                let align = align(r.next(s)?).ok_or_else(bad)?;
-                let volatile = flag(s, code, r.next(s)?)?;
-                let atomic = if code == FUNC_STOREATOMIC_OLD {
-                    Some(self.atomic(s, cx, code, &mut r)?)
-                } else {
-                    None
-                };
-                let kind = InstKind::Store {
-                    val,
-                    ptr,
-                    align,
-                    volatile,
-                    atomic,
-                };
-                self.push(s, cx, code, (void, NO_TYPE_ID), kind, m)
             }
             FUNC_STORE | FUNC_STOREATOMIC => {
                 let (ptr, _) = self.pair(s, cx, &mut r, m)?;
@@ -1361,11 +1301,11 @@ impl FnDecoder {
                     .id(cx.bc_types, res, &[cmp_tid, NO_TYPE_ID], m)?;
                 self.push(s, cx, code, (res, tid), kind, m)
             }
-            FUNC_GEP | FUNC_GEP_OLD | FUNC_INBOUNDS_GEP_OLD => {
-                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spellings without
-                // the flags and the type (pre-3.7 writers): `GEP_OLD` / `INBOUNDS_GEP_OLD:
-                // [base, indices...]`, source element type = base pointer's contained type
-                // (`BitcodeReader.cpp:5383-5450` at `llvmorg-23.1.2`).
+            FUNC_GEP | FUNC_INBOUNDS_GEP_OLD => {
+                // `GEP: [flags, ty, base, indices...]`, and the typed-pointer spelling without
+                // the flags and the type (pre-3.7 writers): `INBOUNDS_GEP_OLD: [base,
+                // indices...]`, inbounds, its source element type the base pointer's contained
+                // type (`BitcodeReader.cpp:5383-5450` at `llvmorg-23.1.2`).
                 let explicit = if code == FUNC_GEP {
                     let flags = r.next(s)?;
                     // inbounds (bit 0); nusw and nuw (bits 1, 2) are dropped.
@@ -1380,10 +1320,7 @@ impl FnDecoder {
                 let (flags, src_tid) = match explicit {
                     Some(e) => e,
                     // A vector of pointers (a vector GEP) is refused below.
-                    None => (
-                        if code == FUNC_INBOUNDS_GEP_OLD { 1 } else { 0 },
-                        Self::contained(cx, base_tid, 0),
-                    ),
+                    None => (1, Self::contained(cx, base_tid, 0)),
                 };
                 let mut idx = Vec::new();
                 m.reserve(&mut idx, r.left())?;

@@ -64,6 +64,21 @@ pub fn blend_factor(f: BlendFactor, profile: &DeviceProfile) -> Result<vk::Blend
     })
 }
 
+/// One component of the dynamic blend colour for a fast-math `half` output into an FP16
+/// attachment whose sole factor is `OneMinusBlendColor`. Supply this to `CONSTANT_COLOR`:
+/// Metal complements the original float before rounding the factor to half (the recorded
+/// `half-output-blends` sweep). Outside the measured unit interval keep the full float
+/// complement, without clamping HDR values or converting them to half infinities.
+pub fn inverse_half_blend_constant(color: f32) -> f32 {
+    use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
+    let inverse = 1.0 - color;
+    if (0.0..=1.0).contains(&color) {
+        f16_bits_to_f32(f32_to_f16_bits(inverse))
+    } else {
+        inverse
+    }
+}
+
 /// `MTLBlendOperation` → `VkBlendOp`.
 pub fn blend_op(op: BlendOperation) -> Result<vk::BlendOp, Error> {
     Ok(match op {

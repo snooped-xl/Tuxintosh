@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Apfelkern: Linux cgroup v2 memory.swap.current and memory.swap.max are bytes.
+// Tuxintosh: Linux cgroup v2 memory.swap.current and memory.swap.max are bytes.
 // An occupied swap slot can be cold for hours. Notify only on *recent growth*
 // near a finite limit, and never influence memory policy or process selection.
 #include <cstdint>
@@ -39,7 +39,7 @@ struct SwapWindow {
     if (!value.inode || value.used == UINT64_MAX) {
       // A missing read never counts as healthy time. Keep a live edge
       // briefly, expire absent sources and discard any old growth history.
-      // Apfelkern: tolerate one missed five-second poll. Repeated failed
+      // Tuxintosh: tolerate one missed five-second poll. Repeated failed
       // reads retain the existing three-second ceiling, measured from
       // the last valid sample. No time is credited toward recovery.
       if (count && now >= ticks[count - 1].ns &&
@@ -64,7 +64,7 @@ struct SwapWindow {
     const uint64_t used = value.used;
     if (count) {
       if (now <= ticks[count - 1].ns) return warning;
-      // Apfelkern: a polling application may be the only observer.
+      // Tuxintosh: a polling application may be the only observer.
       // Credit at most five seconds per healthy interval. A failed read
       // clears the timers above and a missing minute is never a burst.
       const auto last = ticks[count - 1];
@@ -79,7 +79,7 @@ struct SwapWindow {
         if (quiet) quiet += gap - 5 * sec;
       }
     }
-    // Apfelkern: keep one sample straddling the five-second boundary,
+    // Tuxintosh: keep one sample straddling the five-second boundary,
     // with at most one second of jitter. Never compare stale readings.
     unsigned start = 0;
     while (start < count && now - ticks[start].ns > 6 * sec) ++start;
@@ -116,7 +116,7 @@ struct SwapWindow {
 };
 struct SwapHistory {
   SwapWindow scope[SwapSample::kDepth], host;
-  uint64_t stamp, host_stamp;  // Apfelkern: last valid host RAM reading
+  uint64_t stamp, host_stamp;  // Tuxintosh: last valid host RAM reading
   uint32_t native;
   bool advisory;
   bool advance(uint64_t now, const SwapSample& sample) {

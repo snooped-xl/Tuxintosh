@@ -25,10 +25,10 @@
 #include <cstring>
 
 #include "entry_maps.h"
-#include "snapshot_reclaim.h"  // Apfelkern
+#include "snapshot_reclaim.h"  // Tuxintosh
 #include "ipc.h"
 #include "log.h"
-#include "maps_io.h"  // Apfelkern
+#include "maps_io.h"  // Tuxintosh
 #include "maps_reader.h"
 #include "path.h"
 #include "proc.h"
@@ -51,12 +51,12 @@ struct Entry {
   int32_t ports;   // kernel-object ports naming it (and 1 while it is being made)
   uint64_t size;
   Ledger ledger;   // what mach_memory_entry_ownership may give away (memobj.h)
-  // Apfelkern: a view names a bounded part of another entry's file. Views
+  // Tuxintosh: a view names a bounded part of another entry's file. Views
   // always refer directly to the root, even when made from another view.
   int32_t backing = 0;
   uint64_t base = 0;
-  bool tracked = false;  // Apfelkern: each mapping holds a shared file lock
-  uint64_t generation = 0;  // Apfelkern: distinguish successive owners of a table slot
+  bool tracked = false;  // Tuxintosh: each mapping holds a shared file lock
+  uint64_t generation = 0;  // Tuxintosh: distinguish successive owners of a table slot
 };
 
 constexpr int kEntries = 4096;
@@ -80,9 +80,9 @@ struct RemoteMap {
 
 struct Table {
   shm::Lock lock;
-  snapshot::Pressure snapshots;  // Apfelkern
-  snapshot::Pressure writable;  // Apfelkern: independent cursors and allocation budgets
-  uint64_t next_generation;  // Apfelkern: assigned only while holding the table lock
+  snapshot::Pressure snapshots;  // Tuxintosh
+  snapshot::Pressure writable;  // Tuxintosh: independent cursors and allocation budgets
+  uint64_t next_generation;  // Tuxintosh: assigned only while holding the table lock
   int32_t used;        // entries in use
   int32_t collect_at;  // collect when `used` reaches this
   uint64_t remote_cursor;
@@ -104,13 +104,13 @@ struct LocalMap {
   bool cow_ro;        // true => host mapping is write-protected (orig_prot & ~PROT_WRITE)
   bool shared;        // true => MAP_SHARED on mutable mem-<entry_id>
   bool immutable;     // true => entry_id is an immutable CoW snapshot
-  uint64_t generation = 0;  // Apfelkern: survives splitting and inheritance
+  uint64_t generation = 0;  // Tuxintosh: survives splitting and inheritance
 };
 
 RegionNotes g_regions;
 
 constexpr int kLocalMaps = 512;
-// Apfelkern: isolate this whole-page array from frequently reset metadata.
+// Tuxintosh: isolate this whole-page array from frequently reset metadata.
 // Small mapping sets then dirty only their own low-index pages.
 alignas(4096) LocalMap g_local[kLocalMaps];
 int g_local_used = 0;
@@ -231,7 +231,7 @@ bool insert_slot_locked(const LocalMap& m) {
     if (victim < 0) return false;
     erase_slot_locked(victim);
   }
-  // Apfelkern: the creator holds a port reference until the record is
+  // Tuxintosh: the creator holds a port reference until the record is
   // published. Split records already carry their original generation.
   g_local[g_local_used] = m;
   if (m.entry_id > 0 && !m.generation)
@@ -287,7 +287,7 @@ void file_of(int i, char* out, size_t cap) {
   snprintf(out, cap, "%s/mem-%d", path::shm_dir(), i);
 }
 
-// Apfelkern: drop the fast path for the rest of the entry's lifetime if
+// Tuxintosh: drop the fast path for the rest of the entry's lifetime if
 // a mapping can exist without a lock. The regular collector scans all tasks.
 void untrack(int i) {
   if (!g || i <= 0 || i >= kEntries) return;
@@ -301,20 +301,20 @@ int fd_for(int i, bool rdonly = false) {
   {
     shm::Hold h(g->lock);
     if (i <= 0 || i >= kEntries || !g->entries[i].used) return -1;
-    tracked = g->entries[i].tracked;  // Apfelkern: ports can change outside this lock
+    tracked = g->entries[i].tracked;  // Tuxintosh: ports can change outside this lock
   }
   char p[path::kMax + 64];
   file_of(i, p, sizeof p);
-  int fd = snapshot::open_backing(p, rdonly ? O_RDONLY : O_RDWR);  // Apfelkern
+  int fd = snapshot::open_backing(p, rdonly ? O_RDONLY : O_RDWR);  // Tuxintosh
   if (fd < 0) logf("ikernel: memory entry %d: open %s: %s", i, p, strerror(errno));
-  if (fd >= 0 && tracked && !snapshot::pin(fd)) untrack(i);  // Apfelkern
+  if (fd >= 0 && tracked && !snapshot::pin(fd)) untrack(i);  // Tuxintosh
   return fd;
 }
 
 // Frees entry i: its file goes; pages still mapped somewhere stay with those mappings.
 // Lock held.
 void free_entry(int i) {
-  // Apfelkern: a view holds one reference to its root and has no file of its own.
+  // Tuxintosh: a view holds one reference to its root and has no file of its own.
   if (int root = g->entries[i].backing) {
     __atomic_sub_fetch(&g->entries[root].ports, 1, __ATOMIC_ACQ_REL);
   } else {
@@ -326,7 +326,7 @@ void free_entry(int i) {
   g->used--;
 }
 
-// Apfelkern: a view maps its root's file. Retire unused views before
+// Tuxintosh: a view maps its root's file. Retire unused views before
 // considering roots. No per-task maps check is needed for the view itself.
 int collect_views_locked() {
   int freed = 0;
@@ -339,7 +339,7 @@ int collect_views_locked() {
   return freed;
 }
 
-// Apfelkern: called with the table lock held. A negative result keeps the
+// Tuxintosh: called with the table lock held. A negative result keeps the
 // entry alive on both contention and errors, including descriptor pressure.
 int unused_snapshot_locked(int i) {
   char name[path::kMax + 64];
@@ -349,18 +349,18 @@ int unused_snapshot_locked(int i) {
 
 // Frees the entries that no port names and no process maps. Lock held.
 void collect() {
-  g->snapshots.bytes = 0;  // Apfelkern
-  g->writable.bytes = 0;  // Apfelkern: this pass already considers all classes
-  // Apfelkern: release abandoned views before sampling root references.
+  g->snapshots.bytes = 0;  // Tuxintosh
+  g->writable.bytes = 0;  // Tuxintosh: this pass already considers all classes
+  // Tuxintosh: release abandoned views before sampling root references.
   // Views dropped during the scan are deliberately left for the next pass.
   int freed = collect_views_locked();
   static bool mapped[kEntries];
-  // Apfelkern: a mapping can finish and lose its last port while the maps
+  // Tuxintosh: a mapping can finish and lose its last port while the maps
   // are being read. Do not collect anything that was still referenced at
   // scan start. New acquisitions require the table lock held by collect().
   for (int i = 0; i < kEntries; ++i)
     mapped[i] = g->entries[i].used && __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) != 0;
-  // Apfelkern: a fork can move the last mapping to a new process while
+  // Tuxintosh: a fork can move the last mapping to a new process while
   // /proc is read. Scan only the new children in each catch-up round. A
   // pending host PID or continued churn defers reclaim instead of spinning.
   int32_t pids[proc::kMaxProcs];
@@ -390,25 +390,25 @@ void collect() {
   if (complete)
     for (int i = 1; i < kEntries; ++i)
       if (g->entries[i].used && __atomic_load_n(&g->entries[i].ports, __ATOMIC_ACQUIRE) == 0 && !mapped[i]) {
-        // Apfelkern: also protect an inherited mapping in a child born
+        // Tuxintosh: also protect an inherited mapping in a child born
         // after the PID snapshot. Its open description holds the pin.
         const int fd = g->entries[i].tracked ? unused_snapshot_locked(i) : -1;
         if (fd < 0 && g->entries[i].tracked) continue;
         free_entry(i);
-        if (fd >= 0) snapshot::close_backing(fd);  // Apfelkern
+        if (fd >= 0) snapshot::close_backing(fd);  // Tuxintosh
         ++freed;
       }
   // Next time when as many again have been made (a scan reads every process's maps).
   g->collect_at = g->used * 2 < 1024 ? 1024 : g->used * 2;
   if (g->collect_at > kEntries - 64) g->collect_at = kEntries - 64;
-  // Apfelkern: after a transient fork defer the next attempt by a batch,
+  // Tuxintosh: after a transient fork defer the next attempt by a batch,
   // instead of waiting for the entire table population to double again.
   if (births_pending) g->collect_at = std::min(g->collect_at, g->used + 64);
   ILOG(kVm, "memory entries: %d freed, %d in use%s", freed, g->used, complete ? "" : " (a process could not be read)");
 }
 
 // One more port names entry i. False if there is no such entry (any more).
-// Apfelkern: an unmap and sweep can recycle a slot after a local lookup.
+// Tuxintosh: an unmap and sweep can recycle a slot after a local lookup.
 // Validate identity and kind before taking any reference to its contents.
 bool retain_snapshot(const LocalMap& m) {
   const int i = m.entry_id;
@@ -420,7 +420,7 @@ bool retain_snapshot(const LocalMap& m) {
   return true;
 }
 
-// Apfelkern: no_write, see kEntryNoWrite in memobj.h.
+// Tuxintosh: no_write, see kEntryNoWrite in memobj.h.
 uint32_t port_for(int i, bool no_write = false) {
   return ipc::kobject_port(mig::Kobj::kMemEntry, static_cast<uint64_t>(i) | (no_write ? kEntryNoWrite : 0));
 }
@@ -493,7 +493,7 @@ bool publish_split_remote(int target_task, int32_t eid, int32_t prot, uint64_t a
   return false;
 }
 
-// Apfelkern: caller holds the table lock. Both a file and a view need a slot.
+// Tuxintosh: caller holds the table lock. Both a file and a view need a slot.
 int allocate_entry_locked(uint64_t len, bool immutable, Ledger ledger) {
   if (g->collect_at == 0) g->collect_at = 1024;
   if (g->used >= g->collect_at) collect();
@@ -501,7 +501,7 @@ int allocate_entry_locked(uint64_t len, bool immutable, Ledger ledger) {
     for (int i = 1; i < kEntries; ++i) {
       if (g->entries[i].used) continue;
       g->entries[i] = {true, immutable, static_cast<int32_t>(getpid()), 1, len, ledger};
-      // Apfelkern: zero is reserved for unpublished temporary write guards.
+      // Tuxintosh: zero is reserved for unpublished temporary write guards.
       if (++g->next_generation == 0) ++g->next_generation;
       g->entries[i].generation = g->next_generation;
       ++g->used;
@@ -512,13 +512,13 @@ int allocate_entry_locked(uint64_t len, bool immutable, Ledger ledger) {
   return -1;
 }
 
-// Apfelkern: exporting a ring within a shared allocation must leave both
+// Tuxintosh: exporting a ring within a shared allocation must leave both
 // mappings attached to the same file pages. Keep the range on the named
 // entry, so that the recipient cannot map past the end of the exported part.
 int shared_view_locked(int source, uint64_t offset, uint64_t len, bool allow_immutable, uint64_t generation) {
   if (source <= 0 || source >= kEntries) return -1;
   const Entry& src = g->entries[source];
-  if (generation && src.generation != generation) return -1;  // Apfelkern
+  if (generation && src.generation != generation) return -1;  // Tuxintosh
   if (!src.used || (!allow_immutable && src.immutable) || offset > src.size || len > src.size - offset)
     return -1;
   if (!offset && len == src.size) {
@@ -540,13 +540,13 @@ int shared_view_locked(int source, uint64_t offset, uint64_t len, bool allow_imm
   return id;
 }
 
-// Apfelkern: names protected by a port pin need no generation check.
+// Tuxintosh: names protected by a port pin need no generation check.
 int shared_view(int source, uint64_t offset, uint64_t len, bool allow_immutable = false, uint64_t generation = 0) {
   shm::Hold h(g->lock);
   return shared_view_locked(source, offset, len, allow_immutable, generation);
 }
 
-// Apfelkern: apply the view's bounds before translating to the root file.
+// Tuxintosh: apply the view's bounds before translating to the root file.
 // The pending remote slot, if any, needs its own reference to that file.
 bool resolve_range(uint64_t& index, uint64_t& offset, uint64_t size, uint64_t& len, Entry& file,
                    bool remote) {
@@ -561,18 +561,18 @@ bool resolve_range(uint64_t& index, uint64_t& offset, uint64_t size, uint64_t& l
     index = src.backing;
     offset += src.base;
   }
-  // Apfelkern: only these fields are needed. Do not copy the atomic port count.
+  // Tuxintosh: only these fields are needed. Do not copy the atomic port count.
   file.size = g->entries[index].size;
   file.immutable = g->entries[index].immutable;
   if (remote) {
-    // Apfelkern: the fault handler reopens this file in a different task.
+    // Tuxintosh: the fault handler reopens this file in a different task.
     g->entries[index].tracked = false;
     __atomic_add_fetch(&g->entries[index].ports, 1, __ATOMIC_ACQ_REL);
   }
   return true;
 }
 
-// Apfelkern: the VMA pin and final-right checks apply to both kinds of
+// Tuxintosh: the VMA pin and final-right checks apply to both kinds of
 // backing. Never mix their allocation budgets. Leave unpinned roots for
 // the maps scan and keep the exclusive file description through unlink.
 void collect_pinned_locked(snapshot::Retired& retired, bool immutable) {
@@ -607,14 +607,14 @@ void collect_pinned_locked(snapshot::Retired& retired, bool immutable) {
 int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger::kNone) {
   if (g->collect_at && g->used >= g->collect_at) reclaim_dead_remote();
   int idx;
-  snapshot::Retired retired;  // Apfelkern
+  snapshot::Retired retired;  // Tuxintosh
   {
     shm::Hold h(g->lock);
-    if (g->snapshots.due()) collect_pinned_locked(retired, true);  // Apfelkern
+    if (g->snapshots.due()) collect_pinned_locked(retired, true);  // Tuxintosh
     else if (g->writable.due()) collect_pinned_locked(retired, false);
     idx = allocate_entry_locked(len, immutable, ledger);
   }
-  retired.finish();  // Apfelkern: outside the table lock
+  retired.finish();  // Tuxintosh: outside the table lock
   if (idx < 0) {
     logf("ikernel: out of memory entries");
     return -1;
@@ -622,17 +622,17 @@ int new_backing(uint64_t len, int* index, bool immutable, Ledger ledger = Ledger
   char p[path::kMax + 64];
   mkdir(path::shm_dir(), 0777);
   file_of(idx, p, sizeof p);
-  int fd = snapshot::open_backing(p, O_RDWR | O_CREAT | O_TRUNC, 0600);  // Apfelkern
+  int fd = snapshot::open_backing(p, O_RDWR | O_CREAT | O_TRUNC, 0600);  // Tuxintosh
   if (fd < 0 || ftruncate(fd, static_cast<off_t>(len)) != 0) {
     logf("ikernel: memory entry %d of %llu bytes: %s", idx, (unsigned long long)len, strerror(errno));
-    if (fd >= 0) snapshot::close_backing(fd);  // Apfelkern
+    if (fd >= 0) snapshot::close_backing(fd);  // Tuxintosh
     shm::Hold h(g->lock);
     free_entry(idx);
     return -1;
   }
-  // Apfelkern: the initial port reference protects the entry while it
+  // Tuxintosh: the initial port reference protects the entry while it
   // is being set up. Only publish the tracking flag once the pin exists.
-  // Apfelkern: do not charge large sparse reservations or resources
+  // Tuxintosh: do not charge large sparse reservations or resources
   // that carry a purgeable or tagged ledger. A remote map permanently
   // demotes the root before the pending map becomes visible.
   if (len >= kCowMinSize && (immutable || (ledger == Ledger::kNone && len <= 1024 * 1024))) {
@@ -681,7 +681,7 @@ struct MapInfo {
   uint64_t lo, hi, offset;
   int prot;
   bool shared;
-  uint32_t dev_major, dev_minor;  // Apfelkern: match the exact backing
+  uint32_t dev_major, dev_minor;  // Tuxintosh: match the exact backing
   uint64_t inode;
   char path[path::kMax];
 };
@@ -719,7 +719,7 @@ void visit_maps(uint64_t addr, Visit visit) {
       parse_line();
     }
   }
-  if (!done && got == 0 && ll > 0) parse_line();  // Apfelkern: only EOF can end a final line.
+  if (!done && got == 0 && ll > 0) parse_line();  // Tuxintosh: only EOF can end a final line.
   close(fd);
 }
 
@@ -735,7 +735,7 @@ bool map_info(uint64_t addr, MapInfo* out) {
       while (*p == ' ') ++p;
       snprintf(out->path, sizeof out->path, "%s", p);
       out->inode = 0;
-      // Apfelkern: parse the identity from this same VMA, only for memory-entry files.
+      // Tuxintosh: parse the identity from this same VMA, only for memory-entry files.
       if (strstr(out->path, "/.ikernel-shm/mem-")) {
         unsigned long long ino;
         if (sscanf(g_maps_line, "%*s %*s %*s %x:%x %llu", &out->dev_major, &out->dev_minor, &ino) == 3)
@@ -748,7 +748,7 @@ bool map_info(uint64_t addr, MapInfo* out) {
   return found;
 }
 
-// Apfelkern: true when the host mappings cover all of [lo, hi) with no gap, each readable.
+// Tuxintosh: true when the host mappings cover all of [lo, hi) with no gap, each readable.
 bool readable_range(uint64_t lo, uint64_t hi) {
   uint64_t covered = lo;
   bool ok = true;
@@ -1058,7 +1058,7 @@ void commit_cow_guard(uint64_t addr, uint64_t len, int idx, int fd, int orig_pro
     return;
   }
   g_local[slot].entry_id = idx;
-  g_local[slot].generation = g->entries[idx].generation;  // Apfelkern
+  g_local[slot].generation = g->entries[idx].generation;  // Tuxintosh
   g_local[slot].file_off = 0;
   g_local[slot].immutable = true;
 }
@@ -1075,7 +1075,7 @@ void abort_cow_guard(uint64_t addr, uint64_t len) {
   }
 }
 
-// Apfelkern: A numeric name in maps is a hint, not a reference. Use only a complete
+// Tuxintosh: A numeric name in maps is a hint, not a reference. Use only a complete
 // root filename. The canonical open below also handles a shm parent with "..".
 int mapped_root(const MapInfo& mi) {
   constexpr char prefix[] = "/.ikernel-shm/mem-";
@@ -1105,7 +1105,7 @@ struct MapsDeviceCache {
 };
 MapsDeviceCache g_maps_device;
 
-// Apfelkern: On Btrfs, fstat() returns the subvolume's anonymous st_dev while
+// Tuxintosh: On Btrfs, fstat() returns the subvolume's anonymous st_dev while
 // /proc/self/maps prints the superblock's s_dev. Fast path checks direct equality;
 // on Btrfs mismatch, verify and cache the superblock device and canonical directory
 // so another subvolume on the same filesystem cannot collide on st_ino.
@@ -1250,7 +1250,7 @@ bool region(uint64_t at, Region* out) {
   return true;
 }
 
-// Apfelkern: a live port already holds one reference. Take a temporary
+// Tuxintosh: a live port already holds one reference. Take a temporary
 // reference before releasing the IPC lock, without nesting the table lock.
 // As in port_gone, a read-only port carries a flag above the table index.
 bool PortPin::pin_under_ipc_lock(uint64_t data) {
@@ -1270,7 +1270,7 @@ bool PortPin::pin_under_ipc_lock(uint64_t data) {
 // Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 // freed under it, so the count is all that changes).
 void port_gone(uint64_t index) {
-  index = entry_index(index);  // Apfelkern
+  index = entry_index(index);  // Tuxintosh
   if (!g || index == 0 || index >= kEntries) return;
   __atomic_sub_fetch(&g->entries[index].ports, 1, __ATOMIC_ACQ_REL);
 }
@@ -1316,8 +1316,8 @@ void forget_region(uint64_t addr, uint64_t len) { g_regions.forget(addr, addr + 
 
 void on_unmap(uint64_t addr, uint64_t len) {
 #if defined(__x86_64__) && defined(__linux__)
-  if (apfelkern::voice_cpu::active.load(std::memory_order_relaxed))
-    apfelkern::voice_cpu::invalidate(addr, len);
+  if (tuxintosh::voice_cpu::active.load(std::memory_order_relaxed))
+    tuxintosh::voice_cpu::invalidate(addr, len);
 #endif
   if (!len) return;
   g_regions.forget(addr, addr + len);
@@ -1447,7 +1447,7 @@ void reset_local() {
   g_regions.reset(false);
   g_local_lock.clear(std::memory_order_relaxed);
   g_maps_device.reset();
-  // Apfelkern: the live prefix is the only readable part. insert_slot_locked
+  // Tuxintosh: the live prefix is the only readable part. insert_slot_locked
   // overwrites the whole slot before advancing it. Leave the unused pages
   // shared with the parent instead of privately zeroing all 512 mappings.
   g_local_used = 0;
@@ -1515,7 +1515,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   if (int kr = classify_copy_target(dst, size, &target, &dst_prot); kr) return kr;
   if (target == CopyTarget::kBytes) {
     ILOG(kVm, "vm_copy bytes %#llx+%#llx -> %#llx: the target takes bytes", (unsigned long long)src,
-         (unsigned long long)size, (unsigned long long)dst);  // Apfelkern
+         (unsigned long long)size, (unsigned long long)dst);  // Tuxintosh
     return copy_bytes(src, size, dst, /*dst_checked=*/true);
   }
   // The snapshot keeps the destination's protection, write-protected until it is written.
@@ -1526,7 +1526,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
   // Fast path 1: src is already backed by a clean immutable CoW snapshot in LocalMap.
   LocalMap sm;
   if (find_local_covering(src, size, &sm) && sm.cow_ro && sm.immutable) {
-    if (retain_snapshot(sm)) {  // Apfelkern
+    if (retain_snapshot(sm)) {  // Tuxintosh
       int fd = fd_for(sm.entry_id, /*rdonly=*/true);
       if (fd >= 0) {
         uint64_t foff = sm.file_off + (src - sm.lo);
@@ -1546,7 +1546,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
             }
           }
         }
-        snapshot::close_backing(fd);  // Apfelkern
+        snapshot::close_backing(fd);  // Tuxintosh
         port_gone(static_cast<uint64_t>(sm.entry_id));
         if (mapped_ok) {
           ILOG(kVm, "vm_copy zero-copy %#llx+%#llx -> %#llx (entry %d)",
@@ -1561,7 +1561,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
 
   // Fast path 2: first large copy of a private readable mapping -> create ONE immutable
   // snapshot entry, remap both src (if private) and dst as MAP_PRIVATE|PROT_READ CoW.
-  // Apfelkern: the source can also be several readable mappings (a snapshot that the program
+  // Tuxintosh: the source can also be several readable mappings (a snapshot that the program
   // wrote to, and a tail of plain memory: lsd's copy of its database). The snapshot is then one
   // copy, and the destination and each memory entry of it share it. Before, the copy took the
   // bytes, and each memory entry of the destination copied them again. Only a source of one
@@ -1595,7 +1595,7 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
             }
           }
         }
-        snapshot::close_backing(fd);  // Apfelkern
+        snapshot::close_backing(fd);  // Tuxintosh
         port_gone(static_cast<uint64_t>(idx));
         if (dst_ok) {
           ILOG(kVm, "vm_copy snapshot %#llx+%#llx -> %#llx (new entry %d)",
@@ -1604,14 +1604,14 @@ int vm_copy(uint64_t src, uint64_t size, uint64_t dst) {
         }
       } else {
         if (guarded) abort_cow_guard(src, size);
-        snapshot::close_backing(fd);  // Apfelkern
+        snapshot::close_backing(fd);  // Tuxintosh
         port_gone(static_cast<uint64_t>(idx));
       }
     }
   }
 
   ILOG(kVm, "vm_copy bytes %#llx+%#llx -> %#llx: the source is not readable", (unsigned long long)src,
-       (unsigned long long)size, (unsigned long long)dst);  // Apfelkern
+       (unsigned long long)size, (unsigned long long)dst);  // Tuxintosh
   return copy_bytes(src, size, dst, /*dst_checked=*/true);
 }
 
@@ -1619,15 +1619,15 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
   ensure_table();
   uint64_t len = vm::round_up(*size);
   if (!len) return 4;
-  // Apfelkern: an entry without VM_PROT_WRITE in its permission gives no writable mapping.
+  // Tuxintosh: an entry without VM_PROT_WRITE in its permission gives no writable mapping.
   bool no_write = !(permission & 2);
   if (parent) {
-    PortPin pin;  // Apfelkern: keep the parent until shared_view has its reference
+    PortPin pin;  // Tuxintosh: keep the parent until shared_view has its reference
     if (!ipc::pin_memory_entry(parent, pin)) return 4;
     uint64_t pidx = pin.data();
-    no_write = no_write || entry_no_write(pidx);  // Apfelkern: not more than the parent has
+    no_write = no_write || entry_no_write(pidx);  // Tuxintosh: not more than the parent has
     pidx = entry_index(pidx);
-    // Apfelkern: the map offset is relative to this subrange, not to the parent.
+    // Tuxintosh: the map offset is relative to this subrange, not to the parent.
     const int id = shared_view(static_cast<int>(pidx), vm::round_down(offset), len, true);
     if (id < 0) return 4;
     *size = len;
@@ -1650,7 +1650,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     const bool covered = find_local_covering(addr, len, &lm);
     if (covered) {
       if (want_copy && lm.lo == addr && lm.file_off == 0 && lm.cow_ro && lm.immutable) {
-        if (retain_snapshot(lm)) {  // Apfelkern
+        if (retain_snapshot(lm)) {  // Tuxintosh
           *size = len;
           *name = port_for(lm.entry_id, no_write);
           AUDIO_VM_LOG(false, "reuse-copy id=%d bytes=%llu perm=%#x", lm.entry_id, (unsigned long long)len, permission);
@@ -1659,7 +1659,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
           return 0;
         }
       } else if (!want_copy && lm.shared && !lm.immutable) {
-        // Apfelkern: Core Audio exports an interior ring of the same buffer
+        // Tuxintosh: Core Audio exports an interior ring of the same buffer
         // it has already handed to its client. Never replace the owner's pages.
         const uint64_t file_off = lm.file_off + (addr - lm.lo);
         const int id = shared_view(lm.entry_id, file_off, len, false, lm.generation);
@@ -1673,7 +1673,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
     }
 
-    // Apfelkern: a remote alias, an evicted record or a protection change can leave
+    // Tuxintosh: a remote alias, an evicted record or a protection change can leave
     // a shared VMA uncached even when the local table is no longer full.
     if (!want_copy && !covered) {
       MapInfo mi;
@@ -1718,7 +1718,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     void* tmp = mmap(nullptr, len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
     if (tmp == MAP_FAILED) {
       if (guarded) abort_cow_guard(addr, len);
-      snapshot::close_backing(fd);  // Apfelkern
+      snapshot::close_backing(fd);  // Tuxintosh
       port_gone(static_cast<uint64_t>(idx));
       return 6;
     }
@@ -1737,7 +1737,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
       }
       if (mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE,
                MAP_SHARED | MAP_FIXED, fd, 0) == MAP_FAILED) {
-        snapshot::close_backing(fd);  // Apfelkern
+        snapshot::close_backing(fd);  // Tuxintosh
         port_gone(static_cast<uint64_t>(idx));
         return 1;
       }
@@ -1746,7 +1746,7 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     }
   }
 
-  snapshot::close_backing(fd);  // Apfelkern
+  snapshot::close_backing(fd);  // Tuxintosh
   *size = len;
   *name = port_for(idx, no_write);  // takes over the reference the entry was made with
   AUDIO_VM_LOG(!named_create && offset != addr, "make id=%d kind=%s bytes=%llu perm=%#x unaligned=%d",
@@ -1769,7 +1769,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   ensure_table();
   Entry e{};
   uint64_t len;
-  if (!resolve_range(index, offset, size, len, e, false)) return 4;  // Apfelkern: resolve views
+  if (!resolve_range(index, offset, size, len, e, false)) return 4;  // Tuxintosh: resolve views
 
   const bool use_private = copy || e.immutable;
   const bool need_grow = offset + len > e.size;
@@ -1785,7 +1785,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   uint64_t addr = *addr_io;
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
-  if (kr) { snapshot::close_backing(fd); return kr; }  // Apfelkern
+  if (kr) { snapshot::close_backing(fd); return kr; }  // Tuxintosh
   int prot = cur_prot ? cur_prot : PROT_READ;
   // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
   // LocalMap so immediate client `mach_vm_copy` (e.g. CSStore moving into a tagged heap
@@ -1801,7 +1801,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   }
   void* r = mmap(reinterpret_cast<void*>(addr), len, map_prot,
                  (use_private ? MAP_PRIVATE : MAP_SHARED) | MAP_FIXED, fd, static_cast<off_t>(offset));
-  snapshot::close_backing(fd);  // Apfelkern
+  snapshot::close_backing(fd);  // Tuxintosh
   if (r == MAP_FAILED) {
     if (tracked) on_unmap(addr, len);
     vm::release(addr, len);
@@ -1817,7 +1817,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
     }
   }
   *addr_io = addr;
-  // Apfelkern: report file offsets, not virtual addresses or mapped contents.
+  // Tuxintosh: report file offsets, not virtual addresses or mapped contents.
   AUDIO_VM_LOG(need_grow, "map id=%llu bytes=%llu fileoff=%llu prot=%d copy=%d private=%d grow=%d",
                (unsigned long long)index, (unsigned long long)len, (unsigned long long)offset, prot,
                copy, use_private, need_grow);
@@ -1828,7 +1828,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
 
 namespace {
 
-// Apfelkern: Install from a verified file description. Stage before reserving dst:
+// Tuxintosh: Install from a verified file description. Stage before reserving dst:
 // fixed replacement can overlap the source or remove its very last VMA.
 int remap_root(int id, const MapInfo& mi, uint64_t start, uint64_t len, uint64_t mask,
                uint32_t flags, bool copy, uint64_t* addr) {
@@ -1938,7 +1938,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   if (!map_info(start, &mi)) return 1;
   mi.prot = logical_prot(start, mi.prot);
   uint64_t addr = *addr_io;
-  const bool whole = start + len <= mi.hi;  // Apfelkern: pin before replacement
+  const bool whole = start + len <= mi.hi;  // Tuxintosh: pin before replacement
   // A fixed overwrite must not erase a later source segment. A split
   // range cannot be moved with a single staged VMA. Decline before
   // reserving a destination or changing any of the source bytes.
@@ -1991,7 +1991,7 @@ int remap(uint64_t* addr_io, uint64_t size, uint64_t mask, uint32_t flags, uint6
   *addr_io = addr + off_in_page;
   *cur = mi.prot;
   *max = 7;
-  // Apfelkern: distinguish an actual shared alias from the byte-copy fallback.
+  // Tuxintosh: distinguish an actual shared alias from the byte-copy fallback.
   AUDIO_VM_LOG(!copy && !done, "remap bytes=%llu copy=%d result=%s",
                (unsigned long long)len, copy, shared ? "alias" : done ? "file" : "copy");
   ILOG(kVm, "remap %#llx+%#llx -> %#llx (%s)", (unsigned long long)src, (unsigned long long)size,
@@ -2024,7 +2024,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
   if (ipc::pid_of_task(target_task) < 0) return 4;
   Entry e{};
   uint64_t len;
-  if (!resolve_range(index, offset, size, len, e, true)) return 4;  // Apfelkern: pin the file, not the view
+  if (!resolve_range(index, offset, size, len, e, true)) return 4;  // Tuxintosh: pin the file, not the view
   const bool imm = e.immutable;
   if (offset + len > e.size) {
     int fd = fd_for(static_cast<int>(index), false);
@@ -2032,7 +2032,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
       struct stat st;
       if (fstat(fd, &st) == 0 && static_cast<uint64_t>(st.st_size) < offset + len)
         (void)ftruncate(fd, static_cast<off_t>(offset + len));
-      snapshot::close_backing(fd);  // Apfelkern
+      snapshot::close_backing(fd);  // Tuxintosh
     }
   }
   uint64_t align = vm::kPage;
@@ -2105,12 +2105,12 @@ int remap_remote(int target_task, uint64_t* addr_io, uint64_t size, uint64_t mas
   uint32_t mport = 0;
   int kr = make_entry(&msz, start, perm, 0, &mport);
   if (kr) return kr;
-  PortPin pin;  // Apfelkern: the pending slot gets its own reference below
+  PortPin pin;  // Tuxintosh: the pending slot gets its own reference below
   if (!ipc::pin_memory_entry(mport, pin)) {
     ipc::port_deallocate(mport);
     return 4;
   }
-  const uint64_t idx = entry_index(pin.data());  // Apfelkern
+  const uint64_t idx = entry_index(pin.data());  // Tuxintosh
   uint64_t addr = *addr_io;
   kr = map_entry_remote(target_task, idx, &addr, len, mask, flags, 0, copy, prot);
   // Release our temporary port (map_entry_remote retained idx for the pending slot).

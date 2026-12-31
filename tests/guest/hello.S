@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// The first guest program of Apfelkern (PLAN.md, phase 2): a static x86_64 Mach-O that needs no
+// The first guest program of Tuxintosh (PLAN.md, phase 2): a static x86_64 Mach-O that needs no
 // library and no dyld. It writes a line with the BSD write call and ends with exit, both as
 // raw `syscall` instructions (class 2 << 24 | number: write 4, exit 1).
 // Build: scripts/build-guest.sh (clang and scripts/mkmacho.py; no macOS SDK).

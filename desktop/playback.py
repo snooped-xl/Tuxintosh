@@ -7,6 +7,7 @@ from pathlib import Path
 import secrets
 import select
 import stat
+import struct
 import subprocess
 import tempfile
 import time
@@ -15,7 +16,6 @@ class Playback:
     def __init__(self, box):
         self.box=Path(box)
         self.name='tux.playback.'+secrets.token_hex(16)
-        self.direct=os.environ.get('TUX_LINUX_AUDIO_DIRECT','1')!='0'
         self.proc=None
         self.config=None
         self.route=None
@@ -72,10 +72,10 @@ class Playback:
         fd=os.open(self.box/'playback',os.O_WRONLY|os.O_NONBLOCK|os.O_CLOEXEC|os.O_NOFOLLOW)
         try:
             if not os.path.samestat(pipe,os.fstat(fd)):return
-            # Retain enough FIFO headroom (~170 ms at 48 kHz float32 stereo) so brief
-            # window-switch or GPU bursts never overflow the pipe and drop PCM frames.
-            if fcntl.fcntl(fd,fcntl.F_GETPIPE_SZ)>65536:
-                with contextlib.suppress(OSError):fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,65536)
+            # Never grow the shared queue. On large pipes, bound stale data
+            # to ~43ms and retain room for a 1024-frame stereo quantum.
+            if fcntl.fcntl(fd,fcntl.F_GETPIPE_SZ)>16384:
+                with contextlib.suppress(OSError):fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,16384)
             self.proc=subprocess.Popen([Path(__file__).with_name('playback-pw'),self.name,str(fd)],
                     pass_fds=(fd,),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                     env=host,start_new_session=True,bufsize=0)
@@ -101,8 +101,11 @@ class Playback:
             self.ok=os.read(p.stdout.fileno(),1)==b'1' and p.poll() is None
 
     def tick(self,host):
-        if host is None or self.direct:return
+        if host is None:return
         host['TUX_PLAYBACK_SINK']=self.name
+        self._tick(host)
+
+    def _tick(self,host):
         now=time.monotonic()
         if now<self.due:return
         self.due=now+.25
@@ -122,7 +125,6 @@ class Playback:
             self._stop()
 
     def prepare(self,env,host,native=True):
-        if self.direct:return
         self.due=0
         self.tick(host)
         try:
@@ -133,8 +135,13 @@ class Playback:
             if native:self._config(env,host)
         except (OSError,KeyError,RuntimeError,ValueError):pass
 
-    def close(self):
+    def suspend(self):
+        # A live client retains its sink name and config across bridge restarts.
         self._stop()
+        self.retry=self.due=0
+
+    def close(self):
+        self.suspend()
         if self.config:
             d=self.config
             self.config=None
@@ -143,4 +150,94 @@ class Playback:
                 (d/'client.conf.d').rmdir()
                 (d/'client.conf').unlink(missing_ok=True)
                 d.rmdir()
-        self.retry=self.due=0
+
+
+class WindowPlayback(Playback):
+    """One producer per launch. Reopening a Mac wrapper replaces the FIFO, not its sink name."""
+    def __init__(self, portal, pid):
+        super().__init__(Path(portal)/'audio')
+        self.endpoint=None
+        self.reader=None
+        self.publish(pid)
+
+    def publish(self,pid):
+        if not isinstance(pid,int) or not 1<pid<=2147483647:
+            raise ValueError('invalid window owner')
+        parent=self.box.parent
+        if parent.resolve()!=parent or parent.lstat().st_uid!=os.getuid():
+            raise ValueError('unexpected portal')
+        self.retire()
+        # Only the private reader directory is writable by the Mac user.
+        # The portal root and producer-owned window metadata remain read-only.
+        self.box.mkdir(mode=0o700)
+        d=os.open(self.box,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY|os.O_CLOEXEC)
+        try:
+            self.endpoint=os.fstat(d)
+            owner=struct.pack('<II',501,20)
+            os.fchmod(d,0o700)
+            os.setxattr(d,'user.idroid.owner',owner)
+            os.mkfifo('playback',0o600,dir_fd=d)
+            tmp='.active-'+secrets.token_hex(8)
+            fd=os.open(tmp,os.O_WRONLY|os.O_EXCL|os.O_CLOEXEC|os.O_CREAT|os.O_NOFOLLOW,0o600,dir_fd=d)
+            try:
+                with os.fdopen(fd,'wb') as out:
+                    os.setxattr(fd,'user.idroid.owner',owner)
+                    out.write(f'{pid}\n'.encode('ascii'))
+                os.replace(tmp,'active',src_dir_fd=d,dst_dir_fd=d)
+            except Exception:
+                # Unlink only the exclusive stage we just created, via its
+                # pinned directory. A leftover stage would prevent republish.
+                with contextlib.suppress(OSError):os.unlink(tmp,dir_fd=d)
+                raise
+            self.reader=pid
+        except Exception:
+            self.retire()
+            raise
+        finally:
+            os.close(d)
+
+    def retire(self):
+        self.suspend()
+        self.reader=None
+        endpoint,self.endpoint=self.endpoint,None
+        if endpoint is None:return
+        with contextlib.suppress(OSError):
+            d=os.open(self.box,os.O_RDONLY|os.O_NOFOLLOW|os.O_DIRECTORY|os.O_CLOEXEC)
+            try:
+                if not os.path.samestat(os.fstat(d),endpoint):return
+                for name in ('active','playback-ready','playback','.playback-stage'):
+                    with contextlib.suppress(FileNotFoundError):os.unlink(name,dir_fd=d)
+            finally:os.close(d)
+            if os.path.samestat(self.box.lstat(),endpoint):self.box.rmdir()
+
+    def _ready(self):
+        if not self.endpoint or not os.path.samestat(self.box.lstat(),self.endpoint):return None
+        fd=os.open(self.box/'active',os.O_RDONLY|os.O_NOFOLLOW|os.O_CLOEXEC|os.O_NONBLOCK)
+        try:
+            st=os.fstat(fd)
+            if (not stat.S_ISREG(st.st_mode) or st.st_uid!=os.getuid() or st.st_nlink!=1 or
+                stat.S_IMODE(st.st_mode)!=0o600 or os.read(fd,32)!=f'{self.reader}\n'.encode('ascii')):
+                return None
+        finally:os.close(fd)
+        return super()._ready()
+
+    def tick(self,host):
+        # Do not replace TuxBridge's shared route in the worker environment.
+        if host is not None and self.reader is not None:self._tick(host)
+
+    def acquire(self,env,host,native):
+        # SurfaceHost starts during compositor setup. Give a late reader a
+        # bounded grace period without waiting on older or broken endpoints.
+        until=time.monotonic()+.15
+        while True:
+            self.due=0
+            self.tick(host)
+            if self.proc or time.monotonic()>=until:break
+            time.sleep(.01)
+        self.prepare(env,host,native)
+        return self.ok and (env.get('PULSE_SINK')==self.name or
+            (self.config is not None and env.get('PIPEWIRE_CONFIG_NAME')==str(self.config/'client.conf')))
+
+    def close(self):
+        self.retire()
+        super().close()

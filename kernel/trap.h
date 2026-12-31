@@ -24,13 +24,13 @@ struct Ctx {
 #ifdef __aarch64__
   uint64_t* x() { return reinterpret_cast<uint64_t*>(uc->uc_mcontext.regs); }
   uint64_t fp() { return x()[29]; }
-  // Apfelkern: a result that leaves the two result registers as they are (threads.cpp).
+  // Tuxintosh: a result that leaves the two result registers as they are (threads.cpp).
   uint64_t r0() { return x()[0]; }
   uint64_t r1() { return x()[1]; }
 #else
   uint64_t r0() { return static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RAX]); }
   uint64_t r1() { return static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RDX]); }
-  // Apfelkern: x86_64 has no x(): processor code reads uc->uc_mcontext.gregs (arch/x86_64).
+  // Tuxintosh: x86_64 has no x(): processor code reads uc->uc_mcontext.gregs (arch/x86_64).
   uint64_t fp() { return static_cast<uint64_t>(uc->uc_mcontext.gregs[REG_RBP]); }
 #endif
 };

@@ -7,13 +7,13 @@ cd "$(dirname "$0")/.."
 OUT=build/guest-audio-mac
 case "${1:-}" in
   '') set -- ;;
-  --diagnostics) OUT=build/guest-audio-mac-debug; set -- -DAPFELKERN_AUDIO_DIAGNOSTICS=1 ;;
+  --diagnostics) OUT=build/guest-audio-mac-debug; set -- -DTUXINTOSH_AUDIO_DIAGNOSTICS=1 ;;
   *) echo "usage: scripts/build-audio.sh [--diagnostics]" >&2; exit 2 ;;
 esac
 BUNDLE="$OUT/ApfelkernAudio.driver/Contents"
 mkdir -p build/audio "$BUNDLE/MacOS"
 # Use the Linux compiler for libpulse. CLANG and LD64 select the guest tools.
-${CC:-cc} -O2 -Wall -Wextra audio/play.c -o build/audio/apfelkern-audio \
+${CC:-cc} -O2 -Wall -Wextra audio/play.c -o build/audio/tuxintosh-audio \
   $(pkg-config --cflags --libs libpulse-simple)
 CLANG=${CLANG:-clang}
 LD=${LD64:-ld64.lld}
@@ -32,4 +32,4 @@ fi
   -no_fixup_chains -undefined error -o "$BUNDLE/MacOS/ApfelkernAudio" "$OUT/audio.o" \
   guest/audio/libSystem.tbd guest/audio/CoreFoundation.tbd
 cp guest/audio/Info-mac.plist "$BUNDLE/Info.plist"
-echo "Built build/audio/apfelkern-audio and $OUT/ApfelkernAudio.driver"
+echo "Built build/audio/tuxintosh-audio and $OUT/ApfelkernAudio.driver"

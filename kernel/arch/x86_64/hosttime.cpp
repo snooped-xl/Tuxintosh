@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: gives the guest the time zone of the host.
+// Tuxintosh: gives the guest the time zone of the host.
 //
 // macOS reads its zone from two links. /var/db/timezone/localtime is the one that System
 // Settings writes, and fwprep makes it with UTC. /etc/localtime is a link of its own in the
@@ -18,7 +18,7 @@
 #include <cstdlib>
 #include <cstring>
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 
 // A zone name as the zone data has it: parts of letters, digits, '_', '+' and '-', with
@@ -89,4 +89,4 @@ void set_host_time_zone(const char* root) {
   set_link(file, target);
 }
 
-}  // namespace apfelkern
+}  // namespace tuxintosh

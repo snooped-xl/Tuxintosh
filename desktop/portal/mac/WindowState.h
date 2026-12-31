@@ -10,6 +10,7 @@ typedef enum {
 typedef struct {
     int revision, minimized, raised;
     bool full, zoom, zoomPending;
+    bool linuxFull, fullChanged;
     TXAction visibility, busy;
     int startedAt;
     bool fromMac;
@@ -23,9 +24,16 @@ static inline bool txReadMode(TXWindowState *s, int rev, bool full, bool zoom,
     // Old compositors send no revision. On new ones an in-flight frame must
     // never undo a change the user just made with the Mac window controls.
     if(!rev || rev>s->revision){
+        if(s->busy==TXEnter || s->busy==TXLeave){
+            // Track whether Linux explicitly changed fullscreen intent during
+            // an asynchronous AppKit Space transition (as opposed to an
+            // unrelated maximize/metadata bump).
+            if(full!=s->linuxFull)s->fullChanged=true;
+        }
         changed=s->full!=full || s->zoom!=zoom;
         if(s->zoom!=zoom)s->zoomPending=true;
         s->full=full;
+        s->linuxFull=full;
         s->zoom=zoom;
         s->revision=rev;
     }
@@ -69,6 +77,7 @@ static inline void txBeginWindowAction(TXWindowState *s, TXAction op, bool fromM
     s->startedAt=s->revision;
     s->busy=op;
     s->fromMac=fromMac;
+    s->fullChanged=false;
     ++s->ticket;
 }
 // Return true when the Linux side needs a correction. Acknowledging a
@@ -76,10 +85,23 @@ static inline void txBeginWindowAction(TXWindowState *s, TXAction op, bool fromM
 static inline bool txEndFull(TXWindowState *s, bool full) {
     if(s->busy!=TXEnter && s->busy!=TXLeave)return false;
     bool failed=full!=(s->busy==TXEnter);
+    bool fullChanged=s->fullChanged;
     s->busy=TXNothing;
-    if(s->startedAt!=s->revision)return false;
+    s->fullChanged=false;
+    // If AppKit finished a Mac-initiated transition and Linux only bumped
+    // modeRevision for an unrelated state (e.g. maximize), commit AppKit's
+    // confirmed fullscreen state instead of bouncing back to desktop.
+    if(s->startedAt!=s->revision && (!s->fromMac || failed || fullChanged))return false;
     if(failed && full && s->visibility==TXMinimize)s->visibility=TXNothing;
     if((!s->fromMac && !failed) || s->full==full)return false;
+    s->full=full;
+    return true;
+}
+// Reconcile an unprompted or late AppKit fullscreen notification (e.g. after
+// a Space switch or transition timeout) so AppKit and Linux never disagree.
+static inline bool txSyncFull(TXWindowState *s, bool full) {
+    if(s->busy==TXEnter || s->busy==TXLeave)return txEndFull(s,full);
+    if(s->full==full)return false;
     s->full=full;
     return true;
 }

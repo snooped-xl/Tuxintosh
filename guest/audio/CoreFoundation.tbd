@@ -1,6 +1,6 @@
 --- !tapi-tbd
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Apfelkern HAL imports, handwritten. No SDK files.
+# Tuxintosh HAL imports, handwritten. No SDK files.
 tbd-version: 4
 targets: [ x86_64-macos ]
 install-name: '/System/Library/Frameworks/CoreFoundation.framework/Versions/A/CoreFoundation'

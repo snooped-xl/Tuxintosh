@@ -18,7 +18,7 @@ int main(void) {
     const char *rt = getenv("XDG_RUNTIME_DIR"), *driver = getenv("SDL_VIDEODRIVER");
     if (!rt || strncmp(rt, "/tmp/tux-sdl-", 13) || lstat(rt, &st) ||
         !S_ISDIR(st.st_mode) || st.st_uid!=getuid() || (st.st_mode & 077) ||
-        !driver || !getenv("WAYLAND_DISPLAY") || strcmp(getenv("WAYLAND_DISPLAY"), "apfelkern-0") ||
+        !driver || !getenv("WAYLAND_DISPLAY") || strcmp(getenv("WAYLAND_DISPLAY"), "tuxintosh-0") ||
         (!strcmp(driver,"x11") && (!getenv("DISPLAY") || atoi(getenv("DISPLAY")+1) < 10000)))
         return 77;
     setvbuf(stdout, NULL, _IONBF, 0);

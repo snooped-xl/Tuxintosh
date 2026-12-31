@@ -4,7 +4,7 @@
 // Mach-O's embedded signature (LC_CODE_SIGNATURE superblob), for csops. Nothing is
 // verified here. A bundle on a writable volume is not a platform binary.
 #include <fcntl.h>
-#include <sys/stat.h>  // Apfelkern: image measurement
+#include <sys/stat.h>  // Tuxintosh: image measurement
 #include <unistd.h>
 
 #include <cstdio>
@@ -14,6 +14,11 @@
 #include <string_view>
 
 #include "darwin.h"
+#ifdef __x86_64__
+#include "hostlink.h"
+#include "login_display.h"
+#endif
+#include "image_signature.h"
 #include "loader.h"
 #include "macho.h"
 #include "log.h"
@@ -101,13 +106,10 @@ void sha256(const uint8_t* data, size_t len, uint8_t out[32]) {
 }
 
 struct Sig {
-  uint32_t hash;
-  char path[512];
+  proc::ImageSignature image;
+  char path[1024];
   char ident[256];
   char team[64];
-  uint64_t slice_offset;
-  uint8_t cdhash[20];
-  bool has_cdhash;
   uint8_t* superblob;  // CS_SuperBlob (0xfade0cc0) for CS_OPS_BLOB
   uint32_t superblob_len;
   uint8_t* ents;       // XML entitlements blob, with its header
@@ -118,32 +120,43 @@ struct Sig {
 
 constexpr int kCache = 512;
 std::mutex g_sig_mu;
+Sig g_current;  // Inherited on fork, replaced on every exec. Never evicted.
 Sig g_cache[kCache];
 int g_next;
 int g_count;
 
-uint32_t path_hash(const char* s) {
-  uint32_t h = 2166136261u;
-  for (const auto* p = reinterpret_cast<const unsigned char*>(s); *p; ++p)
-    h = (h ^ *p) * 16777619u;
-  return h;
+void clear(Sig& s) {
+  free(s.superblob);
+  free(s.ents);
+  free(s.der);
+  s = {};
 }
 
-// Process metadata must come from the same image that dyld actually runs.
-// Use the executable loader's native selection for both widths of fat header.
-bool load(const char* guest_path, Sig* s) {
-  char hp[path::kMax];
-  if (path::resolve(guest_path, true, hp)) return false;
-  int fd = open(hp, O_RDONLY | O_CLOEXEC);
-  if (fd < 0) return false;
+bool matches_file(const proc::ImageSignature& image, const struct stat& st) {
+  return image.mapped && image.dev == st.st_dev && image.ino == st.st_ino &&
+         image.size == static_cast<uint64_t>(st.st_size) &&
+         image.mtime_sec == st.st_mtim.tv_sec && image.mtime_nsec == st.st_mtim.tv_nsec;
+}
+
+// The caller owns the descriptor. Use the loader's native slice selection
+// for both widths of fat header. No signature is inferred from a pathname.
+bool load(int fd, const struct stat& st, const char* guest_path, Sig* s) {
+  snprintf(s->path, sizeof s->path, "%s", guest_path);
+  auto& image = s->image;
+  image.dev = st.st_dev;
+  image.ino = st.st_ino;
+  image.size = st.st_size;
+  image.mtime_sec = st.st_mtim.tv_sec;
+  image.mtime_nsec = st.st_mtim.tv_nsec;
+  image.mapped = true;
   uint8_t h[32];
   uint64_t base, length;
   bool ok = false;
   if (loader::executable_slice(fd, base, length) &&
       pread(fd, h, sizeof h, static_cast<off_t>(base)) == sizeof h) {
-    s->slice_offset = base;
+    image.slice = base;
     uint32_t ncmds = le32(h + 16), sz = le32(h + 20);
-    if (!macho::commands_in_file(sz, length) || sz > (16u << 20)) { close(fd); return false; }
+    if (!macho::commands_in_file(sz, length) || sz > (16u << 20)) return false;
     uint8_t* cmds = static_cast<uint8_t*>(malloc(sz));
     if (cmds && pread(fd, cmds, sz, static_cast<off_t>(base + 32)) == static_cast<ssize_t>(sz)) {
       for (uint32_t i = 0, off = 0; i < ncmds && off + 8 <= sz; ++i) {
@@ -182,11 +195,11 @@ bool load(const char* guest_path, Sig* s) {
                   }
                   ok = true;
                 }
-                if (htype == 2 && (!s->has_cdhash || !best_sha256)) {
+                if (htype == 2 && (!image.has_cdhash || !best_sha256)) {
                   uint8_t digest[32];
                   sha256(b, blen, digest);
-                  memcpy(s->cdhash, digest, 20);
-                  s->has_cdhash = true;
+                  memcpy(image.cdhash, digest, 20);
+                  image.has_cdhash = true;
                   best_sha256 = true;
                 }
               } else if (magic == 0xfade7171) {
@@ -209,24 +222,51 @@ bool load(const char* guest_path, Sig* s) {
     }
     free(cmds);
   }
-  close(fd);
+  struct stat after;
+  if (fstat(fd, &after) || !matches_file(image, after)) {
+    clear(*s);
+    return false;
+  }
   return ok;
 }
 
-const Sig* sig_of(const char* guest_path) {
-  const uint32_t h = path_hash(guest_path);
+// Peer metadata is cached by image, not bundle path. Never answer a query
+// about an old PID with entitlements from a replacement at the same path.
+const Sig* sig_of(const char* path, const proc::ImageSignature& image) {
+  if (!image.mapped) return nullptr;
+  auto matches = [&](const Sig& s) {
+    const auto& i = s.image;
+    return i.mapped && i.dev == image.dev && i.ino == image.ino &&
+           i.size == image.size && i.mtime_sec == image.mtime_sec &&
+           i.mtime_nsec == image.mtime_nsec && i.slice == image.slice &&
+           i.has_cdhash == image.has_cdhash && !memcmp(i.cdhash, image.cdhash, sizeof i.cdhash);
+  };
+  if (matches(g_current)) return &g_current;
   for (int i = 0; i < g_count; ++i)
-    if (g_cache[i].hash == h && strcmp(g_cache[i].path, guest_path) == 0) return &g_cache[i];
-  const int idx = g_next++ % kCache;
+    if (matches(g_cache[i])) return &g_cache[i];
+
+  char host[path::kMax];
+  if (path::resolve(path, true, host)) return nullptr;
+#ifdef __x86_64__
+  // The session loader can select a packaged login helper instead of the
+  // guest file. Reopen that same image for WindowServer's peer queries.
+  // Still require the mapped file identity and signature below.
+  int fd = loader::open_session_image(path, host, hostlink::g_dual_panel, true);
+#else
+  int fd = open(host, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+#endif
+  if (fd < 0) return nullptr;
+  struct stat st;
+  Sig candidate{};
+  bool ok = !fstat(fd, &st) && matches_file(image, st) &&
+            load(fd, st, path, &candidate) && matches(candidate);
+  close(fd);
+  if (!ok) { clear(candidate); return nullptr; }
+  Sig& s = g_cache[g_next];
+  g_next = (g_next + 1) % kCache;
   if (g_count < kCache) ++g_count;
-  Sig& s = g_cache[idx];
-  free(s.superblob);
-  free(s.ents);
-  free(s.der);
-  s = {};
-  s.hash = h;
-  snprintf(s.path, sizeof s.path, "%s", guest_path);
-  load(guest_path, &s);
+  clear(s);
+  s = candidate;
   return &s;
 }
 
@@ -249,7 +289,31 @@ int copy_token(const void* start, uint32_t length, uint64_t usize, uint64_t uadd
 
 }  // namespace
 
-// Apfelkern: pin the complete login executable from the prepared Intel
+// Serialize fork with cache updates. A child must not inherit a locked
+// mutex or a partially initialized cache entry from a sibling thread.
+void signatures_before_fork() { g_sig_mu.lock(); }
+void signatures_after_fork() { g_sig_mu.unlock(); }
+
+void capture_signature(int fd, const struct stat& file, const char* path) {
+  std::lock_guard<std::mutex> lock(g_sig_mu);
+  clear(g_current);
+  load(fd, file, path, &g_current);
+  proc::publish_signature(g_current.image);
+}
+
+// Check the pinned graphics bundle without adding a second hash implementation.
+bool matches_digest(const uint8_t* data, size_t len, const char* expected) {
+  if (!expected || strlen(expected) != 64) return false;
+  uint8_t sum[32]{};
+  sha256(data, len, sum);
+  constexpr char digits[] = "0123456789abcdef";
+  for (size_t i = 0; i < sizeof sum; ++i)
+    if (expected[2*i] != digits[sum[i] >> 4] || expected[2*i+1] != digits[sum[i] & 15])
+      return false;
+  return true;
+}
+
+// Tuxintosh: pin the complete login executable from the prepared Intel
 // firmware. Unknown revisions are ineligible until verified independently.
 bool measured_login(int fd) {
   static constexpr uint8_t expected[32] = {
@@ -277,7 +341,8 @@ bool measured_login(int fd) {
 bool entitlement(const char* guest_path, const char* key, char* out, size_t cap) {
   out[0] = 0;
   std::lock_guard<std::mutex> lock(g_sig_mu);
-  const Sig* s = sig_of(guest_path);
+  const Sig* s = &g_current;
+  if (strcmp(s->path, guest_path)) return false;
   if (!s->ents || s->ents_len <= 8) return false;
   char want[200];
   int n = snprintf(want, sizeof want, "<key>%s</key>", key);
@@ -312,7 +377,8 @@ Sys csops(Ctx&, const uint64_t* a) {
   uint32_t ops = static_cast<uint32_t>(a[1]);
   uint64_t uaddr = a[2], usize = a[3];
   char gpath[512];
-  if (!proc::path_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath)) return Sys::fail(d::ESRCH_);
+  proc::ImageSignature image{};
+  if (!proc::image_of(pid ? pid : proc::self_pid(), gpath, sizeof gpath, image)) return Sys::fail(d::ESRCH_);
   switch (ops) {
     case 0: {  // STATUS: keep the existing guest loader and enforcement flags.
       uint32_t flags = 0x1 | 0x100 | 0x200 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x2000000 | 0x20000000;
@@ -322,36 +388,37 @@ Sys csops(Ctx&, const uint64_t* a) {
     }
     case 5: {  // CDHASH
       if (usize < 20) return Sys::fail(d::ERANGE_);
-      std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath);
-      if (s->has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), s->cdhash, 20);
+      if (!image.mapped) return Sys::fail(d::EAGAIN_);
+      if (image.has_cdhash) memcpy(reinterpret_cast<void*>(uaddr), image.cdhash, 20);
       else memset(reinterpret_cast<void*>(uaddr), 0, 20);
       return Sys::ok();
     }
     case 6: {  // PIDOFFSET: Mach-O slice offset inside a fat binary (off_t)
       if (usize < 8) return Sys::fail(d::ERANGE_);
-      std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath);
-      uint64_t off = s->slice_offset;
+      if (!image.mapped) return Sys::fail(d::EAGAIN_);
+      uint64_t off = image.slice;
       memcpy(reinterpret_cast<void*>(uaddr), &off, 8);
       return Sys::ok();
     }
     case 10: {  // BLOB: embedded CS_SuperBlob (0xfade0cc0)
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath);
+      const Sig* s = sig_of(gpath, image);
+      if (!s) return Sys::fail(d::ENOENT_);
       if (!s->superblob) return Sys::fail(d::ENOENT_);
       int e = copy_token(s->superblob, s->superblob_len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 7: case 16: {  // ENTITLEMENTS_BLOB, DER_ENTITLEMENTS_BLOB
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath);
+      const Sig* s = sig_of(gpath, image);
+      if (!s) return Sys::fail(d::ENOENT_);
       int e = ops == 7 ? copy_token(s->ents, s->ents_len, usize, uaddr) : copy_token(s->der, s->der_len, usize, uaddr);
       return e ? Sys::fail(e) : Sys::ok();
     }
     case 11: case 14: {  // IDENTITY, TEAMID
       std::lock_guard<std::mutex> lock(g_sig_mu);
-      const Sig* s = sig_of(gpath);
+      const Sig* s = sig_of(gpath, image);
+      if (!s) return Sys::fail(d::ENOENT_);
       const char* id = ops == 11 ? s->ident : s->team;
       if (!id[0]) return Sys::fail(d::ENOENT_);
       if (usize < 8) return Sys::fail(d::ERANGE_);

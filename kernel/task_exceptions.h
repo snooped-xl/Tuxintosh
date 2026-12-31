@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: task exception registrations for Intel macOS. ABI from the
+// Tuxintosh: task exception registrations for Intel macOS. ABI from the
 // macOS SDK mach/task.h, mach/exception_types.h, mach/i386/exception.h
 // and mach/i386/thread_status.h. This only manages the registered rights
 // and attributes. Synchronous faults still follow the guest signal path.

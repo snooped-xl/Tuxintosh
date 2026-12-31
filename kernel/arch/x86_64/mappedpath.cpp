@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: the path of a file that this process has in its memory or behind a descriptor.
+// Tuxintosh: the path of a file that this process has in its memory or behind a descriptor.
 #include "mappedpath.h"
 
 #include <dirent.h>
@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace apfelkern {
+namespace tuxintosh {
 namespace {
 
 // A line of /proc/self/maps: range, access, offset, device, inode, path.
@@ -63,4 +63,4 @@ bool mapped_host_path(uint64_t ino, char* host_out, size_t cap) {
   return maps_path(ino, host_out, cap) || descriptor_path(ino, host_out, cap);
 }
 
-}  // namespace apfelkern
+}  // namespace tuxintosh

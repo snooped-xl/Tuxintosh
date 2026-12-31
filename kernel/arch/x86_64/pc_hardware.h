@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Apfelkern: a single physical inventory shared by sysctl, Mach and the
+// Tuxintosh: a single physical inventory shared by sysctl, Mach and the
 // commpage. The Linux page allocator still determines memory pressure.
 #include <cpuid.h>
 #include <cstdint>
@@ -8,7 +8,7 @@
 #include <cstring>
 #include <unistd.h>
 
-namespace apfelkern::pc {
+namespace tuxintosh::pc {
 inline uint64_t installed, base_hz, max_hz;
 inline unsigned cores, width_mm, height_mm;
 inline char brand[49], vendor[13];
@@ -87,4 +87,4 @@ inline int physical(int logical) {
   return cores && cores <= static_cast<unsigned>(logical) ? static_cast<int>(cores) : logical;
 }
 inline uint64_t memory(uint64_t total) { return installed >= total ? installed : total; }
-}  // namespace apfelkern::pc
+}  // namespace tuxintosh::pc

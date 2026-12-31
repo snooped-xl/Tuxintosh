@@ -206,15 +206,11 @@ fn int(bits: u8, lanes: u8) -> Form {
     }
 }
 
-/// The bits a lane of `form` holds for reference component `x`: an `f32` (a `half` rounded as
-/// `OpQuantizeToF16` does on the interpreter), or an integer masked to its width.
+/// The bits a lane of `form` holds for reference component `x`: an `f32` (a `half` rounded
+/// once, with subnormals), or an integer masked to its width.
 fn expected_bits(form: Form, x: f64) -> u32 {
     match form.held {
-        Held::Float(FloatFmt::Half) => {
-            let h = f64_to_f16(x);
-            let h = if h & 0x7C00 == 0 { h & 0x8000 } else { h };
-            (f16_to_f64(h) as f32).to_bits()
-        }
+        Held::Float(FloatFmt::Half) => (f16_to_f64(f64_to_f16(x)) as f32).to_bits(),
         Held::Float(_) => (x as f32).to_bits(),
         _ => (x as u32) & (ops::ones(form.bits()) as u32),
     }
@@ -300,6 +296,87 @@ fn a_half_parameter_rounds_float_formats() {
             assert_eq!(got[1], (-2.0f32).to_bits());
         } else {
             check_lanes(&format!("{format:?}"), form, &got, want);
+        }
+    }
+}
+
+/// Exercise the exact vector conversion shared with fixed-function vertex inputs. Test
+/// each exponent's first and last tie and its neighbours, both signs, signed zeros,
+/// overflow and NaNs. Reference conversion goes through an actual binary16 encoding.
+#[test]
+fn half_vertex_inputs_round_at_each_exponent_and_preserve_specials() {
+    use crate::float16::{f16_bits_to_f32, f32_to_f16_bits};
+    let m = module(
+        Encoding::Float { count: 4 },
+        half_form(4),
+        Elem::Constant,
+        0,
+    );
+    let check = |bits: [u32; 4]| {
+        let data: Vec<_> = bits.into_iter().flat_map(u32::to_le_bytes).collect();
+        let got = run(&m, &data, [0; 4], 4);
+        for (input, actual) in bits.into_iter().zip(got) {
+            let value = f32::from_bits(input);
+            let expected = if value.is_nan() {
+                input
+            } else {
+                f16_bits_to_f32(f32_to_f16_bits(value)).to_bits()
+            };
+            assert_eq!(actual, expected, "input {input:#010x}");
+        }
+    };
+    for sign in [0, 0x8000_0000] {
+        check([0, 1, 0x007F_FFFF, 0x0080_0000].map(|x| sign | x));
+        check([0x7F7F_FFFF, 0x7F80_0000, 0x7F80_0001, 0x7FC1_2345].map(|x| sign | x));
+        check([0x32FF_FFFF, 0x3300_0000, 0x3300_0001, 0x337F_FFFF].map(|x| sign | x));
+        for exponent in 103u32..=142 {
+            let half_step = 1 << (125 - exponent.min(113));
+            let first = (exponent << 23) + half_step;
+            let last = ((exponent + 1) << 23) - half_step;
+            for tie in [first, last] {
+                check([tie - 1, tie, tie + 1, tie + half_step].map(|x| sign | x));
+            }
+        }
+    }
+}
+
+/// A driver folding a float-to-half-to-float pair cannot be detected by the interpreter.
+/// Require a bit-exact path even when the interpreter's rounding would happen to agree.
+/// A vector pays for one sequence. Compare with an otherwise identical float fetch.
+#[test]
+fn half_vertex_rounding_is_bounded_and_uses_no_native_narrowing() {
+    use crate::spv::Op;
+    for lanes in 1..=4 {
+        for e in [
+            Encoding::Float { count: lanes },
+            Encoding::Int {
+                bits: 16,
+                count: lanes,
+                signed: false,
+                normalized: false,
+            },
+            Encoding::Int {
+                bits: 16,
+                count: lanes,
+                signed: true,
+                normalized: true,
+            },
+        ] {
+            let words = |f| {
+                crate::spirv::serialize::serialize(module(e, f, Elem::Direct, 0))
+                    .expect("serialize")
+                    .words
+                    .len()
+            };
+            let extra = words(half_form(lanes)).saturating_sub(words(float(lanes)));
+            assert!(
+                (1..=HALF_ATTRIBUTE_WORDS as usize).contains(&extra),
+                "{e:?} adds {extra} words"
+            );
+            let ops = opcodes(module(e, half_form(lanes), Elem::Direct, 0));
+            for op in [Op::FConvert, Op::QuantizeToF16] {
+                assert!(!ops.contains(&(op as u32)), "{e:?} uses {op:?}");
+            }
         }
     }
 }

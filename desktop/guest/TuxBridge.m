@@ -32,6 +32,23 @@ static void preferStandaloneAuthorization(void) {
         fprintf(stderr,"TuxBridge: could not save the authorization dialog preference\n");
 #endif
 }
+// The floating preview can stall before Apple moves a finished capture to
+// its destination. Default to direct delivery for every toolbar caller.
+// Options remains authoritative, including an explicit choice to show it.
+static void preferDirectCaptureDelivery(void) {
+#if TARGET_OS_OSX
+    CFStringRef domain=CFSTR("com.apple.screencapture"), key=CFSTR("show-thumbnail");
+    if(CFPreferencesAppValueIsForced(key,domain))return;
+    CFPropertyListRef current=CFPreferencesCopyAppValue(key,domain);
+    if(current){
+        CFRelease(current);
+        return;
+    }
+    CFPreferencesSetAppValue(key,kCFBooleanFalse,domain);
+    if(!CFPreferencesAppSynchronize(domain))
+        fprintf(stderr,"TuxBridge: could not save the capture preview preference\n");
+#endif
+}
 // Apple owns destination selection. Use the Clipboard as the initial
 // target only when the user hasn't chosen a destination or a custom folder.
 // Control always means copy. Keep subsequent choices made in Options.
@@ -243,6 +260,7 @@ int main(int argc,char **argv) {
         }
         txEnsureMenu(d);
         preferStandaloneAuthorization();
+        preferDirectCaptureDelivery();
         int fifo=openat(d,"capture",O_RDWR|O_CLOEXEC|O_NONBLOCK|O_NOFOLLOW);
         struct stat st;
         if(fifo<0 || fstat(fifo,&st) || !S_ISFIFO(st.st_mode)){

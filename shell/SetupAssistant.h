@@ -12,6 +12,7 @@
 #include <QProcess>
 #include <QString>
 #include <QWizard>
+#include <QStringList>
 
 class QCheckBox;
 class QLabel;
@@ -27,8 +28,9 @@ class QRadioButton;
 struct SetupSource {
   QString url;         // the address of the package
   qint64 size = 0;     // its size in bytes; 0: not known before the download
+  QString project;     // source checkout containing the built drivers
   QString fwprep;      // the firmware tool
-  QString session;     // the session program (apfelkern-session)
+  QString session;     // the session program (tuxintosh-session)
   QString folder;      // the default folder for the package and the root
 
   // The package that fwprep is tested with: macOS 26.7.3 (25G342), from the software update
@@ -60,6 +62,8 @@ class SetupAssistant : public QWizard {
   void received();
   void downloadEnded();
   void prepare();          // run fwprep on the package
+  void nextTool();
+  void discardStage();
   void toolOutput();
   void toolEnded(int status, QProcess::ExitStatus how);
   void fail(const QString& text);
@@ -87,6 +91,8 @@ class SetupAssistant : public QWizard {
   QPlainTextEdit* output_ = nullptr;
   QPushButton* again_ = nullptr;
   // The last page.
+  QCheckBox* drivers_ = nullptr;
+  QCheckBox* integration_ = nullptr;
   QCheckBox* startNow_ = nullptr;
 
   QNetworkAccessManager* net_ = nullptr;
@@ -97,6 +103,9 @@ class SetupAssistant : public QWizard {
   QElapsedTimer speedClock_;
   qint64 speedBytes_ = 0;  // the bytes at the start of the speed interval
   double speed_ = 0;       // bytes each second
+  struct Task { QString title, program; QStringList args; };
+  QList<Task> tasks_;
+  QString stage_;
   QProcess* tool_ = nullptr;
   QString toolStep_;
   QByteArray toolLine_;

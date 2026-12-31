@@ -3,7 +3,7 @@
 #pragma once
 #include <cstdint>
 #include <pthread.h>
-#include <poll.h>  // Apfelkern: guest_wait_fds
+#include <poll.h>  // Tuxintosh: guest_wait_fds
 #include <ucontext.h>
 #ifdef __x86_64__
 #include "arch/x86_64/host_stack.h"
@@ -17,7 +17,7 @@ namespace idroid {
 struct ThreadHost {
   static constexpr uint64_t kMagic = 0x524f4944;  // "DIOR"
 #ifdef __x86_64__
-  static constexpr uint64_t kStackSize = APFELKERN_X86_HOST_STACK_SIZE;
+  static constexpr uint64_t kStackSize = TUXINTOSH_X86_HOST_STACK_SIZE;
 #else
   static constexpr uint64_t kStackSize = 0x40000;
 #endif
@@ -47,12 +47,12 @@ struct ThreadHost {
   // Per-thread guest POSIX signal state (Darwin 32-bit signal masks, bit dsig-1).
   uint32_t guest_sigmask;
   uint32_t pending_sigs;
-  uint32_t directed_sigs;  // Apfelkern: private to this thread, discarded at pthread_exit.
+  uint32_t directed_sigs;  // Tuxintosh: private to this thread, discarded at pthread_exit.
   uint32_t sigsuspend_restore_mask;
   uint32_t sigsuspend_temp_mask;
   uint8_t has_sigsuspend_restore;
   uint8_t on_altstack;
-  uint8_t exiting;  // Apfelkern: __disable_threadsignal, separate from the visible mask
+  uint8_t exiting;  // Tuxintosh: __disable_threadsignal, separate from the visible mask
   uint8_t _sig_pad;
   uint64_t altstack_sp;
   uint64_t altstack_size;
@@ -70,7 +70,7 @@ struct ThreadHost {
   uint8_t trim_exec_stack;  // Discard old host exec scratch on the next fresh fast entry.
 #endif
 };
-#ifdef __x86_64__  // Apfelkern: the offsets arch/x86_64/entry.S uses
+#ifdef __x86_64__  // Tuxintosh: the offsets arch/x86_64/entry.S uses
 static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
 static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext.gregs) == 40);
@@ -84,13 +84,13 @@ int idroid_guest_read3(uint64_t dst[3], const uint64_t* src);
 extern char idroid_guest_read3_fault_lo[];
 extern char idroid_guest_read3_fault_hi[];
 extern char idroid_guest_read3_recover[];
-extern __thread ThreadHost* apfelkern_fast_th;
-extern __thread uint64_t apfelkern_fast_restart;
-extern __thread uint64_t apfelkern_fast_pc;
+extern __thread ThreadHost* tuxintosh_fast_th;
+extern __thread uint64_t tuxintosh_fast_restart;
+extern __thread uint64_t tuxintosh_fast_pc;
 void idroid_fast_syscall_entry();
 }
 #endif
-#ifdef __aarch64__  // Apfelkern: the offsets entry.S uses on arm64; x86_64 has its own (arch/x86_64/entry.S)
+#ifdef __aarch64__  // Tuxintosh: the offsets entry.S uses on arm64; x86_64 has its own (arch/x86_64/entry.S)
 static_assert(__builtin_offsetof(ThreadHost, host_x18) == 8);
 static_assert(__builtin_offsetof(ThreadHost, host_tpidr) == 48);
 static_assert(__builtin_offsetof(ThreadHost, tmp_x15) == 64);
@@ -135,20 +135,20 @@ int thread_resume_port(uint32_t port);
 // ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 // `out` (room for `*count` words); `*count` becomes the words written.
 int thread_get_state_port(uint32_t port, uint32_t flavor, uint32_t* out, uint32_t* count);
-// Apfelkern: kevent's EVFILT_SIGNAL for the signals other than SIGCHLD. XNU counts each signal
+// Tuxintosh: kevent's EVFILT_SIGNAL for the signals other than SIGCHLD. XNU counts each signal
 // sent to the process, also one that the process ignores: a daemon ignores SIGTERM and waits for
 // it with a dispatch source. Linux drops an ignored signal, so while a knote watches `dsig` the
 // host catches it and the guest still sees it ignored. signal_count gives how often it came.
 void watch_signal(int dsig);
 uint32_t signal_count(int dsig);
-// Apfelkern: the thread ports of the threads of this process that run guest code, for
+// Tuxintosh: the thread ports of the threads of this process that run guest code, for
 // task_threads. Returns the number written.
 int live_thread_ports(uint32_t* out, int cap);
 // Mach thread_info on a thread of this process named by its thread port:
 // THREAD_BASIC_INFO (3, 10 words), THREAD_IDENTIFIER_INFO (4, 6 words; leaves *count
 // unchanged when >= 6, matching XNU), or THREAD_EXTENDED_INFO (5, 28 words). `*count` is
 // in/out in 32-bit words.
-// Apfelkern: THREAD_SCHED_TIMESHARE_INFO (10, 5 words) matches the
+// Tuxintosh: THREAD_SCHED_TIMESHARE_INFO (10, 5 words) matches the
 // priorities below. RR and FIFO requests return KERN_INVALID_POLICY.
 // User/system CPU times, run_state, suspend_count, thread_id/handle, and pth_name are
 // sampled from the host thread; cpu_usage and sleep_time are currently zero placeholders
@@ -161,17 +161,17 @@ void stop_if_suspended(ThreadHost* th, ucontext_t* uc);
 int guest_sigaction(int dsig, uint64_t nsa_addr, uint64_t osa_addr);
 int guest_sigprocmask(ThreadHost* th, int how, uint64_t set_addr, uint64_t oset_addr);
 int guest_sigsuspend(ThreadHost* th, uint32_t dmask);
-// Apfelkern: wait atomically with the guest signal mask. Returns a host poll result.
+// Tuxintosh: wait atomically with the guest signal mask. Returns a host poll result.
 int guest_wait_fds(ThreadHost* th, pollfd* fds, size_t count, const timespec* timeout,
                    uint64_t mask_addr);
 int guest_sigaltstack(ThreadHost* th, uint64_t nss_addr, uint64_t oss_addr);
 bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int infostyle, int* err_out);
-// Apfelkern: pthread_exit stops normal signal delivery before cleanup handlers run.
+// Tuxintosh: pthread_exit stops normal signal delivery before cleanup handlers run.
 void disable_thread_signal(ThreadHost* th);
 int guest_thread_kill(uint32_t port, int dsig);
 bool guest_signal_is_caught(int dsig);
 bool guest_signal_has_pending(ThreadHost* th);
-// Apfelkern: Darwin sigpending and __sigwait, including blocked default dispositions.
+// Tuxintosh: Darwin sigpending and __sigwait, including blocked default dispositions.
 bool guest_signal_blocked(ThreadHost* th, int dsig);
 int guest_sigpending(ThreadHost* th, uint32_t* result);
 int guest_sigwait(ThreadHost* th, uint32_t mask, int* result);

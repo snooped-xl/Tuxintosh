@@ -288,6 +288,16 @@ fn written(
 }
 
 impl<P: Platform> PresentQueue<P> {
+    /// The panel copy has no pending-present queue. If a writer has not completed,
+    /// let the regular surface lock wait instead of speculatively using the texture.
+    #[cfg(target_os = "linux")]
+    pub(super) fn panel_ready(&self, writers: &[RgfxSurfaceWriter]) -> bool {
+        let state = self.state.lock();
+        writers.iter().all(|w| {
+            state.finished.get(&w.queue_obj_id).is_some_and(|&done| done >= w.seqno)
+        })
+    }
+
     /// The presents of the displays `presented` shows, display `i` by `presented[i]`.
     pub(crate) fn new(presented: Vec<Arc<Presented<P>>>) -> Self {
         let waiting = presented.iter().map(|_| VecDeque::new()).collect();

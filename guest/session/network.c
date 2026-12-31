@@ -237,16 +237,16 @@ static int publish(const struct network* net, const struct host_radios* radios, 
     int n = 3;
     if (radios->strength >= 0) k[n] = string("WiFiStrength"), v[n++] = integer(radios->strength);
     if (radios->connected >= 0) k[n] = string("BluetoothConnected"), v[n++] = integer(radios->connected);
-    keys[count] = string("State:/Apfelkern/HostRadios");
+    keys[count] = string("State:/Tuxintosh/HostRadios");
     values[count++] = dictionary(k, v, n);
   } else if (expired) {
-    remove[removed++] = string("State:/Apfelkern/HostRadios");
+    remove[removed++] = string("State:/Tuxintosh/HostRadios");
   }
   void* set = count ? dictionary(keys, values, count) : 0;
   void* drop = removed ? array(remove, removed) : 0;
-  void* store = keep(store_create(0, string("dev.apfelkern.session"), 0, 0));
+  void* store = keep(store_create(0, string("dev.tuxintosh.session"), 0, 0));
   int ok = store && store_set(store, set, drop, 0);
-  if (!ok) dprintf(2, "apfelkern-session: network: configd update failed (error %d)\n", sc_error ? sc_error() : -1);
+  if (!ok) dprintf(2, "tuxintosh-session: network: configd update failed (error %d)\n", sc_error ? sc_error() : -1);
   while (used) CFRelease(temporary[--used]);
   return ok;
 }
@@ -260,7 +260,7 @@ int network_publish(void) {
   int live = read_snapshot(&state, 1);
   if ((!live || state.net.online < 0) && !read_snapshot(&state, 0)) return live;
   if (publish(&state.net, 0, 0, 0) && state.net.online > 0)
-    dprintf(2, "apfelkern-session: network: en0 has the address of the host and %d DNS servers\n", state.net.count);
+    dprintf(2, "tuxintosh-session: network: en0 has the address of the host and %d DNS servers\n", state.net.count);
   return live ? kLiveHost : (use_stub(&state.net) ? kBootStub : 0);
 }
 
@@ -269,7 +269,7 @@ int network_monitor(int boot_only) {
   struct network upstream = {0};
   int fresh = 0, have_net = 0, relaying = 0;
   int parent = getppid();
-  dprintf(2, "apfelkern-session: network: monitoring Linux connections\n");
+  dprintf(2, "tuxintosh-session: network: monitoring Linux connections\n");
   while (getppid() == parent && parent > 1) {
     int live = read_snapshot(&current, 1);
     if (live) boot_only = 0;
@@ -289,7 +289,7 @@ int network_monitor(int boot_only) {
           last.net = current.net;
           have_net = 1;
           relaying = proxy;
-          dprintf(2, "apfelkern-session: network: Linux IPv4 route %s, %d DNS servers%s\n",
+          dprintf(2, "tuxintosh-session: network: Linux IPv4 route %s, %d DNS servers%s\n",
                   live ? current.radios.route : "boot", current.net.count, proxy ? " (private relay)" : "");
         }
         last.radios = current.radios;

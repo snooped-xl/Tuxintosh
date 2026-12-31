@@ -21,10 +21,11 @@ SLOW_POLL = 3.0
 
 class Startup:
     """Classify launcher errors locally. The controller logs only fixed tags and exit code."""
-    stages = (b"apfelkern: metal via reims", b"apfelkern: filtered linux volume",
-            b"apfelkern: read-only disk images", b"apfelkern: pc model and processor")
+    stages = (b"tuxintosh: metal via reims", b"tuxintosh: filtered linux volume",
+            b"tuxintosh: read-only disk images", b"tuxintosh: pc model and processor")
     # Specific diagnostics outrank generic follow-up errors and optional helper failures.
     reasons = (
+        ("kernel", (b"tuxintosh kernel failure:",)),
         ("x-auth", (b"no protocol specified", b"authorization required, but no authorization protocol",
                     b"invalid mit-magic-cookie", b"invalid protocol specified", b"authorization failed",
                     b"x11 connection rejected because of wrong authentication")),
@@ -37,8 +38,8 @@ class Startup:
                     b"failed to create egl", b"glx extension missing", b"libgl error: failed to load")),
         ("qpa", (b"qt.qpa.xcb:", b"qt.qpa.plugin:")),
         ("loader", (b"error while loading shared libraries", b"symbol lookup error")),
-        ("active", (b"apfelkern already has an active session", b"the desktop is already running",
-                    b"close the existing apfelkern session",)),
+        ("active", (b"tuxintosh already has an active session", b"the desktop is already running",
+                    b"close the existing tuxintosh session",)),
         ("options", (b"unknown option", b"unrecognized arguments:", b"missing value after")),
         ("storage", (b"no space left on device", b"disk quota exceeded", b"read-only file system")),
         ("resources", (b"cannot allocate memory", b"too many open files", b"resource temporarily unavailable")),
@@ -62,7 +63,9 @@ class Startup:
                 if not block:
                     break
                 if self.active:
-                    data = tail + block.lower()
+                    # Recovery can still launch a build with the old prefix.
+                    raw = tail + block.lower()
+                    data = raw.replace(b"apfelkern", b"tuxintosh")
                     for i, token in enumerate(self.stages, 1):
                         if token in data:
                             self.stage = max(self.stage, i)
@@ -70,8 +73,8 @@ class Startup:
                         if any(w in data for w in words):
                             self.reason = i
                             break
-                    tail = data[-64:]
-                    del data
+                    tail = raw[-64:]
+                    del raw, data
                 else:
                     tail = b""
                 del block
@@ -214,11 +217,11 @@ class Tree:
 
     def __init__(self, base, root):
         self.root = root
-        self.qt = str(base / 'runtime/bin/apfelkern')
+        self.windows = {str(base / 'runtime/bin' / name) for name in ('tuxintosh', 'apfelkern')}
         self.gpu = str(base / 'metal/bin/gpu-host')
         self.kernels = {str(base / x / 'kernel/ikernel') for x in ('runtime', 'metal')}
         self.kernels.add(str(base / 'metal/kernel/ikernel-dual'))
-        self.owned = self.kernels | {self.qt, self.gpu}
+        self.owned = self.kernels | self.windows | {self.gpu}
         self.worker = self.window = self.pid1 = self.ws = 0
         self.gpu_pid = 0
         self.last_ws = -1
@@ -248,7 +251,7 @@ class Tree:
         if self.worker and self.pin_valid(self.worker):
             for p in children(self.worker):
                 image = exe(p)
-                if image == self.qt:
+                if image in self.windows:
                     self.window = p
                 if image == self.gpu:
                     self.gpu_pid = p
@@ -257,7 +260,7 @@ class Tree:
             live.add("gpu")
         pulse = None
         stopped = False
-        if self.window and exe(self.window) == self.qt:
+        if self.window and exe(self.window) in self.windows:
             live.add("qt")
             pulse = progress(self.window)
             for p in children(self.window):

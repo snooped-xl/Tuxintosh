@@ -198,7 +198,7 @@ pub(crate) const BLOBS_KEPT: usize = 4;
 /// The most bytes of lowerings waiting for the reaper to write them: about the 9.16 MB a long
 /// recorded session's 282 lowerings fill. A lowering larger than this alone is queued where none
 /// waits, so the heaviest kernels, the costliest to lower again, are kept too.
-pub(crate) const PENDING_BYTES: u64 = 32 << 20;
+pub(crate) const PENDING_BYTES: u64 = 8 << 20;
 /// What a translation file holds where the translator refused the lowering, but for the vote word
 /// ([`REFUSED_VOTE`]) or a structure of the kernel's ([`REFUSALS`]): bytes no lowering encodes
 /// to, and that a file cut short is not.

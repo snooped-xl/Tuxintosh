@@ -175,7 +175,7 @@ static void call(ucontext_t* uc) {
           // arguments are still in their registers (the error path writes rax alone).
           // A call that came through the fast entry runs again from its trampoline: the
           // site itself is a jump now (loader.cpp, patch_shared_cache_fast_syscall).
-          c.th->restart_pc = uc == &c.th->fast_uc ? apfelkern_fast_restart : arch::pc(uc) - arch::kSyscallLen;
+          c.th->restart_pc = uc == &c.th->fast_uc ? tuxintosh_fast_restart : arch::pc(uc) - arch::kSyscallLen;
           c.th->restart_x0 = arch::reg(uc, REG_RDI);
           c.th->restart_x16 = orig_rax;
           c.th->restart_pstate = orig_flags;

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Apfelkern: empty, per-boot authentication contexts for Intel macOS.
+// Tuxintosh: empty, per-boot authentication contexts for Intel macOS.
 // Wire format from tiann/iDroid 0318f3a5ea84 kernel/iokit.cpp and acm.h.
 // No password handling, credential assertion, successful policy decision or
 // biometric emulation. Only macOS may validate a password and issue rights.

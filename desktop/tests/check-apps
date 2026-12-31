@@ -59,7 +59,7 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
         p.write_text("[Desktop Entry]\nType=Application\nName="+name+"\nExec=/usr/bin/true argument-to-never-index %U\n"+extra+"\n")
         return p
     put("kitty","Kitty","GenericName=Terminal Emulator\nKeywords=Console;Terminal;\nTryExec=true\nCategories=System;TerminalEmulator;")
-    put("apfelkern","Launcher")
+    put("tuxintosh","Launcher")
     put("hidden","System hidden")
     put("hidden","Masked","Hidden=true",apps)
     put("nodisplay","No Display","NoDisplay=true")
@@ -93,7 +93,9 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
     assert first["created"]==len(cat)
     base=guest/"Applications"
     info=read_info(base/"Kitty.app")
-    assert info["TuxintoshApplication"] and info["ApfelkernTerminal"]
+    assert info["TuxintoshApplication"] and info["TuxintoshTerminal"]
+    for key in ("AppID","Terminal","ClientIndex","SurfaceDirectory","RequestDirectory"):
+        assert info["Tuxintosh"+key]==info["Apfelkern"+key]
     assert {"Kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"]) or {"kitty","Linux","Console","Terminal Emulator"} <= set(info["TuxintoshSearchTerms"])
     assert "argument-to-never-index" not in str(info)
     assert "LSUIElement" not in info and info["CFBundleExecutable"]=="SurfaceHost"
@@ -123,3 +125,42 @@ with tempfile.TemporaryDirectory(dir=here) as tmp:
     subprocess.run(["/bin/sh","-n",setup],check=True)
     assert "argument-to-never-index" not in setup.read_text() and b"mdimport" not in setup.read_bytes()
     print("PASS visibility, locale, deduplication, nested IDs, Kitty, wrapper metadata, app collision, cleanup, safe native preservation, binary repair, startup syntax",flush=True)
+
+    support = guest / api["GUEST_SUPPORT"].lstrip("/")
+    request = support / "install-skydive-shortcut"
+    launch = api["install_skydive_shortcut"]
+    package = d / "shortcut"
+    helper = package / "metal/bin/TuxOpenSkydive"
+    helper.parent.mkdir(parents=True)
+    helper.write_bytes(b"mock helper")
+    helper.chmod(0o755)
+    launch(guest, package)
+    shortcut = base / "Open Skydive.app"
+    assert not shortcut.exists()
+    chat = base / "ChatGPT.app/Contents"
+    companion = chat / "Resources/Skydive.app/Contents"
+    (companion / "Resources").mkdir(parents=True, exist_ok=True)
+    for path, bid in ((chat, "com.openai.codex"), (companion, "com.openai.sky.dive")):
+        (path / "Info.plist").write_bytes(plistlib.dumps({"CFBundleIdentifier": bid}))
+    (companion / "Resources/SkydiveAppIcon.icns").write_bytes(b"icon")
+    dock = guest / "Users/darwin/Library/Preferences/com.apple.dock.plist"
+    dock.parent.mkdir(parents=True, exist_ok=True)
+    pin = {"bundle-identifier": "com.openai.sky.dive", "book": b"old",
+           "file-data": {"_CFURLString": "file:///Users/darwin/.codex/skydive/Skydive.app/"}}
+    neighbor = {"tile-data": {"file-label": "Other"}}
+    original = plistlib.dumps({"persistent-apps": [neighbor, {"tile-data": pin}]})
+    dock.write_bytes(original)
+    request.touch()
+    mask = os.umask(0o077)
+    try:
+        launch(guest, package)
+    finally:
+        os.umask(mask)
+    assert not request.exists() and (support / "dock-before-skydive.plist").read_bytes() == original
+    tiles = plistlib.loads(dock.read_bytes())["persistent-apps"]
+    assert len(tiles) == 2 and tiles[0] == neighbor and "book" not in tiles[1]["tile-data"]
+    assert tiles[1]["tile-data"]["bundle-identifier"] == "org.tuxintosh.OpenSkydive"
+    assert (shortcut / "Contents/MacOS/OpenSkydive").read_bytes() == helper.read_bytes()
+    assert all(stat.S_IMODE(f.stat().st_mode) == 0o755 for f in [shortcut, shortcut/"Contents", shortcut/"Contents/MacOS"])
+    launch(guest, package)
+    print("PASS optional companion install, original Dock pin, backup, traversal and repeat boot")

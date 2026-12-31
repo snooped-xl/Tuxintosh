@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: macOS login needs the system utmpx database to register a TTY.
+// Tuxintosh: macOS login needs the system utmpx database to register a TTY.
 // There is no general set-ID transition here. Scope the accounting operation
 // to a measured, sealed login image and the original database of this boot.
 #include <dirent.h>
@@ -25,7 +25,7 @@
 namespace idroid::trap {
 bool measured_login(int fd);
 }
-namespace apfelkern::accounting {
+namespace tuxintosh::accounting {
 namespace p = idroid::path;
 namespace d = idroid::darwin;
 constexpr char file[] = "/private/var/run/utmpx";
@@ -208,4 +208,4 @@ inline int open_ledger(const char* host, int flags, int32_t pid, uint32_t uid, u
   close(fd);
   return -1;
 }
-}  // namespace apfelkern::accounting
+}  // namespace tuxintosh::accounting

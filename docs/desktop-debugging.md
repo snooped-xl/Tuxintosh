@@ -6,7 +6,7 @@ The findings name functions of the firmware by their symbol names. The repositor
 
 ## Rules for a debug session
 
-The window `build/bin/apfelkern` and `scripts/boot.sh` use the same root and the same scratch folder `work/boot`.
+The window `build/bin/tuxintosh` and `scripts/boot.sh` use the same root and the same scratch folder `work/boot`.
 Run only one of them at a time. Run `scripts/boot.sh stop` before each new boot.
 
 Do not start a second `ikernel` with `--scratch work/boot` to run a program inside a booted system.
@@ -18,6 +18,8 @@ Run Python that reads firmware files with `python3 -I`.
 Do not decrypt the protected programs `loginwindow`, `SystemUIServer` and `mds`. That is a protection bypass.
 `guest/session/` replaces `loginwindow` for this reason.
 
+A protected Intel SystemUIServer can hit SIGILL immediately after launch. Because its job uses KeepAlive after initial demand, forcing it to start at login triggers repeated crashes. The session helper now checks the Intel text segment flag before requesting that launch. This leaves the job registered for other callers. Services requiring SystemUIServer to check in may remain unavailable. Update the helper on an existing guest or use the [build-local helper](session.md#keeping-the-login-helper-with-a-build).
+
 ## Methods
 
 Use these methods to find what a guest program does:
@@ -26,7 +28,7 @@ Use these methods to find what a guest program does:
 2. Read the stacks of one program. Find its host process with `scripts/boot.sh ps`, and send `kill -30 HOSTPID`. Wait 10 seconds. Then run `scripts/dev/stacks.py work/boot/boot.log scripts/sym.py NAME 16`. A dump shows one moment only, so a wait in it can be normal.
 3. Name one address with `scripts/sym.py 0x7ff8...`.
 4. Read the service lookups. `work/root-intel/private/var/log/com.apple.xpc.launchd/launchd.log` has a line `failed lookup: name = ..., requestor = ...` for each service that does not exist. Empty the file before a boot to see one boot only.
-5. Read the session report. Boot with `--log trap --only loginwindow`. `grep -a 'apfelkern-session:' work/boot/boot.log` then prints the display, the spaces and each window 30 and 60 seconds after the login.
+5. Read the session report. Boot with `--log trap --only loginwindow`. `grep -a 'tuxintosh-session:' work/boot/boot.log` then prints the display, the spaces and each window 30 and 60 seconds after the login.
 6. Read a guest global through `/proc/HOSTPID/mem`. A guest process is a Linux process, and the addresses are those of the shared cache.
 7. Stop at an address. `--probe ADDR:HITS` with `--only NAME` sets a breakpoint that logs the registers.
 8. Take a picture. `scripts/dev/grab.py OUT.png` saves one frame from the panel link (port 27042) while a boot runs.
@@ -60,9 +62,29 @@ The session program `guest/session/session.c` does these steps, in this order:
 4. It sets its real and its effective user ID to the user. SkyLight sends the next message to the `launchd` domain of the effective user ID.
 5. It checks in as an application, with `_RegisterApplication` of HIServices, while its effective user ID is 0. `WindowServer` takes its LaunchServices session from this check-in (`_CGXCreateApplication`). `WindowServer` accepts the first check-in of a root process from the program name `loginwindow`. `fwprep` installs the session program under this name for that reason. Without the check-in, `WindowServer` logs `no valid LS session yet` and `WSOrderWinsAndPanels: error retrieving front process`. Each window of the normal level and the menu bar then stay hidden.
 6. It calls `SLSPersistenceWillLaunchASNsWithCompletionHandler` with an empty list. Without this call, `talagentd` logs `Blocking app contact` and each AppKit application waits in `finishLaunching`.
-7. It opens the login keychain of the user with `SecKeychainLogin` of the Security framework, as the user. The call makes `Library/Keychains/login.keychain-db` if the user has none, makes it the default keychain and unlocks it. The password is the one that `fwprep` gives the user, which is the same as the name. Without this step the user has no keychain, and a program that stores a password or a bookmark shows the dialog "Keychain Not Found". The log line is `apfelkern-session: the login keychain is open`.
+7. It opens the login keychain of the user with `SecKeychainLogin` of the Security framework, as the user. The call makes `Library/Keychains/login.keychain-db` if the user has none, makes it the default keychain and unlocks it. The password is the one that `fwprep` gives the user, which is the same as the name. Without this step the user has no keychain, and a program that stores a password or a bookmark shows the dialog "Keychain Not Found". The log line is `tuxintosh-session: the login keychain is open`.
 8. It starts the Dock, the Finder and the wallpaper agent with a kickstart.
 9. It puts the Finder in front with `SLPSSetFrontProcess`. It finds the Finder as the owner of the window with the desktop icons (level -2147483603). Without this step, `WindowServer` has no front application at the login and gives the place to the first agent that asks (`TextInputMenuAgent`). The Finder then has no menu bar, its windows stay inactive, and the keys do not reach it. The session report prints the front application.
+
+## Checking the display transport
+
+If Finder and WindowServer are running but the window stays black, check the panel's presentation backend. The NVIDIA XWayland launchers default to `xcb_glx` at 72 Hz. Remove any forced `QT_XCB_GL_INTEGRATION=xcb_egl` or `TUX_PANEL_EGL=1` for the next launch. GLX retains GPU frame import and Metal acceleration. A successful offscreen EGL check, a live panel link and swap counts alone cannot confirm a visible desktop. Check the actual window after startup and again after the desktop is idle.
+
+On the 72 Hz NVIDIA XWayland path, look for `Tuxintosh display GPU import active` in the shell and `gpu-host: panel: first GPU copy completed` in the GPU host. For a primary 1920 × 1080 display at 1×, `Tuxintosh direct texel fetch active` means the panel shader reads the imported buffer directly. These lines confirm the first successful frame. Individual frames can still use the CPU path.
+
+The kernel requests a GPU copy of the exact completed BGRA8 IOSurface on the primary head. Reims checks the surface, generation and outstanding writers, copies the texture into one of two dedicated buffers and waits for completion before exporting a file descriptor. The shell checks its device and allocation and fences the GL read before returning the slot. On a scaled view it can transfer the buffer into a texture for filtering. The second monitor keeps the existing display transport. Apps, screenshots and other CPU readers keep access to the original surface.
+
+For comparison, set `TUX_PANEL_GPU=0` for one launch to keep the shared CPU path. Use `TUX_PANEL_SKIP_TEXEL=1` to test the intermediate texture upload or `TUX_PANEL_FLUSH=0` to compare submission timing. An outstanding writer (export status 10) can trigger a readback for that frame. An import failure requests a full CPU picture even if the desktop is stationary. A reconnect uses the compatible path so it cannot reuse a buffer held by a previous client.
+
+On the accelerated NVIDIA XWayland path at 72 Hz the panel can exchange completed BGRX pictures through a sealed, read-only view of a Linux memory file. Successful negotiation logs `Tuxintosh shared display transport ready`. Each monitor has two slots of up to 1920 × 1080 × 4 bytes each. The kernel still controls the desktop refresh clock.
+
+While a large picture is on screen the Qt image retains its page. The kernel captures the next picture into a free page and computes damage against the previous snapshot. Each release names a slot and sequence on that connection. A later socket cannot inherit a release from an old image. Small patches detach a read-only image on the first write. Both slots busy, an oversized picture, setup failure or an older server all select the original socket payload. CPU access and captures still use the same picture.
+
+For a comparison, set `TUX_PANEL_PAIR=0` for one launcher invocation to use the previous single slot, or `TUX_PANEL_SHARED=0` to use sockets only. Compare application throughput and desktop swap intervals separately. Neither switch changes resolution, application rendering or refresh rate. Run `tests/panel_receive.sh` for the isolated transport checks, including a retained image through disconnect.
+
+Run `tests/panel_receive.sh` to exercise Qt with buffered, direct and shared updates in isolation, including the GPU control messages. From the repository root, build `tests/panel_shared.cpp` and `tests/panel_damage.cpp` separately with `c++ -std=c++20 -O2 -pthread` and run each result with assertions enabled. These use synthetic pixels and require no guest. Confirm actual GPU import with the runtime logs above.
+
+For a pixel check, build `tests/panel_texel.cpp` with C++20, `-lEGL -lGL` and run the binary from the repository root. This requires an EGL desktop GL context with enough texture buffer capacity for 1080p. It reads the shaders from `shell/GpuPanel.cpp`, renders two synthetic patterns offscreen and checks every output pixel for channel order, alpha, row orientation and offset handling. It never reads a desktop image.
 
 ## What the kernel needed
 
@@ -87,7 +109,7 @@ A name resolves only after `configd` has a network service with DNS servers. Not
 - `kernel/arch/x86_64/hostnet.cpp` writes the address, the mask, the router and the DNS servers of the host to `Library/Application Support/Apfelkern/host-network` of the root when `ikernel` starts. It leaves out a server on a loopback address, which is the resolver of the host itself (`127.0.0.53` of systemd-resolved), and takes the servers of `/run/systemd/resolve/resolv.conf`. The file is not in `/var/run`, because macOS empties that folder at boot.
 - `guest/session/network.c` gives these values to `configd` as the keys `State:/Network/Service/dev.apfelkern.en0/IPv4` and `.../DNS`. The session program calls it once at the login, while it is root.
 
-To make sure that it works, read the session log (`apfelkern-session: network: en0 has the address of the host and 2 DNS servers`), look at `private/var/run/resolv.conf` of the root, which `configd` writes with the servers, and run `curl -I https://example.com` in Terminal of the guest.
+To make sure that it works, read the session log (`tuxintosh-session: network: en0 has the address of the host and 2 DNS servers`), look at `private/var/run/resolv.conf` of the root, which `configd` writes with the servers, and run `curl -I https://example.com` in Terminal of the guest.
 
 Limits: the file is written once at the start of the kernel, so a change of the network of the host needs a new boot. Only IPv4 servers are taken. `ping` fails with `socket: Protocol not supported`, because the kernel has no ICMP socket.
 
@@ -100,7 +122,7 @@ The two sides use two files in `Users/darwin/Library/Caches/Apfelkern` of the ro
 
 To test the guest side with `scripts/boot.sh` and no window:
 
-1. Boot with `--log trap --only loginwindow`. The log has the line `apfelkern-session: clipboard: sharing through ...`.
+1. Boot with `--log trap --only loginwindow`. The log has the line `tuxintosh-session: clipboard: sharing through ...`.
 2. Write a text to `to-guest.part` in that folder of the root and rename it to `to-guest`. The guest deletes the file in less than one second.
 3. Run `pbpaste` in Terminal of the guest. It prints the text.
 4. Run `echo text | pbcopy` in Terminal of the guest. The file `to-host` appears in the folder with that text.

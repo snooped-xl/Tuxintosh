@@ -285,6 +285,8 @@ use sequencer::Sequencer;
 pub(crate) use sequencer::Ticket;
 #[cfg(test)]
 pub(crate) use surface_cache::LARGEST as surface_cache_largest;
+#[cfg(target_os = "linux")]
+pub(crate) use surface_cache::cpu_generation;
 pub(crate) use surface_cache::shapes::ShapesLive;
 pub(crate) use surface_cache::{CacheLive, CachesLive, FillHook, FillWait};
 // The VA-API arm's test of a tile in a video cache makes the cache as long as the caches do.
@@ -4856,6 +4858,27 @@ impl<P: Platform> GraphicsDecoder<P> {
     /// own reference to the texture: a destroy of it after this leaves it drawable. Counted where
     /// the device caches' copies are staged ([`surface_cache::Caches::count_present`]).
     pub(crate) fn surface_present(&self, iosurface_id: u32) -> Option<SurfacePresent<P>> {
+        self.surface_present_inner(iosurface_id, None)
+    }
+
+    /// Require the exact plane-zero origin and whole output shape for a Linux
+    /// panel. The newest IOSurface texture may otherwise be a partial view.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn panel_surface(
+        &self,
+        id: u32,
+        width: u64,
+        height: u64,
+        row: u64,
+    ) -> Option<SurfacePresent<P>> {
+        self.surface_present_inner(id, Some((width, height, row)))
+    }
+
+    fn surface_present_inner(
+        &self,
+        iosurface_id: u32,
+        layout: Option<(u64, u64, u64)>,
+    ) -> Option<SurfacePresent<P>> {
         self.surface_caches.count_present();
         let (obj_id, writers_at) = {
             let names = self.shared.surfaces.lock();
@@ -4866,6 +4889,18 @@ impl<P: Platform> GraphicsDecoder<P> {
             .context_state(context_of(obj_id))?
             .with_live(obj_id, |e| match &e.handle {
                 ObjHandle::Texture(texture) => {
+                    if let Some((width, height, row)) = layout {
+                        let place = e.place?;
+                        if place.in_surface.0 != 0
+                            || place.in_surface.1 < row
+                            || place.width != width
+                            || place.height != height
+                            || place.row_bytes != row
+                            || e.shown_view.is_none()
+                        {
+                            return None;
+                        }
+                    }
                     let view = e.shown_view.clone().unwrap_or_default();
                     let over_cache = (e.over_cache || e.shape.is_some()) && !e.over_view;
                     Some((texture.clone_ref(), view, e.span, over_cache))

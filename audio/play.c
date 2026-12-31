@@ -27,18 +27,17 @@ static void play(int fd) {
   // The Intel HAL uses native float32. Keep compatibility with earlier PCM16 builds.
   const uint32_t frame = 2 * format[3] / 8;
   const pa_sample_spec spec = {format[3] == 32 ? PA_SAMPLE_FLOAT32LE : PA_SAMPLE_S16LE, 48000, 2};
-  // 80 ms target buffer with 20 ms prebuffer and 15 ms minreq: absorbs brief
-  // window-transition / GPU scheduling bursts without audible underrun clicks.
-  const pa_buffer_attr attr = {9600 * frame, 3840 * frame, 960 * frame, 720 * frame, UINT32_MAX};
+  // 50 ms target buffer. Prebuffer just one frame so short UI sounds play.
+  const pa_buffer_attr attr = {4800 * frame, 2400 * frame, frame, 240 * frame, UINT32_MAX};
   pa_simple* stream = NULL;
-  unsigned char pcm[16384];
+  unsigned char pcm[4096];
   size_t tail = 0;
   struct pollfd p = {fd, POLLIN, 0};
   int err = 0;
-  fprintf(stderr, "Apfelkern audio connected (48 kHz, stereo, %s)\n",
+  fprintf(stderr, "Tuxintosh audio connected (48 kHz, stereo, %s)\n",
           format[3] == 32 ? "float32" : "PCM16");
   for (;;) {
-    int n = poll(&p, 1, stream ? 5000 : -1);
+    int n = poll(&p, 1, stream ? 2000 : -1);
     if (n < 0 && errno == EINTR) continue;
     if (n < 0) break;
     if (!n) {
@@ -61,17 +60,17 @@ static void play(int fd) {
         memmove(pcm, pcm + bytes, tail);
         continue;
       }
-      stream = pa_simple_new(NULL, "Apfelkern", PA_STREAM_PLAYBACK, NULL,
+      stream = pa_simple_new(NULL, "Tuxintosh", PA_STREAM_PLAYBACK, NULL,
                              "macOS", &spec, NULL, &attr, &err);
       if (!stream) {
-        fprintf(stderr, "Apfelkern audio output failed: %s\n", pa_strerror(err));
+        fprintf(stderr, "Tuxintosh audio output failed: %s\n", pa_strerror(err));
         sleep(2);
         break;
       }
-      fprintf(stderr, "Apfelkern audio playback started\n");
+      fprintf(stderr, "Tuxintosh audio playback started\n");
     }
     if (pa_simple_write(stream, pcm, bytes, &err) < 0) {
-      fprintf(stderr, "Apfelkern audio write failed: %s\n", pa_strerror(err));
+      fprintf(stderr, "Tuxintosh audio write failed: %s\n", pa_strerror(err));
       break;
     }
     memmove(pcm, pcm + bytes, tail);
@@ -93,7 +92,7 @@ int main(int argc, char** argv) {
   long port = argc == 2 && !path ? strtol(argv[1], &end, 10) : 27042;
   if (argc > 2 || (path && (strlen(path) >= sizeof local.sun_path || !strrchr(path, '/')[1])) ||
       (end && *end) || port < 1 || port >= 65535) {
-    fprintf(stderr, "usage: apfelkern-audio [/absolute/speaker.sock | panel-port]\n");
+    fprintf(stderr, "usage: tuxintosh-audio [/absolute/speaker.sock | panel-port]\n");
     return 2;
   }
   if (path) memcpy(local.sun_path, path, strlen(path) + 1);

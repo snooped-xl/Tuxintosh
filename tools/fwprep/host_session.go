@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: refresh only an already installed login helper. Unlike intel
+// Tuxintosh: refresh only an already installed login helper. Unlike intel
 // -desktop this does not seed a desktop, adjust a job or change preferences.
 package main
 
@@ -19,8 +19,8 @@ import (
 
 func hostSessionCmd(args []string) error {
 	f := flag.NewFlagSet("host-session", flag.ContinueOnError)
-	root := f.String("root", "", "stopped Intel system with the Apfelkern login helper")
-	session := f.String("session", "", "built x86_64 apfelkern-session")
+	root := f.String("root", "", "stopped Intel system with the Tuxintosh login helper")
+	session := f.String("session", "", "built x86_64 tuxintosh-session")
 	if err := f.Parse(args); err != nil {
 		return err
 	}
@@ -52,11 +52,11 @@ func readHostSession(dir int, name string) ([]byte, error) {
 	}
 	exe, err := macho.NewFile(bytes.NewReader(data))
 	if err != nil || exe.Cpu != macho.CpuAmd64 || exe.Type != macho.TypeExec || exe.Symtab == nil {
-		return nil, fmt.Errorf("%s: expected an x86_64 Apfelkern executable", name)
+		return nil, fmt.Errorf("%s: expected an x86_64 Tuxintosh executable", name)
 	}
 	section := exe.Section("__cgpreloginapp")
 	if section == nil || section.Seg != "__CGPreLoginApp" || section.Size != 8 {
-		return nil, fmt.Errorf("%s: missing the Apfelkern login section", name)
+		return nil, fmt.Errorf("%s: missing the Tuxintosh login section", name)
 	}
 	tag, err := section.Data()
 	if err != nil || !bytes.Equal(tag, []byte("apfel\x00\x00\x00")) {
@@ -69,7 +69,7 @@ func readHostSession(dir int, name string) ([]byte, error) {
 		}
 	}
 	if len(wanted) != 0 {
-		return nil, fmt.Errorf("%s: missing Apfelkern session functions", name)
+		return nil, fmt.Errorf("%s: missing Tuxintosh session functions", name)
 	}
 	return data, nil
 }
@@ -95,7 +95,7 @@ func updateHostSession(root, program string) error {
 	}
 	// Stage under the same open directory. Both mode and contents are final
 	// before the atomic switch. A failed write leaves the existing file intact.
-	tmp, err := os.CreateTemp(fmt.Sprintf("/proc/self/fd/%d", fd), ".apfelkern-session-")
+	tmp, err := os.CreateTemp(fmt.Sprintf("/proc/self/fd/%d", fd), ".tuxintosh-session-")
 	if err != nil {
 		return err
 	}

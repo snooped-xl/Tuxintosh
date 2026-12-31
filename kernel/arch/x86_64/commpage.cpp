@@ -12,7 +12,7 @@
 //   - the processor family (0x040): which family a translated process sees is not known yet
 //   - the text page at +0x1000 (the preemption-free zone of the atomic queues)
 #include "commpage.h"
-#include "pc_hardware.h"  // Apfelkern
+#include "pc_hardware.h"  // Tuxintosh
 
 #include <cpuid.h>
 #include <sys/mman.h>
@@ -72,7 +72,7 @@ void put(uint8_t* page, uint32_t off, T v) {
   memcpy(page + off, &v, sizeof v);
 }
 
-uint64_t g_cpu_capabilities = 0;  // Apfelkern: shared source for sysctl and commpage
+uint64_t g_cpu_capabilities = 0;  // Tuxintosh: shared source for sysctl and commpage
 
 // The kHas* bits, from CPUID.
 uint64_t capabilities(int ncpu) {
@@ -129,14 +129,14 @@ void install() {
   g_cpu_capabilities = caps;
   struct sysinfo si;
   sysinfo(&si);
-  const uint64_t mem = apfelkern::pc::memory(static_cast<uint64_t>(si.totalram) * si.mem_unit);
+  const uint64_t mem = tuxintosh::pc::memory(static_cast<uint64_t>(si.totalram) * si.mem_unit);
 
   put<uint64_t>(p, 0x010, caps);                         // _COMM_PAGE_CPU_CAPABILITIES64
   put<uint16_t>(p, 0x01E, 14);                           // _COMM_PAGE_VERSION
   put<uint32_t>(p, 0x020, static_cast<uint32_t>(caps));  // the first 32 bits again (0x022: the CPU count)
   put<uint16_t>(p, 0x026, 64);                           // cache line size
   put<uint8_t>(p, 0x034, static_cast<uint8_t>(ncpu));    // active
-  put<uint8_t>(p, 0x035, static_cast<uint8_t>(apfelkern::pc::physical(ncpu)));    // physical
+  put<uint8_t>(p, 0x035, static_cast<uint8_t>(tuxintosh::pc::physical(ncpu)));    // physical
   put<uint8_t>(p, 0x036, static_cast<uint8_t>(ncpu));    // logical
   put<uint8_t>(p, 0x037, 1);                             // clusters
   put<uint64_t>(p, 0x038, mem);

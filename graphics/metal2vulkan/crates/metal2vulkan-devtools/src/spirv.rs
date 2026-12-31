@@ -47,7 +47,7 @@ impl std::fmt::Display for L3Failure {
 /// Reserve one file per live module. The caller removes it after the tool exits.
 fn scratch(prefix: &str, words: &[u32]) -> Result<PathBuf, String> {
     use std::io::{ErrorKind, Write};
-    // Apfelkern: spirv_val and check_l3 use the same prefix. Number files
+    // Tuxintosh: spirv_val and check_l3 use the same prefix. Number files
     // here so simultaneous checks cannot validate or unlink each other's input.
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();

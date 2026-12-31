@@ -1895,7 +1895,7 @@ pub fn views_with_usage(pf: PixelFormat, view: PixelFormat) -> bool {
         let color = block.texels == 1 && block.color.is_some();
         (color && block.depth.is_none() && block.stencil.is_none()).then_some(block.size)
     };
-    // Apfelkern: the compressed-views recordings on the M3 Max, including validation,
+    // Tuxintosh: the compressed-views recordings on the M3 Max, including validation,
     // permit these pairs with PixelFormatView. Block size alone would admit other codecs.
     use PixelFormat as P;
     views_without_usage(pf, view)

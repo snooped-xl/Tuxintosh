@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
-// Apfelkern: the five complete tree names installed by fwprep/macos.go.
+// Tuxintosh: the five complete tree names installed by fwprep/macos.go.
 // The user sees one tree. statfs names the backing volume. Based on iDroid
 // 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 #include <cstring>
@@ -11,10 +11,10 @@
 #include "path.h"
 #include "trap.h"
 
-namespace apfelkern::macdata {
+namespace tuxintosh::macdata {
 constexpr int32_t kRoot = 0x1000001, kData = 0x1000002;
 constexpr char kOn[] = "/System/Volumes/Data";
-// Apfelkern: Linux overlay mounts assign their root inode 2 and start
+// Tuxintosh: Linux overlay mounts assign their root inode 2 and start
 // reusing small directory numbers independently of the host filesystem.
 // Retain raw identities on the persistent volume. Put 32-bit directory
 // numbers on other devices into disjoint ranges for this mount lifetime.
@@ -56,4 +56,4 @@ inline bool matches_fd(int fd, int32_t requested) {
   host[n] = 0;
   return matches(host, requested);
 }
-}  // namespace apfelkern::macdata
+}  // namespace tuxintosh::macdata

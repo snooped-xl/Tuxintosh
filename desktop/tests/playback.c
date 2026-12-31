@@ -124,6 +124,76 @@ static void buffers(void){
     puts("PASS underrun zeros, bounded backlog, nonfinite samples and unsupported layout");
 }
 #define wait_until(expr) do {for(unsigned attempt=0;attempt<1200 && !(expr);++attempt)usleep(3000);assert(expr);}while(0)
+#include "../portal/mac/AppPlayback.h"
+
+static void marker(int box,int pid){
+    int fd=openat(box,".marker",O_CREAT|O_EXCL|O_WRONLY,0600);
+    assert(fd>=0 && dprintf(fd,"%d\n",pid)>0 && !close(fd));
+    assert(!renameat(box,".marker",box,"active"));
+}
+static void appOwner(void){
+    device=42;
+    char path[]="/tmp/tx-window-XXXXXX";
+    assert(mkdtemp(path));
+    int portal=open(path,O_RDONLY|O_DIRECTORY);
+    assert(portal>=0 && txAudioFolder(path)<0);
+    assert(!symlinkat(".",portal,"audio") && txAudioFolder(path)<0);
+    assert(!unlinkat(portal,"audio",0));
+    assert(!mkdirat(portal,"audio",0700));
+    int box=txAudioFolder(path);
+    assert(box>=0 && !mkfifoat(box,"playback",0600));
+    assert(!symlinkat("playback",box,"active") && !txAppOwns(box,path));
+    marker(box,getpid());
+    assert(txAppOwns(box,path));
+    assert(!fchmod(box,0755) && !txAppOwns(box,path) && !fchmod(box,0700));
+    assert(!fchmodat(box,"active",0644,0) && !txAppOwns(box,path) && !fchmodat(box,"active",0600,0));
+    assert(!linkat(box,"active",box,"active2",0) && !txAppOwns(box,path));
+    assert(!unlinkat(box,"active2",0) && txAppOwns(box,path));
+    marker(box,getpid()+1);
+    assert(!txAppOwns(box,path));
+    unsigned prev=destroy,samples=left;
+    txAppStartPlayback(path);
+    usleep(50000);
+    assert(txAppPlaying && faccessat(box,"playback-ready",F_OK,0));
+    marker(box,getpid());
+    wait_until(!faccessat(box,"playback-ready",F_OK,0));
+    txAppStartPlayback(path); // repeated scans and tray reopens keep a single reader
+    assert(!running);
+    int fd=openat(box,"playback",O_WRONLY|O_NONBLOCK);
+    float data[TXBlock][2];
+    for(int i=0;i<TXBlock;i++){data[i][0]=.25;data[i][1]=-.5;}
+    assert(fd>=0 && write(fd,data,sizeof data)==(ssize_t)sizeof data && !close(fd));
+    wait_until(left==samples+TXBlock && right==left);
+    puts("PASS private marker ownership, late registration, one idle and active app reader");
+    marker(box,getpid()+1);
+    wait_until(!txAppPlaying);
+    assert(!running && destroy==prev+1);
+    // The publisher owns cleanup of a withdrawn or superseded marker.
+    assert(!faccessat(box,"playback-ready",F_OK,0) && !unlinkat(box,"playback-ready",0));
+    assert(openat(box,"playback",O_NONBLOCK|O_WRONLY)<0 && errno==ENXIO);
+    marker(box,getpid());
+    txAppStartPlayback(path);
+    wait_until(!faccessat(box,"playback-ready",F_OK,0));
+    assert(!renameat(portal,"audio",portal,"retired") && !mkdirat(portal,"audio",0700));
+    wait_until(!txAppPlaying);
+    assert(!txAppOwns(box,path) && !running && destroy==prev+2);
+    assert(!unlinkat(portal,"audio",AT_REMOVEDIR) && !renameat(portal,"retired",portal,"audio"));
+    assert(!unlinkat(box,"playback-ready",0));
+    puts("PASS mismatched PID and directory replacement retire old IOProc and close FIFO");
+    txAppStartPlayback(path);
+    wait_until(!faccessat(box,"playback-ready",F_OK,0));
+    txAppStopPlayback();
+    wait_until(!txAppPlaying);
+    assert(!running && destroy==prev+3 && faccessat(box,"playback-ready",F_OK,0));
+    txAppStartPlayback(path);
+    assert(!txAppPlaying && openat(box,"playback",O_NONBLOCK|O_WRONLY)<0 && errno==ENXIO);
+    assert(!unlinkat(box,"active",0) && !unlinkat(box,"playback",0));
+    close(box);
+    assert(!unlinkat(portal,"audio",AT_REMOVEDIR));
+    close(portal);
+    assert(!rmdir(path));
+    puts("PASS stop removes owned readiness and blocks reattachment during termination");
+}
 int main(void){
     buffers();
     AudioDeviceID dev=0;
@@ -177,4 +247,5 @@ int main(void){
     unlinkat(box,"active",0);assert(!pthread_join(worker,NULL));
     unlinkat(box,"playback",0);close(box);assert(!rmdir(path));
     puts("PASS stalled callback, removal and recovery of readiness marker, device loss, shutdown");
+    appOwner();
 }

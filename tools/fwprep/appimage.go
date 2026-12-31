@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: an application from a disk image (.dmg) into the Applications folder of a root.
+// Tuxintosh: an application from a disk image (.dmg) into the Applications folder of a root.
 // A .xip archive goes the same way (xip.go).
 //
 // The guest cannot attach a disk image: ikernel has no disk image driver and no mount of a
@@ -1087,8 +1087,8 @@ func (av *appVolume) installApp(name, dir string) (files, size int64, err error)
 		return 0, 0, err
 	}
 	final := filepath.Join(dir, host)
-	fresh := filepath.Join(dir, "."+host+".apfelkern-new")
-	old := filepath.Join(dir, "."+host+".apfelkern-old")
+	fresh := filepath.Join(dir, "."+host+".tuxintosh-new")
+	old := filepath.Join(dir, "."+host+".tuxintosh-old")
 	for _, p := range []string{fresh, old} {
 		if err := removeTree(p); err != nil {
 			return 0, 0, err

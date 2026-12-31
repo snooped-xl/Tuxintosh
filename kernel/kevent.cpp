@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "kevent.h"
-#include "arch/x86_64/memory_pressure.h"  // Apfelkern: host warning and recovery
-#include "arch/x86_64/vnode_watch.h"  // Apfelkern: inode change notifications
+#include "arch/x86_64/memory_pressure.h"  // Tuxintosh: host warning and recovery
+#include "arch/x86_64/vnode_watch.h"  // Tuxintosh: inode change notifications
 
 #if defined(__ANDROID__) && defined(__x86_64__)
 #include <malloc.h>
@@ -25,7 +25,7 @@
 #include <climits>
 #include <cstring>
 #include <ctime>
-#include <sys/wait.h>  // Apfelkern: waitid for the SIGCHLD knotes
+#include <sys/wait.h>  // Tuxintosh: waitid for the SIGCHLD knotes
 
 #include "commpage.h"
 #include "darwin.h"
@@ -87,11 +87,11 @@ struct Knote {
   uint64_t interval; // timers, in absolute ticks (0: one-shot)
   bool in_epoll;
   int edge_fd;  // -1 when attached without a private edge descriptor
-  uint64_t edge_token;  // Apfelkern: generation cookie for an edge or Mach port hook
+  uint64_t edge_token;  // Tuxintosh: generation cookie for an edge or Mach port hook
   uint32_t sock_state;  // EVFILT_SOCK: last observed connection and half-close flags
   bool wl_woken;     // workloop sync waiter: SYNC_WAKE arrived
   uint32_t p_execs, p_forks;  // EVFILT_PROC: the target's counters when last seen
-  uint32_t p_pending;         // Apfelkern: pending NOTE_* bits for PROC or VNODE
+  uint32_t p_pending;         // Tuxintosh: pending NOTE_* bits for PROC or VNODE
   int32_t p_status;           // its exit status
   bool busy;                  // being produced (g_lock may be dropped meanwhile)
   bool dying;                 // being dropped (g_lock may be dropped meanwhile)
@@ -106,12 +106,12 @@ struct Knote {
 struct Kq {
   bool used;
   bool workq;
-  bool fd_ready;  // Apfelkern: the poll/select indicator is set on the shared eventfd
-  uint16_t vnodes;  // Apfelkern: drain pending inotify records on immediate collection
+  bool fd_ready;  // Tuxintosh: the poll/select indicator is set on the shared eventfd
+  uint16_t vnodes;  // Tuxintosh: drain pending inotify records on immediate collection
   int fd;  // the eventfd that stands for this kqueue in the fd table
   std::atomic<uint32_t> seq;
   std::atomic<uint32_t> waiters;
-  std::atomic<uint32_t> refs;  // Apfelkern: plain queue's fd group and each in-flight call
+  std::atomic<uint32_t> refs;  // Tuxintosh: plain queue's fd group and each in-flight call
   uint16_t knote_head;  // 1-based head of knotes attached to this Kq (0 = empty)
   uint64_t wl_id;    // workloops: the dynamic kqueue id (libdispatch's wlh)
   bool servicing;    // a workloop thread owns it
@@ -133,11 +133,11 @@ constexpr uint32_t NOTE_WL_THREAD_REQUEST = 0x1, NOTE_WL_SYNC_WAIT = 0x4, NOTE_W
 // thundering-herding every thread sleeping on any workloop in the process.
 std::atomic<uint32_t> g_wl_seq[kMaxKnotes];
 uint32_t g_wl_waiters[kMaxKnotes];
-// Apfelkern: keep unused pages demand-zero. Install nonzero sentinels only on attachment.
+// Tuxintosh: keep unused pages demand-zero. Install nonzero sentinels only on attachment.
 static_assert(std::is_trivially_default_constructible_v<Knote>);
 alignas(4096) constinit Knote g_knotes[kMaxKnotes]{};
 #if defined(__x86_64__) && defined(MADV_NOHUGEPAGE)
-// Apfelkern: on Linux x86-64, adjacent globals can otherwise fault in the entire
+// Tuxintosh: on Linux x86-64, adjacent globals can otherwise fault in the entire
 // table on hosts with transparent huge pages enabled. Hint only our
 // page-aligned range before ordinary constructors touch nearby globals.
 __attribute__((constructor(101))) void knote_page_hint() {
@@ -153,7 +153,7 @@ int g_free_knote_hint;
 Kq g_kqs[kMaxKqs];
 int g_kq_end;
 // Open-addressed map from workloop id (wl_id != 0) to kq index + 1 (0 = empty, -1 = tombstone).
-// Apfelkern: the largest stored value is kMaxKqs. Keep the signed sentinels.
+// Tuxintosh: the largest stored value is kMaxKqs. Keep the signed sentinels.
 static_assert(kMaxKqs <= INT16_MAX);
 int16_t g_wl_hash[kWlHash];
 int g_wl_tombstones;
@@ -185,7 +185,7 @@ struct KevWakeBatch {
 };
 thread_local KevWakeBatch* g_kev_wakes = nullptr;
 
-// Apfelkern: valid only on the waiting thread, while PlainQueueUse pins
+// Tuxintosh: valid only on the waiting thread, while PlainQueueUse pins
 // the slot. A caught signal between the pending check and FUTEX_WAIT must
 // invalidate that wait without taking a lock in the signal handler.
 using WaitSequence = std::atomic<uint32_t>;
@@ -280,7 +280,7 @@ int g_nwaiting;
 uint64_t g_next_socket;
 int16_t g_timer_knotes[kMaxKnotes];
 int g_ntimer_knotes = 0;
-std::atomic<unsigned> g_pressure_watches{0};  // Apfelkern: avoid sampling without listeners.
+std::atomic<unsigned> g_pressure_watches{0};  // Tuxintosh: avoid sampling without listeners.
 uint64_t g_timer_next_deadline = UINT64_MAX;
 uint64_t g_timer_wake_mono_ns = UINT64_MAX;
 std::atomic<uint64_t> g_ever_tracked_fd[kSockBits / 64];
@@ -367,7 +367,7 @@ void signal_kq(int kq) {
   if (q.workq) return;  // activate() asks for the right kind of workqueue thread
   q.seq.fetch_add(1, std::memory_order_release);
   if (q.waiters.load(std::memory_order_relaxed) > 0) queue_wake(&q.seq, true);
-  // Apfelkern: event loops can poll one alias and collect through another.
+  // Tuxintosh: event loops can poll one alias and collect through another.
   // One readable eventfd stands for any number of pending knotes. Keep the
   // sequence and futex wake above independent of this level indicator.
   if (q.fd < 0 || q.fd_ready) return;
@@ -377,7 +377,7 @@ void signal_kq(int kq) {
   if (n == sizeof one || (n < 0 && errno == EAGAIN)) q.fd_ready = true;
 }
 
-// Apfelkern: called under g_lock after events leave a plain kqueue. A short
+// Tuxintosh: called under g_lock after events leave a plain kqueue. A short
 // output list or a level-triggered knote can leave other events pending.
 // Include busy knotes while produce() temporarily drops the lock.
 void clear_if_idle(int kq) {
@@ -402,7 +402,7 @@ void clear_if_idle(int kq) {
   q.fd_ready = false;
 }
 
-// Apfelkern: an IPC batch may already hold a cookie when a plain queue
+// Tuxintosh: an IPC batch may already hold a cookie when a plain queue
 // closes. Never activate an unrelated knote that reused the old slot.
 uint64_t g_port_generation;
 void port_ready_locked(uint64_t cookie) {
@@ -549,9 +549,9 @@ void unwatch_edge(Knote& k) {
 // Ordinary registration data is a nonnegative fd. Edge registrations set bit 63.
 constexpr uint64_t kNetworkEvent = 1ull << 62;
 
-// Apfelkern: aliases, plain queues, workloops and workqueues share one
+// Tuxintosh: aliases, plain queues, workloops and workqueues share one
 // inotify source in this process. Each knote keeps its own pending notes.
-apfelkern::vnode::Watches<kMaxKnotes> g_vnodes;
+tuxintosh::vnode::Watches<kMaxKnotes> g_vnodes;
 void drain_vnodes() {
   g_vnodes.drain([](int i, uint32_t notes) {
     Knote& k = g_knotes[i];
@@ -569,8 +569,8 @@ void* epoll_main(void*) {
     if (n < 0) continue;
     KevHold h;
     for (int i = 0; i < n; ++i) {
-      // Apfelkern: inotify uses the existing epoll service thread.
-      if (evs[i].data.u64 == apfelkern::vnode::kEpollTag) {
+      // Tuxintosh: inotify uses the existing epoll service thread.
+      if (evs[i].data.u64 == tuxintosh::vnode::kEpollTag) {
         drain_vnodes();
         continue;
       }
@@ -641,7 +641,7 @@ int free_knote() {
 
 void attach_knote(int i, int kq) {
   Knote& k = g_knotes[i];
-  k = {};  // Apfelkern: initialize on attachment, including slot reuse
+  k = {};  // Tuxintosh: initialize on attachment, including slot reuse
   k.edge_fd = -1;
   k.timer_pos = -1;
   k.used = true;
@@ -687,7 +687,7 @@ uint32_t wl_lock_owner(int kq) {
 // each such case is a kernel bug to find).
 uint8_t g_wl_stall[kMaxKqs];
 void wl_watchdog() {
-  // Apfelkern: reuse the once-per-second watchdog. No system file reads under g_lock.
+  // Tuxintosh: reuse the once-per-second watchdog. No system file reads under g_lock.
   uint32_t notice = g_pressure_watches.load(std::memory_order_relaxed)
                         ? proc::pressure_notice(mono_now_ns()) : 0;
   KevHold h;
@@ -696,7 +696,7 @@ void wl_watchdog() {
   for (int q = 0; q < g_kq_end; ++q) ready[q] = -1;
   for (int i = 0; i < g_knote_end; ++i) {
     Knote& n = g_knotes[i];
-    // Apfelkern: p_execs records the last state seen by this one subscriber.
+    // Tuxintosh: p_execs records the last state seen by this one subscriber.
     // Keep only the most recent subscribed transition until it is collected.
     if (notice && n.used && !n.dying && n.kev.filter == EVFILT_MEMORYSTATUS && n.p_execs != notice) {
       n.p_execs = notice;
@@ -804,7 +804,7 @@ void proc_check(int i) {
   bool exited;
   int32_t status;
   uint32_t notes = 0;
-  // Apfelkern: a previous watch survives a reap. A missing record proves
+  // Tuxintosh: a previous watch survives a reap. A missing record proves
   // disappearance only. Its counters and exit status were never sampled.
   const bool known = proc::event_state(static_cast<int32_t>(k.kev.ident), &execs, &forks, &exited, &status,
                                        /*registered=*/true);
@@ -835,12 +835,12 @@ void* proc_main(void*) {
     // Children that were killed: looked for whenever something happens to a process and,
     // while there are children, once a second.
     bool children = proc::poll_children();
-    bool again = false;  // Apfelkern: a SIGCHLD knote waits for the host (see below)
+    bool again = false;  // Tuxintosh: a SIGCHLD knote waits for the host (see below)
     {
       KevHold h;
       for (int i = 0; i < g_knote_end; ++i)
         if (g_knotes[i].used && g_knotes[i].kev.filter == EVFILT_PROC) proc_check(i);
-      // Apfelkern: the signal knotes (see the registration).
+      // Tuxintosh: the signal knotes (see the registration).
       uint32_t ended = proc::child_exit_count();
       for (int i = 0; i < g_knote_end; ++i) {
         Knote& k = g_knotes[i];
@@ -953,9 +953,9 @@ int find(int kq, uint64_t ident, int16_t filter, uint64_t udata, bool udata_spec
 void drop(int i) {
   Knote& k = g_knotes[i];
   if (k.edge_fd >= 0) unwatch_edge(k);
-  if (k.kev.filter == EVFILT_MEMORYSTATUS)  // Apfelkern
+  if (k.kev.filter == EVFILT_MEMORYSTATUS)  // Tuxintosh
     g_pressure_watches.fetch_sub(1, std::memory_order_relaxed);
-  if (k.kev.filter == EVFILT_VNODE) {  // Apfelkern: also on oneshot delivery
+  if (k.kev.filter == EVFILT_VNODE) {  // Tuxintosh: also on oneshot delivery
     g_vnodes.remove(g_epoll, i);
     --g_kqs[k.kq].vnodes;
   }
@@ -965,7 +965,7 @@ void drop(int i) {
   k.dying = true;
   if (k.kev.filter == EVFILT_MACHPORT) {
     temp_unlock();
-    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident), k.edge_token);  // Apfelkern
+    ipc::clear_ready_hook(static_cast<uint32_t>(k.kev.ident), k.edge_token);  // Tuxintosh
     g_lock.lock();
   }
   if (k.in_epoll) {
@@ -993,7 +993,7 @@ int apply(int kq, const Kev& c) {
   ILOG(kTrap, "  kev change kq %d ident %#llx filter %d flags %#x fflags %#x qos %#x data %lld ext %#llx/%#llx",
        kq, (unsigned long long)c.ident, c.filter, c.flags, c.fflags, c.qos, (long long)c.data,
        (unsigned long long)c.ext[0], (unsigned long long)c.ext[1]);
-  // Apfelkern: pending changes precede a new subscriber or interest mask.
+  // Tuxintosh: pending changes precede a new subscriber or interest mask.
   if (c.filter == EVFILT_VNODE && (c.flags & EV_ADD)) drain_vnodes();
   bool udata_specific = c.flags & EV_UDATA_SPECIFIC;
   int i = find(kq, c.ident, c.filter, c.udata, udata_specific);
@@ -1034,7 +1034,7 @@ int apply(int kq, const Kev& c) {
     k.enabled = !(c.flags & EV_DISABLE);
     switch (c.filter) {
       case EVFILT_MACHPORT: {
-        // Apfelkern: pair the hook with this incarnation of its slot.
+        // Tuxintosh: pair the hook with this incarnation of its slot.
         const uint64_t cookie = (++g_port_generation << 16) | i;
         k.edge_token = cookie;
         temp_unlock();
@@ -1043,7 +1043,7 @@ int apply(int kq, const Kev& c) {
         g_lock.lock();
         break;
       }
-      case EVFILT_MEMORYSTATUS:  // Apfelkern: no initial NORMAL event.
+      case EVFILT_MEMORYSTATUS:  // Tuxintosh: no initial NORMAL event.
         k.p_execs = pressure::kNormal;
         g_pressure_watches.fetch_add(1, std::memory_order_relaxed);
         start_threads();
@@ -1063,7 +1063,7 @@ int apply(int kq, const Kev& c) {
         }
         epoll_arm(i);
         break;
-      case EVFILT_VNODE: {  // Apfelkern: register the open inode, not its pathname.
+      case EVFILT_VNODE: {  // Tuxintosh: register the open inode, not its pathname.
         if (c.ident > INT_MAX) { detach_knote(i); return d::EBADF_; }
         start_threads();
         int fd = static_cast<int>(c.ident);
@@ -1094,14 +1094,14 @@ int apply(int kq, const Kev& c) {
         k.p_execs = execs;
         k.p_forks = forks;
         if (exited) {
-          // Apfelkern: retain the observed result even if reaped before delivery.
+          // Tuxintosh: retain the observed result even if reaped before delivery.
           k.p_status = status;
           k.p_pending = NOTE_EXIT | (c.fflags & NOTE_EXITSTATUS);
           activate(i);
         }
         break;
       }
-      // Apfelkern: EVFILT_SIGNAL for SIGCHLD (20). libdispatch waits for the end of a child
+      // Tuxintosh: EVFILT_SIGNAL for SIGCHLD (20). libdispatch waits for the end of a child
       // this way, for example diskarbitrationd for its probe program. The knote counts the
       // children that ended (p_execs holds the count that it saw last).
       case EVFILT_SIGNAL:
@@ -1139,8 +1139,8 @@ int apply(int kq, const Kev& c) {
         epoll_arm(i);
       }
     }
-    if (c.filter == EVFILT_MEMORYSTATUS) {  // Apfelkern: update interest without replay.
-      // Apfelkern: adding another severity must not replay the current
+    if (c.filter == EVFILT_MEMORYSTATUS) {  // Tuxintosh: update interest without replay.
+      // Tuxintosh: adding another severity must not replay the current
       // subscription. Re-arm only a newly requested active severity.
       const uint32_t added = c.fflags & ~k.kev.fflags;
       if (added & k.p_execs & (pressure::kWarn | pressure::kCritical)) k.p_execs = pressure::kNormal;
@@ -1148,7 +1148,7 @@ int apply(int kq, const Kev& c) {
       k.p_pending &= c.fflags;
       k.active = k.p_pending != 0;
     }
-    if (c.filter == EVFILT_VNODE) {  // Apfelkern: EV_ADD replaces the mask.
+    if (c.filter == EVFILT_VNODE) {  // Tuxintosh: EV_ADD replaces the mask.
       if (int err = g_vnodes.update(i, c.fflags)) return d::err(err);
       k.kev.fflags = c.fflags;
       k.p_pending &= c.fflags;
@@ -1187,7 +1187,7 @@ int apply(int kq, const Kev& c) {
     if (c.fflags & NOTE_TRIGGER) activate(i);
   }
   if (c.flags & EV_DISABLE) k.enabled = false;
-  // Apfelkern: adding an existing vnode watch enables it unless disabled.
+  // Tuxintosh: adding an existing vnode watch enables it unless disabled.
   if ((c.flags & EV_ENABLE) || ((c.filter == EVFILT_SOCK || c.filter == EVFILT_VNODE ||
                                 c.filter == EVFILT_MEMORYSTATUS) &&
                                (c.flags & (EV_ADD | EV_DISABLE)) == EV_ADD)) {
@@ -1230,12 +1230,12 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       k.fired = 0;
       k.active = false;
       break;
-    case EVFILT_MEMORYSTATUS:  // Apfelkern: pressure is an edge even without EV_CLEAR.
+    case EVFILT_MEMORYSTATUS:  // Tuxintosh: pressure is an edge even without EV_CLEAR.
       out->fflags = k.p_pending;
       k.p_pending = 0;
       k.active = false;
       break;
-    case EVFILT_VNODE:  // Apfelkern: merge changes, report only subscribed notes.
+    case EVFILT_VNODE:  // Tuxintosh: merge changes, report only subscribed notes.
       out->fflags = k.p_pending;
       if (k.kev.flags & (EV_CLEAR | EV_DISPATCH | EV_ONESHOT)) {
         k.p_pending = 0;
@@ -1257,7 +1257,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       int avail = 0;
       bool listener = false;
       if (k.kev.filter == EVFILT_READ && ioctl(fd, FIONREAD, &avail) != 0) {
-        // Apfelkern: Linux rejects FIONREAD on listeners, even with an
+        // Tuxintosh: Linux rejects FIONREAD on listeners, even with an
         // empty backlog. Revalidate a level notification below before
         // reporting a connection. The preceding accept may have drained it
         // after the one-shot epoll registration was rearmed.
@@ -1266,7 +1266,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
         listener = !getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &len) && listening;
         avail = 0;
       }
-      // Apfelkern: a level event for a socket with nothing to read is stale. The socket is
+      // Tuxintosh: a level event for a socket with nothing to read is stale. The socket is
       // armed again as soon as an event leaves, so data that the program then reads makes
       // the knote active a second time. XNU looks at the socket when it delivers. libinfo
       // reads with a blocking call after the event, and held its lock without end.
@@ -1280,7 +1280,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
           return false;
         }
       }
-      out->data = listener ? 1 : avail;  // Apfelkern: backlog depth is unknown.
+      out->data = listener ? 1 : avail;  // Tuxintosh: backlog depth is unknown.
       k.active = false;
       break;
     }
@@ -1340,7 +1340,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       }
       break;
     }
-    case EVFILT_SIGNAL:  // Apfelkern: data is the number of signals since the last event
+    case EVFILT_SIGNAL:  // Tuxintosh: data is the number of signals since the last event
       if (!k.fired) { k.active = false; return false; }
       out->data = k.fired;
       k.fired = 0;
@@ -1353,7 +1353,7 @@ bool produce(int i, Kev* out, uint64_t* data_top, uint64_t data_bottom, bool sta
       if (!notes) return false;
       out->fflags = notes;
       if (notes & NOTE_EXIT) {
-        if (notes & NOTE_EXITSTATUS) out->data = k.p_status;  // Apfelkern: only an observed status.
+        if (notes & NOTE_EXITSTATUS) out->data = k.p_status;  // Tuxintosh: only an observed status.
         out->flags |= EV_EOF | EV_ONESHOT;
         k.kev.flags |= EV_EOF | EV_ONESHOT;  // gone after this event (XNU)
       }
@@ -1431,7 +1431,7 @@ int collect(int kq, Kev* out, int max, uint64_t* data_top, uint64_t data_bottom,
   return n;
 }
 
-// Apfelkern: the guest may dup a kqueue and close its original descriptor.
+// Tuxintosh: the guest may dup a kqueue and close its original descriptor.
 // All aliases share the same knotes, waiters, and eventfd. Store only extra
 // descriptors, under g_lock, without imposing a limit on their fd numbers.
 struct QueueAlias { int fd, queue; };
@@ -1447,7 +1447,7 @@ int kq_from_fd(int fd) {
   return -1;
 }
 
-// Apfelkern: the last descriptor and last in-flight call have both gone.
+// Tuxintosh: the last descriptor and last in-flight call have both gone.
 // The slot stays reserved while drop() temporarily unlocks for Mach ports.
 void retire_plain_queue(int queue) {
   Kq& q = g_kqs[queue];
@@ -1914,9 +1914,9 @@ void socket_ready(int fd) {
 void socket_gone(int fd) {
   if (fd < kSockBits && g_nwaiting_atomic.load(std::memory_order_acquire) == 0 && !ever_tracked_fd(fd)) return;
   KevHold h;
-  // Apfelkern: exec-in-place actions and close-on-exec skip fd_closed().
+  // Tuxintosh: exec-in-place actions and close-on-exec skip fd_closed().
   release_queue_fd(fd);
-  // Apfelkern: exec's file actions can also retire a vnode or its kqueue.
+  // Tuxintosh: exec's file actions can also retire a vnode or its kqueue.
   if (g_vnodes.fd() >= 0) {
     for (int i = 0; i < g_knote_end; ++i) {
       auto& k = g_knotes[i];
@@ -1965,7 +1965,7 @@ int fd_closed(int fd) {
   // A guest close or dup2 can target the private duplicate. Move the watch
   // while fd is still occupied, then leave fd itself to the caller.
   if (fd >= kEdgeFdMin) {
-    if (fd == g_vnodes.fd()) {  // Apfelkern: preserve private inotify on dup2.
+    if (fd == g_vnodes.fd()) {  // Tuxintosh: preserve private inotify on dup2.
       if (int err = g_vnodes.move(g_epoll)) return d::err(err);
     }
     for (int i = 0; i < g_knote_end; ++i) {
@@ -1998,12 +1998,12 @@ int fd_closed(int fd) {
     } else {
       drop(i);
     }
-    clear_if_idle(owner);  // Apfelkern: close can remove the last pending event.
+    clear_if_idle(owner);  // Tuxintosh: close can remove the last pending event.
   }
   return 0;
 }
 
-// Apfelkern: signal delivery already interrupts a futex asleep on this
+// Tuxintosh: signal delivery already interrupts a futex asleep on this
 // thread. Advancing the sequence also covers the instruction before it.
 void interrupt_wait() {
   if (auto* seq = g_interruptible_wait.load(std::memory_order_acquire))
@@ -2014,17 +2014,17 @@ void reset_after_fork(bool child) {
   new (&g_lock) Lock();
   g_kev_wakes = nullptr;
   g_busy_waiters = 0;
-  g_vnodes.reset_after_fork();  // Apfelkern: the parent's watches must stay live.
+  g_vnodes.reset_after_fork();  // Tuxintosh: the parent's watches must stay live.
   memset(g_sock_connecting, 0, sizeof g_sock_connecting);
   // Spawn file actions can replace inherited descriptors without fd_closed.
   g_nwaiting = 0;
   g_nwaiting_atomic.store(0, std::memory_order_relaxed);
   g_ntimer_knotes = 0;
-  g_pressure_watches.store(0, std::memory_order_relaxed);  // Apfelkern: no watches inherited.
+  g_pressure_watches.store(0, std::memory_order_relaxed);  // Tuxintosh: no watches inherited.
   g_timer_next_deadline = UINT64_MAX;
   g_timer_wake_mono_ns = UINT64_MAX;
   for (auto& w : g_ever_tracked_fd) w.store(0, std::memory_order_relaxed);
-  // Apfelkern: close live edge duplicates *before* dropping the records.
+  // Tuxintosh: close live edge duplicates *before* dropping the records.
   // Only the child loses its inherited private pages. g_knotes is page-
   // aligned zero-initialized BSS. No other state occupies the rounded range.
   // Tiny tables, unsupported kernels and exec in place use explicit clears.
@@ -2061,8 +2061,8 @@ void reset_after_fork(bool child) {
     if (!q.used) continue;
     if (q.fd >= 0) close(q.fd);
     q.used = false;
-    q.vnodes = 0;  // Apfelkern
-    q.refs.store(0, std::memory_order_relaxed);  // Apfelkern: no callers survive fork.
+    q.vnodes = 0;  // Tuxintosh
+    q.refs.store(0, std::memory_order_relaxed);  // Tuxintosh: no callers survive fork.
     q.workq = false;
     q.fd = -1;
     q.knote_head = 0;
@@ -2106,8 +2106,8 @@ trap::Sys kqueue_create() {
     if (fd < 0) return trap::Sys::fail(d::EMFILE_);
     g_kqs[i].used = true;
     g_kqs[i].workq = false;
-    g_kqs[i].fd_ready = false;  // Apfelkern: a newly created eventfd starts empty.
-    g_kqs[i].refs.store(1, std::memory_order_relaxed);  // Apfelkern: the descriptor group
+    g_kqs[i].fd_ready = false;  // Tuxintosh: a newly created eventfd starts empty.
+    g_kqs[i].refs.store(1, std::memory_order_relaxed);  // Tuxintosh: the descriptor group
     g_kqs[i].fd = fd;
     g_kqs[i].knote_head = 0;
     g_kqs[i].waiters.store(0, std::memory_order_relaxed);
@@ -2184,7 +2184,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   }
   int kq;
   int out = 0;
-  PlainQueueUse use;  // Apfelkern: outlast the lock guards on every return path.
+  PlainQueueUse use;  // Tuxintosh: outlast the lock guards on every return path.
   {
     KevHold h;
     start_threads();
@@ -2202,14 +2202,14 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
         store(a[3] + static_cast<uint64_t>(out) * stride(which), which, e);
         ++out;
       } else if (err) {
-        // Apfelkern: without an event list there is no EV_ERROR slot.
+        // Tuxintosh: without an event list there is no EV_ERROR slot.
         // Report a failed process watch synchronously, including ESRCH.
         if (!nevents && (ch.filter == EVFILT_VNODE || (ch.filter == EVFILT_PROC && (ch.flags & EV_ADD))))
           return trap::Sys::fail(err);
         ILOG(kMissing, "kevent change ident %llu filter %d: errno %d", (unsigned long long)ch.ident, ch.filter, err);
       }
     }
-    if (nchanges) clear_if_idle(kq);  // Apfelkern: DELETE or DISABLE without collection.
+    if (nchanges) clear_if_idle(kq);  // Tuxintosh: DELETE or DISABLE without collection.
   }
   if (out || nevents == 0 || (flags & KEVENT_FLAG_ERROR_EVENTS) || g_kqs[kq].workq)
     return trap::Sys::ok(static_cast<uint64_t>(out));
@@ -2243,21 +2243,21 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
     bool will_wait = false;
     {
       KevHold h;
-      // Apfelkern: the queue's final alias may have closed during a wait.
+      // Tuxintosh: the queue's final alias may have closed during a wait.
       if (g_kqs[kq].fd == -2) return trap::Sys::fail(d::EBADF_);
-      // Apfelkern: a zero-timeout read may beat epoll after the caller's
+      // Tuxintosh: a zero-timeout read may beat epoll after the caller's
       // own write. Leave every unrelated kqueue off this path.
       if (!timeout_ns && g_kqs[kq].vnodes) drain_vnodes();
-      // Apfelkern: collect() snapshots the candidates and may then drop
+      // Tuxintosh: collect() snapshots the candidates and may then drop
       // g_lock to receive a Mach message. Any intervening activation must
       // invalidate this wait even if none of the old candidates produced
       // an event. The futex checks this sequence before sleeping.
       seq = g_kqs[kq].seq.load(std::memory_order_relaxed);
       int max = nevents < 64 ? nevents : 64;
       n = collect(kq, evs, max, data_top ? &data_top : nullptr, data_bottom, flags & KEVENT_FLAG_STACK_DATA);
-      clear_if_idle(kq);  // Apfelkern: also clears stale activations that produced no event.
+      clear_if_idle(kq);  // Tuxintosh: also clears stale activations that produced no event.
       if (n == 0 && timeout_ns != 0) {
-        // Apfelkern: the last descriptor may have closed during IPC.
+        // Tuxintosh: the last descriptor may have closed during IPC.
         if (g_kqs[kq].fd == -2) return trap::Sys::fail(d::EBADF_);
         g_kqs[kq].waiters.fetch_add(1, std::memory_order_relaxed);
         will_wait = true;
@@ -2284,7 +2284,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
       rel = {static_cast<time_t>(left / 1000000000), static_cast<long>(left % 1000000000)};
       tp = &rel;
     }
-    // Apfelkern: allow a caught guest signal to reach call_leave() rather
+    // Tuxintosh: allow a caught guest signal to reach call_leave() rather
     // than retrying the wait until its timeout. Ignored or masked signals
     // and host-only interruptions have no deliverable guest signal.
     g_interruptible_wait.store(&g_kqs[kq].seq, std::memory_order_release);

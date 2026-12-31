@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #pragma once
 
-// Apfelkern: the host owns this boot's private directory and pins both the
+// Tuxintosh: the host owns this boot's private directory and pins both the
 // opt-in and request inodes. Only fixed leaf names ever reach a filesystem call.
 #include <atomic>
 #include <cerrno>
@@ -17,7 +17,7 @@
 #include <sys/syscall.h>
 #include <unistd.h>
 
-namespace apfelkern::halt {
+namespace tuxintosh::halt {
 constexpr char session[] = "/Library/Application Support/Apfelkern/loginwindow";
 enum State { Legacy, Idle, Requested, Pending, Cancelling, Cancelled, Confirmed };
 enum Action { Inspect, Ready, Claim, Confirm, Cancel };
@@ -130,7 +130,7 @@ class Protocol {
     return found;
   }
 
-  // Apfelkern: a skipped transition is legitimate only if the previous
+  // Tuxintosh: a skipped transition is legitimate only if the previous
   // request is still present in its own verified retirement slot.
   bool retired(int dir) const {
     char name[80];
@@ -156,7 +156,7 @@ class Protocol {
       return 0;
     }
     if (!check(d.fd, "halt-ready", ready_)) return -EPERM;
-    // Apfelkern: the host can atomically withdraw an unclaimed request.
+    // Tuxintosh: the host can atomically withdraw an unclaimed request.
     // Only a new Inspect may bind a replacement. An old Claim can never
     // consume the next host-halt, even if Inspect missed the cancellation.
     if (phase_ == Requested || phase_ == Cancelled) {
@@ -182,7 +182,7 @@ class Protocol {
     else if (action == Confirm && state == Pending) next = Confirmed;
     else if (action == Cancel && (state == Pending || state == Cancelling)) next = Cancelled;
     else return -EAGAIN;
-    // Apfelkern: serialize only a Claim against retirement of the same
+    // Tuxintosh: serialize only a Claim against retirement of the same
     // inode, never against cancellation. Recheck the source *after* taking
     // the lock. A stale observer may be holding an already-retired file.
     const int access = action == Claim ? O_RDONLY | O_NONBLOCK | O_NOCTTY : O_PATH;
@@ -198,7 +198,7 @@ class Protocol {
       return action == Claim && errno == ENOENT ? -EAGAIN : -errno;
     if (!check(d.fd, names[next], request_) &&
         !(next == Pending && check(d.fd, names[Cancelling], request_))) {
-      // Apfelkern: an immediate retry can move a published cancellation
+      // Tuxintosh: an immediate retry can move a published cancellation
       // before this post-rename check. Only its pinned, unchanged inode in
       // the expected retirement slot may complete the previous operation.
       if (next != Cancelled || !retired(d.fd)) return -EPERM;
@@ -216,4 +216,4 @@ class Protocol {
 };
 
 inline Protocol protocol;
-}  // namespace apfelkern::halt
+}  // namespace tuxintosh::halt

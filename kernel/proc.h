@@ -15,10 +15,10 @@ namespace idroid::proc {
 // Sets up the process table with the first process (pid 1, task 0).
 void init_first(int32_t pid);
 void app_exit_fence();
-void app_exit_phase(int phase);  // Apfelkern: diagnostic lab marker only
+void app_exit_phase(int phase);  // Tuxintosh: diagnostic lab marker only
 int32_t self_pid();
 int self_slot();
-void finish_reboot();  // Apfelkern: accepted launchd reboot only
+void finish_reboot();  // Tuxintosh: accepted launchd reboot only
 
 // A kernel object shared by every process, created in the first one (names are fixed in
 // proc.cpp: "personas").
@@ -27,7 +27,7 @@ void* shared_slot(const char* name, size_t size);
 // EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
 // process's counters. False if there is no such process.
 std::atomic<uint32_t>* events_word();
-// Apfelkern: only an existing knote may consult recent exit records.
+// Tuxintosh: only an existing knote may consult recent exit records.
 bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, int32_t* status,
                  bool registered = false);
 
@@ -38,8 +38,6 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
-// Apfelkern: pre-exit focus handoff for abrupt foreground GUI exits.
-int32_t front_exit_watch(int32_t watch_pid, int32_t timeout_ms);
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 
@@ -49,7 +47,7 @@ trap::Sys fork();
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a);
 trap::Sys wait_for_event(trap::Ctx& c, const uint64_t* a);
 trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route = 1);
-// Apfelkern: record service activity and select the signal for a termination request.
+// Tuxintosh: record service activity and select the signal for a termination request.
 trap::Sys process_activity(trap::Ctx& c, int32_t pid, int operation, uint32_t flags, bool terminate, int route = 7);
 trap::Sys getppid();
 // The guest path of a process's executable (false: no such process).
@@ -70,13 +68,13 @@ int32_t host_pid_of(int32_t pid);  // -1: no such process
 int32_t guest_pid_of(int32_t host_pid);  // -1: not a guest process
 int32_t guest_pid_of_signal_safe(int32_t host_pid);  // lock-free scan safe inside signal handlers
 void reap_auto_reaped_children();  // reap zombies when guest sets SIGCHLD SIG_IGN/SA_NOCLDWAIT
-uint32_t child_exit_count();       // Apfelkern: the children of this process that ended so far
+uint32_t child_exit_count();       // Tuxintosh: the children of this process that ended so far
 bool take_child_exited();          // lock-free check-and-clear of child-exited flag for self
 // The guest's memorystatus level under host memory pressure (see proc.cpp: shed_under_pressure).
 int32_t memorystatus_level();
-// Apfelkern: host warning or recovery for EVFILT_MEMORYSTATUS. No process shedding.
+// Tuxintosh: host warning or recovery for EVFILT_MEMORYSTATUS. No process shedding.
 uint32_t pressure_notice(uint64_t now_ns);
-// Apfelkern: kern.memorystatus_vm_pressure_level uses the dispatch note ABI.
+// Tuxintosh: kern.memorystatus_vm_pressure_level uses the dispatch note ABI.
 int32_t dispatch_pressure_level();
 bool host_mem_available_bytes(uint64_t* out);
 // True for core iOS/macOS system daemons that shed_under_pressure() must never kill.
@@ -87,7 +85,7 @@ bool poll_children();
 // The host pids of the guest processes that run (up to cap). Returns how many.
 int host_pids(int32_t* out, int cap);
 inline constexpr int kMaxProcs = 512;
-// Apfelkern: the first call starts at next = 0. Later calls return only
+// Tuxintosh: the first call starts at next = 0. Later calls return only
 // processes born since the last list. A negative count means the list is
 // incomplete, including a reserved child whose host PID is not yet known.
 int map_scan_pids(int32_t (&out)[kMaxProcs], int32_t& next);
@@ -100,7 +98,7 @@ struct Transfers {
   std::atomic<uint64_t> lo_received, lo_sent, lo_packets_in, lo_packets_out;
 };
 Transfers& transfers();
-// Apfelkern: kern.willshutdown has one value across all processes until the next boot.
+// Tuxintosh: kern.willshutdown has one value across all processes until the next boot.
 std::atomic<int32_t>& will_shutdown();
 
 // Record a guest TCP/UDP socket transfer for interface counters (en0 vs lo0) and per-process stats.
@@ -150,7 +148,7 @@ extern const char* g_panel_env;
 inline constexpr uint32_t kNoPersona = 0xffffffffu;
 inline constexpr uint32_t kSystemPersona = 99;  // PERSONA_SYSTEM_UID
 uint32_t persona_of_pid(int32_t pid);
-// Apfelkern: the responsible process (see proc.cpp). responsible_of gives 0 for no such process.
+// Tuxintosh: the responsible process (see proc.cpp). responsible_of gives 0 for no such process.
 bool set_responsible(int32_t pid, int32_t responsible);
 int32_t responsible_of(int32_t pid);
 // The audit session id (au_asid_t) of this process or another (default 100000).

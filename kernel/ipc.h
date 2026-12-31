@@ -9,7 +9,7 @@
 #include "mig.h"
 #include "trap.h"
 
-namespace idroid::memobj { class PortPin; }  // Apfelkern
+namespace idroid::memobj { class PortPin; }  // Tuxintosh
 
 namespace idroid::ipc {
 
@@ -42,13 +42,13 @@ uint32_t task_port_name(int task, int32_t pid = -1);
 // task's space; set takes a name from this task's space.
 int special_port_get(int task, int which, uint32_t* name);
 int special_port_set(int task, int which, uint32_t name);
-// Apfelkern: snapshot before replacement under the same lock. A null
+// Tuxintosh: snapshot before replacement under the same lock. A null
 // replacement pointer means GET, a null output means SET.
 int task_exceptions(uint32_t target, uint32_t mask, const uint32_t* replacement,
                     uint32_t behavior, uint32_t flavor, exceptions::Reply* old);
 // Host special ports (HOST_PORT 1, HOST_PRIV_PORT 2, others set by launchd).
 int host_special_get(int which, uint32_t* name);
-uint32_t clock_service_get();  // Apfelkern: see ipc.cpp
+uint32_t clock_service_get();  // Tuxintosh: see ipc.cpp
 int host_special_set(int which, uint32_t name);
 // Registered ports (mach_ports_register/lookup, posix_spawn PSPA_REGISTERED_PORTS).
 int registered_get(int task, int which, uint32_t* name);
@@ -90,7 +90,7 @@ uint32_t io_object_port(uint32_t node);
 void kobject_destroy(uint32_t name);
 // The kernel object behind a name (kNone if it is not one).
 mig::Kobj kobject_of(uint32_t name, uint64_t* data = nullptr);
-// Apfelkern: lookup and retain while the name still holds a live send right.
+// Tuxintosh: lookup and retain while the name still holds a live send right.
 bool pin_memory_entry(uint32_t name, memobj::PortPin& pin);
 // Stable identity of an alive `kind` kernel object owned by this task behind `name` (0 if not).
 uint64_t kobject_key(uint32_t name, mig::Kobj kind);
@@ -104,7 +104,7 @@ enum : uint32_t {
   MACH_SEND_INVALID_DATA = 0x10000002,
   MACH_SEND_INVALID_DEST = 0x10000003,
   MACH_SEND_TIMED_OUT = 0x10000004,
-  MACH_SEND_INVALID_REPLY = 0x10000009,  // Apfelkern
+  MACH_SEND_INVALID_REPLY = 0x10000009,  // Tuxintosh
   MACH_SEND_INVALID_RIGHT = 0x1000000a,
   MACH_SEND_INVALID_HEADER = 0x10000010,
   MACH_RCV_INVALID_NAME = 0x10004002,
@@ -131,7 +131,7 @@ enum : uint32_t {
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
-// Apfelkern: destroy all rights at name in the caller's own task space.
+// Tuxintosh: destroy all rights at name in the caller's own task space.
 int port_destroy(uint32_t target, uint32_t name);
 int port_deallocate(uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
@@ -146,7 +146,7 @@ int port_request_notification(uint32_t name, int32_t msgid, uint32_t sync, uint3
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr);
 int port_set_attributes(uint32_t name, int32_t flavor, const int32_t* info, uint32_t count);
 int port_get_context(uint32_t name, uint64_t* context);
-// Apfelkern: the two-argument entry is used by the guard and unguard traps.
+// Tuxintosh: the two-argument entry is used by the guard and unguard traps.
 int port_set_context(uint32_t name, uint64_t context);
 int port_set_user_context(uint32_t name, uint64_t context);
 bool port_is_receive(uint32_t name);
@@ -167,7 +167,7 @@ uint64_t mach_msg(trap::Ctx& c, const MsgArgs& m);
 // `port_name` in the task's space with `disposition` (MOVE_SEND_ONCE, ...). `msg` is a
 // complete message with header; port descriptors carry names in the task's space.
 uint64_t kernel_send(uint32_t dest_name, uint32_t dest_disposition, const uint8_t* msg, uint32_t size,
-                     uint64_t reply_notifier = 0, const exceptions::Reply* actions = nullptr);  // Apfelkern
+                     uint64_t reply_notifier = 0, const exceptions::Reply* actions = nullptr);  // Tuxintosh
 
 // Create the initial notifier right in the kernel. kernel_send transfers it with
 // the registration reply. The watcher holds a weak key.
@@ -177,7 +177,7 @@ bool io_interest_notify(uint64_t key, uint32_t msg_id, const void* body, uint32_
 
 // Receive readiness for kevent: does the port or port set have a message, and its size.
 bool peek(uint32_t name, uint32_t* size, uint32_t* member_name = nullptr);
-// Apfelkern: mach_port_peek. The first message in the queue of the receive right `name`
+// Tuxintosh: mach_port_peek. The first message in the queue of the receive right `name`
 // of the calling task: its sequence number, its size and its msgh_id. Returns a
 // kern_return_t: KERN_FAILURE (5) if the queue is empty, KERN_INVALID_RIGHT (17) if the
 // name is not a receive right or a port set.

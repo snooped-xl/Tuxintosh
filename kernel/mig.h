@@ -8,7 +8,7 @@
 #include <vector>
 
 #include "trap.h"
-#include "task_exceptions.h"  // Apfelkern
+#include "task_exceptions.h"  // Tuxintosh
 
 namespace idroid::mig {
 
@@ -27,7 +27,7 @@ struct Request {
   uint32_t data_size = 0;
   uint32_t nports = 0;
   uint32_t ports[8] = {};
-  exceptions::Reply* exception_reply = nullptr;  // Apfelkern: kernel-owned GET/SWAP rights
+  exceptions::Reply* exception_reply = nullptr;  // Tuxintosh: kernel-owned GET/SWAP rights
 };
 
 // Locates the inline data and the port descriptors of a request.

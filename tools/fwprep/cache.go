@@ -898,13 +898,13 @@ func cacheCmd(args []string) error {
 	o := HostOptions()
 	fl.BoolVar(&o.Ldar, "ldar", o.Ldar, "rewrite LDAPR to LDAR, for a device without RCpc (the default on such a device)")
 	fl.BoolVar(&o.NoPauth, "nopauth", o.NoPauth, "rewrite XPACI and the stubs' BRAA, for a device without PAuth (the default on such a device)")
-	arch := fl.String("arch", "arm64e", "Apfelkern: x86_64 prepares the x86_64 cache (x86_64.go)")
+	arch := fl.String("arch", "arm64e", "Tuxintosh: x86_64 prepares the x86_64 cache (x86_64.go)")
 	fl.Parse(args)
 	if fl.NArg() != 1 || (*from != "" && *patchOnly) {
 		usage()
 	}
 	dir := fl.Arg(0)
-	if *arch == "x86_64" { // Apfelkern
+	if *arch == "x86_64" { // Tuxintosh
 		if *patchOnly {
 			return fmt.Errorf("the x86_64 cache has no code patches yet")
 		}

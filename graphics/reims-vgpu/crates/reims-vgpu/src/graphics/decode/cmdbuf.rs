@@ -4418,7 +4418,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         let mut draws = Draws::new();
         while !ops.is_empty() {
             // Draws one after another go to the encoder together; each other op, after them.
-            // Apfelkern: decode this header only once. A malformed op
+            // Tuxintosh: decode this header only once. A malformed op
             // must still follow all pending draws, including their faults.
             let Some((tag, body, len)) = next_op(ops) else {
                 draws.send(enc)?;
@@ -4469,7 +4469,7 @@ impl<P: Platform> GraphicsDecoder<P> {
             // Draws one after another go to the encoder together; each other op, after them. While
             // a slot of the encoder's state holds a refused object, each op goes alone, and a draw
             // is dropped.
-            // Apfelkern: decode this header only once. A malformed op
+            // Tuxintosh: decode this header only once. A malformed op
             // must still follow all pending draws, including their faults.
             let Some((tag, body, len)) = next_op(ops) else {
                 draws.send(enc)?;
@@ -4501,7 +4501,7 @@ impl<P: Platform> GraphicsDecoder<P> {
         Ok(Ok(ops))
     }
 
-    /// Apfelkern: given a validated SET_VERTEX_BUFFER header, try to gather its
+    /// Tuxintosh: given a validated SET_VERTEX_BUFFER header, try to gather its
     /// bind and the following DRAW_PRIMITIVES. Return only the *second* op's
     /// length. Both bodies are checked as
     /// [`render::decode_op`] reads each. `None` for anything else, which the walk then carries out
@@ -5098,7 +5098,7 @@ fn render_scissor_bounds(ops: &[u8]) -> Option<[u32; 4]> {
 /// stream's end, a malformed op.
 #[inline]
 fn next_op(ops: &[u8]) -> Option<(u16, &[u8], usize)> {
-    // Apfelkern: take the fixed-size header and retain the full length checks.
+    // Tuxintosh: take the fixed-size header and retain the full length checks.
     let h = RgfxOpHeader::read_from_bytes(ops.get(..size_of::<RgfxOpHeader>())?).ok()?;
     let len = h.len as usize;
     if len < RGFX_OP_BODY_OFFSET as usize || !len.is_multiple_of(8) || len > ops.len() {

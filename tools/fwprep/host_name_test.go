@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Apfelkern: synthetic Intel markers and preferences only.
+// Tuxintosh: synthetic Intel markers and preferences only.
 package main
 
 import (
@@ -15,7 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const exampleName = "Apfelkern PC (Native)"
+const exampleName = "Tuxintosh PC"
 
 func nameFixture(t *testing.T, format int, prefs map[string]any) (string, string) {
 	t.Helper()
@@ -178,5 +178,43 @@ func TestHostNameRefusal(t *testing.T) {
 				t.Fatal("changed preferences", err)
 			}
 		})
+	}
+}
+
+func TestHostNameMigrateDefault(t *testing.T) {
+	for _, current := range []string{"Apfelkern PC (Native)", "Office Mac", "Tuxintosh PC"} {
+		root, path := nameFixture(t, plist.BinaryFormat, map[string]any{"System": map[string]any{"System": map[string]any{"ComputerName": current}}})
+		before, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := 0; i < 2; i++ {
+			if err := hostNameCmd([]string{"-root", root, "-migrate-default"}); err != nil {
+				t.Fatal(err)
+			}
+			after, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if (i > 0 || current != "Apfelkern PC (Native)") && !os.SameFile(before, after) {
+				t.Fatal("rewrote an existing name")
+			}
+			before = after
+		}
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var obj map[string]any
+		if _, err := plist.Unmarshal(raw, &obj); err != nil {
+			t.Fatal(err)
+		}
+		want := current
+		if current == "Apfelkern PC (Native)" {
+			want = exampleName
+		}
+		if obj["System"].(map[string]any)["System"].(map[string]any)["ComputerName"] != want {
+			t.Fatal("name migration failed")
+		}
 	}
 }

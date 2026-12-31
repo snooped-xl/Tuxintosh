@@ -14,7 +14,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace apfelkern::pipe_signal {
+namespace tuxintosh::pipe_signal {
 // Sparse BSS, copied by fork. Store no extra fd: retaining a duplicate
 // of a pipe would prevent the other end from observing EOF.
 constexpr unsigned limit = 65536;
@@ -82,4 +82,4 @@ inline ssize_t perform(int fd,Write op) {
   errno=saved;
   return result;
 }
-}  // namespace apfelkern::pipe_signal
+}  // namespace tuxintosh::pipe_signal

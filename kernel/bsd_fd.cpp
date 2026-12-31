@@ -39,7 +39,7 @@ bool listed_is_dot(const Listed& e) {
   return (e.namlen == 1 && e.name[0] == '.') || (e.namlen == 2 && e.name[0] == '.' && e.name[1] == '.');
 }
 
-// Apfelkern: Darwin callers (including CGL) can skip the first two records
+// Tuxintosh: Darwin callers (including CGL) can skip the first two records
 // as "." and "..". Hashed Linux directories may put them anywhere. Exchange
 // names with the first two slots, leaving every native resume cookie in its
 // original position. No descriptor table or synthetic seek offsets are needed.
@@ -100,7 +100,7 @@ int64_t getdirentries64(int fd, uint8_t* out, size_t cap, int64_t* base, int* er
     }
   }
   if (n && start) {
-    // Apfelkern: never mix a reordered prefix with raw continuation records.
+    // Tuxintosh: never mix a reordered prefix with raw continuation records.
     // Use an independent cursor first. Under descriptor pressure the original
     // descriptor still works, so peek there and restore its chunk end.
     int copy = openat(fd, ".", O_DIRECTORY | O_RDONLY | O_CLOEXEC);

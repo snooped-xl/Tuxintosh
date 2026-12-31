@@ -35,9 +35,11 @@ ACCOUNT_SPECS = {
     "com.apple.amsaccountsd": ("com.apple.xpc.amsaccountsd",
                                "AppleMediaServices.framework/Resources/amsaccountsd"),
 }
-OPENER = Path("Applications/Apfelkern Disk Image Opener.app")
+OPENER = Path("Applications/Tuxintosh Disk Image Opener.app")
+LEGACY_OPENER = Path("Applications/Apfelkern Disk Image Opener.app")
 DISK = Path("usr/libexec/apfelkern-disk")
-BUNDLES = {FILES: "files", INDEX: "spotlight", OPENER: "../../guest/disk-opener"}
+BUNDLES = {FILES: "files", INDEX: "spotlight", OPENER: "../../guest/disk-opener",
+           LEGACY_OPENER: "../../guest/disk-opener"}
 MACH_SERVICE = "com.apple.metadata.mds"
 DEFINITION = plistlib.loads((HERE / "metadata" / JOB.name).read_bytes())
 
@@ -142,15 +144,27 @@ def executable(path):
             f"Expected an Intel macOS executable for {path.name}")
 
 
-def bundle(path, source, expected):
+def bundle(path, source, expected, legacy=False):
     info = path / "Contents/Info.plist"
     regular(info)
     plist = plistlib.loads(info.read_bytes())
     original = plistlib.loads((HERE / source / "Info.plist").read_bytes())
+    if legacy:
+        # Only the three names changed. Do not retire a similarly named app
+        # with a different role, bundle ID or additional custom settings.
+        original.update(CFBundleExecutable="ApfelkernDiskImageOpener",
+                        CFBundleName=LEGACY_OPENER.stem, CFBundleDisplayName=LEGACY_OPENER.stem)
+        require(plist == original, "Unrecognized previous disk image bundle")
     for key in ("CFBundleIdentifier", "CFBundleExecutable", "CFBundlePackageType"):
         require(plist.get(key) == original[key], f"Unrecognized bundle at {path.name}")
     binary = info.parent / "MacOS" / original["CFBundleExecutable"]
     executable(binary)
+    if legacy:
+        require(binary.stat().st_size <= 8 * 1024 * 1024, "Unexpected disk image opener size")
+        data = binary.read_bytes()
+        require(all(marker in data for marker in (b"org.apfelkern.diskimageopener",
+                b"_OBJC_CLASS_$_Opener", b"application:openFiles:", b"--register", b"--restore")),
+                "Unrecognized previous disk image opener")
     expected.update((info, binary))
 
 
@@ -164,12 +178,12 @@ def snapshot(path, target):
                 "Unmanaged account definition directory")
     elif target in BUNDLES:
         entries = set()
-        bundle(path, BUNDLES[target], entries)
+        bundle(path, BUNDLES[target], entries, legacy=target == LEGACY_OPENER)
         if target == FILES:
             bundle(path / "Contents/PlugIns/LinuxFinder.appex", "finder-extension", entries)
             entries.add(path / "Contents/Resources/Tuxintosh.jpg")
         allowed = {parent for child in entries for parent in child.parents}
-        if target == OPENER:
+        if target in (OPENER, LEGACY_OPENER):
             # The cross-build creates an empty resource directory.
             allowed.add(path / "Contents/Resources")
         for f in path.rglob("*"):
@@ -199,6 +213,28 @@ def rename(a, b, exchange):
         raise OSError(err, os.strerror(err), b.name)
 
 
+@contextlib.contextmanager
+def retire_opener(path, before):
+    """Keep the old viewer recoverable until all replacements have committed."""
+    require(snapshot(path, LEGACY_OPENER) == before, "Previous disk image opener changed")
+    # Use a private directory on the same filesystem. If recovery itself
+    # fails, leave the original there instead of deleting it on scope exit.
+    tmp = Path(tempfile.mkdtemp(dir=path.parent, prefix=".opener-"))
+    saved = tmp / "previous"
+    try:
+        rename(path, saved, False)
+        try:
+            require(snapshot(saved, LEGACY_OPENER) == before, "Previous disk image opener changed")
+            yield
+        except BaseException:
+            rename(saved, path, False)
+            raise
+        shutil.rmtree(saved)
+    finally:
+        with contextlib.suppress(OSError):
+            tmp.rmdir()
+
+
 def install(root, driver):
     """Caller holds the launcher's desktop lock and has not started macOS."""
     root, driver = Path(root).absolute(), Path(driver).absolute()
@@ -217,11 +253,14 @@ def install(root, driver):
     old = snapshot(cache, CACHE)
     data = revised_cache(cache.read_bytes())
     targets = [FILES, INDEX, SERVICE, JOB]
+    previous = None
     if any(os.path.lexists(driver / f.name) for f in (OPENER, DISK)):
         require(all(os.path.lexists(driver / f.name) for f in (OPENER, DISK)),
                 "Both disk image helpers must be built together")
         regular(root / DISK.parent, True)
         targets.extend([DISK, OPENER])
+        if os.path.lexists(root / LEGACY_OPENER):
+            previous = snapshot(root / LEGACY_OPENER, LEGACY_OPENER)
     plan = []
     for rel in targets:
         src, dst = driver / rel.name, root / rel
@@ -240,7 +279,7 @@ def install(root, driver):
         plan.append((ACCOUNT_JOBS, None, None, None))
     if data != cache.read_bytes():
         plan.append((CACHE, None, old, None))  # Activate only after the service is in place.
-    if not plan:
+    if not plan and previous is None:
         return False
 
     for parent in (SUPPORT.parent, SUPPORT):
@@ -273,6 +312,9 @@ def install(root, driver):
             require(snapshot(candidate, rel) == desired, f"Staging failed for {dst.name}")
             staged.append((rel, dst, candidate, before, desired))
 
+        # LaunchServices must see just one app with the stable viewer ID.
+        if previous is not None:
+            stack.enter_context(retire_opener(root / LEGACY_OPENER, previous))
         done = []
         try:
             for rel, dst, candidate, before, desired in staged:
@@ -293,7 +335,9 @@ if __name__ == "__main__":
     parser.add_argument("--root", type=Path, required=True)
     parser.add_argument("--driver", type=Path, required=True)
     args = parser.parse_args()
-    state = Path(os.getenv("XDG_STATE_HOME", Path.home() / ".local/state")) / "apfelkern-metal"
+    state_base = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
+    legacy = state_base / "apfelkern-metal"
+    state = legacy if legacy.is_dir() or (args.root.name == "root" and args.root.parent.name == "Apfelkern") else state_base / "tuxintosh-metal"
     try:
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         with (state / "desktop.lock").open("a") as lock:

@@ -4,6 +4,7 @@
 // Exercise the production request, mapping, lookup and release code, with no guest.
 #include "../kernel/gpu.cpp"
 #include "../kernel/iosurface.cpp"
+#include "../kernel/gl_drawable.h"
 
 #include <cassert>
 #include <cstdarg>
@@ -129,7 +130,106 @@ void check_child(int reference) {
   _exit(0);
 }
 
+static void check_scanout_slots() {
+  // No host or graphics hardware. Occupy both connections on each head,
+  // first with active requests, then with requests missing their deadlines.
+  int peers[2][2]{};
+  assert(!gpu::scanout_slot(1, 2));
+  for (unsigned head : {0u, 1u}) {
+    for (unsigned i : {0u, 1u}) {
+      int pair[2];
+      assert(!socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair));
+      auto* slot = gpu::scanout_slot(10 + i, head);
+      assert(slot);
+      *slot = {pair[0], 10 + i, true};
+      peers[head][i] = pair[1];
+    }
+    assert(!gpu::scanout_slot(12, head));
+    for (auto& slot : gpu::g_reads[head]) slot.busy = false;
+    assert(!gpu::scanout_slot(12, head));
+  }
+  // Draining a late reply permits reuse only on that display. The same
+  // stalled surface on that display must not tie up the newly freed slot.
+  assert(send(peers[0][0], "x", 1, MSG_NOSIGNAL) == 1);
+  assert(!gpu::scanout_slot(11, 0));
+  assert(gpu::scanout_slot(12, 0));
+  assert(!gpu::scanout_slot(12, 1));
+  gpu::reset_reads();
+  for (auto& pair : peers) for (int fd : pair) {
+    char c;
+    assert(recv(fd, &c, 1, MSG_DONTWAIT) == 0);
+    close(fd);
+  }
+  puts("OK independent display read slots, late replies and connection cleanup");
+}
+
+#ifdef RGFX_GL_SURFACES_HPP_
+static void check_gl_windows() {
+  // Replay the client calls of a double-buffered core GL window. The mock IPC
+  // above returns the IOSurface ID as its port name, using the real use counts.
+  using namespace idroid::gl_drawable;
+  assert(client(7) && client(32) && !client(4));
+  assert(open(101, 32) && open(102, 7) && open(103, 7));
+  std::vector<uint64_t> empty;
+  std::vector<uint8_t> bytes;
+  assert(!method(101, 7, {0x100b, 0x4024}, {}, empty, bytes));
+  assert(!method(102, 2, {0, 0, 0, 0}, {}, empty, bytes));
+  assert(!method(102, 3, {1, 0}, {}, empty, bytes));
+  assert(method(101, 9, {2, 0}, "short", empty, bytes));
+  auto shape = [&](uint16_t w, uint16_t h) {
+    const uint16_t box[6] = {0, 0, 0, 0, w, h};
+    assert(!method(101, 9, {2, 0}, {reinterpret_cast<const char*>(box), sizeof box}, empty, bytes));
+  };
+  auto bind_window = [&](uint64_t handle, uint32_t width) {
+    RgfxGLSetSurface arg{};
+    arg.mode = 0xc00;
+    arg.surfaceId = 0x100b;
+    arg.colorDepthMode = 4;
+    std::vector<uint8_t> output(sizeof(RgfxGLConfigStatus));
+    int32_t status = method(handle, 1, {}, {reinterpret_cast<const char*>(&arg), sizeof arg}, empty, output);
+    if (!status) {
+      RgfxGLConfigStatus config{};
+      memcpy(&config, output.data(), sizeof config);
+      assert(config.width == width && config.height == 64 && config.surfaceWidth == width);
+    }
+    return status;
+  };
+  auto lookup = [&](uint64_t handle, uint64_t index) {
+    std::vector<uint64_t> port(1);
+    if (method(handle, 5, {index}, {}, port, bytes)) return uint32_t{0};
+    return static_cast<uint32_t>(port[0]);
+  };
+  shape(128, 64);
+  vm::deny = true;
+  assert(bind_window(102, 128) == iosurface::kIOReturnNoMemory);
+  vm::deny = false;
+  assert(!bind_window(102, 128) && !bind_window(103, 128));
+  auto front = lookup(102, 0), back = lookup(103, 1);
+  assert(front && back && front != back && !lookup(102, 123));
+  auto shared = lookup(103, 0);
+  assert(shared == front);
+  iosurface::port_gone(shared);
+  gl_drawable::close(102);
+  shape(192, 64);
+  assert(!bind_window(103, 192));
+  auto resized = lookup(103, 0);
+  assert(resized && resized != front && resized != back);
+  gl_drawable::close(101);
+  assert(!lookup(103, 0) && bind_window(103, 192));
+  gl_drawable::close(103);
+  for (auto id : {front, back, resized}) {
+    // A compositor holding an exported right can finish an old frame.
+    assert(iosurface::find(id) && iosurface::find(id)->p.width == (id == resized ? 192 : 128));
+    iosurface::port_gone(id);
+    assert(!iosurface::find(id));
+  }
+  assert(iosurface::g_local.empty() && registry.windows.empty() && registry.contexts.empty());
+  puts("OpenGL: shared drawables, allocation retry, resize, port lifetime and close passed");
+}
+#endif
+
 int main() {
+  check_scanout_slots();
   static iosurface::Table table{};
   iosurface::g = &table;
   iosurface::task_owner(0, getpid());
@@ -244,6 +344,9 @@ int main() {
   vm::deny = true;
   assert(iosurface::method(0, {}, "", &p, values, result) == iosurface::kIOReturnNoMemory);
   assert(!table.s[0].used && iosurface::g_local.empty());
+#ifdef RGFX_GL_SURFACES_HPP_
+  check_gl_windows();
+#endif
   int stop = gpu::dial();
   assert(stop >= 0);
   close(stop);

@@ -26,3 +26,5 @@ The path broker returns JSON containing canonical path, file or directory kind, 
 ## Verification
 
 `go test -race ./...` exercises the production Go handlers and private inotify socket on disposable fixture trees. The tests create no mounts and never index the real home. The separate launcher's disposable volume test covers the actual FUSE and guest boundary.
+
+Run the repeatable file policy and directory benchmarks from this directory with `go test -run '^$' -bench . -benchmem -count 5 -cpu 1`. Each batch checks 512 synthetic names, including 32 hidden entries. Lookup and directory listing use real descriptors on a disposable directory without mounting FUSE. Use the same filesystem and Go version for both builds. These benchmarks measure handler costs. Check the complete desktop separately under load.
