@@ -54,6 +54,7 @@ uint32_t g_panel_width = 0;
 uint32_t g_panel_height = 0;
 uint32_t g_panel_ppi = 0;
 int g_touch_rotate = 0;
+bool g_enable_battery = false;
 
 namespace {
 std::atomic<bool>* g_panel_on;
@@ -906,6 +907,90 @@ void size_disk() {
   }
 }
 
+void add_battery() {
+  if (!g_enable_battery || g_battery >= 0) return;
+  int parent = -1;
+  uint64_t top = 0;
+  for (size_t i = 0; i < g_nodes.size(); ++i) {
+    if (conforms(g_nodes[i], "IOPMPowerSource")) {
+      g_battery = static_cast<int>(i);
+      return;
+    }
+    if (parent < 0 && g_nodes[i].cls == "IOResources") parent = static_cast<int>(i);
+    if (g_nodes[i].id > top) top = g_nodes[i].id;
+  }
+  if (parent < 0) return;
+  auto str = [](const char* s) {
+    Value v;
+    v.t = Value::kString;
+    v.s = s;
+    return v;
+  };
+  auto flag = [](bool b) {
+    Value v;
+    v.t = Value::kBool;
+    v.b = b;
+    return v;
+  };
+  auto num = [](uint64_t n) {
+    Value v;
+    v.t = Value::kNumber;
+    v.num = n;
+    v.bits = 64;
+    return v;
+  };
+  Value bdata;
+  bdata.t = Value::kDict;
+  bdata.dict = {
+      {"DesignCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"FullAvailableCapacity", num(5000)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"StateOfCharge", num(0)},
+      {"Voltage", num(0)},
+      {"CycleCount", num(0)},
+  };
+  Node n;
+  n.name = n.cls = "AppleSmartBattery";
+  n.chain = {"AppleSmartBattery", "IOPMPowerSource", "IOService", "IORegistryEntry", "OSObject"};
+  n.id = top + 1;
+  n.planes = 1;
+  n.props.t = Value::kDict;
+  n.props.dict = {
+      {"IOClass", str("AppleSmartBattery")},
+      {"IOProviderClass", str("IOResources")},
+      {"IOUserClientClass", str("AppleSmartBatteryManagerUserClient")},
+      {"BatteryInstalled", flag(false)},
+      {"ExternalConnected", flag(false)},
+      {"AppleRawExternalConnected", flag(false)},
+      {"ExternalChargeCapable", flag(false)},
+      {"IsCharging", flag(false)},
+      {"FullyCharged", flag(false)},
+      {"AtCriticalLevel", flag(false)},
+      {"CurrentCapacity", num(0)},
+      {"MaxCapacity", num(100)},
+      {"AppleRawCurrentCapacity", num(0)},
+      {"AppleRawMaxCapacity", num(5000)},
+      {"NominalChargeCapacity", num(5000)},
+      {"DesignCapacity", num(5000)},
+      {"Voltage", num(0)},
+      {"Amperage", num(0)},
+      {"InstantAmperage", num(0)},
+      {"Temperature", num(0)},
+      {"CycleCount", num(0)},
+      {"DesignCycleCount9C", num(1000)},
+      {"PermanentFailureStatus", num(0)},
+      {"BatteryHealth", str("Good")},
+      {"BatteryData", std::move(bdata)},
+      {"Serial", str("TUXBATTERY001")},
+  };
+  n.parent = parent;
+  g_battery = static_cast<int>(g_nodes.size());
+  g_nodes[parent].children.push_back(g_battery);
+  g_nodes.push_back(std::move(n));
+}
+
 void load() {
   if (g_loaded.load(std::memory_order_acquire)) return;
   Hold hold(g_load_lock);
@@ -945,6 +1030,7 @@ void load() {
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
+  add_battery();
   add_network_stack();
   add_smc();
   add_haptics();
@@ -997,6 +1083,40 @@ void read_battery(Value& props) {
   number("InstantAmperage", r.current);
   number("Temperature", static_cast<int64_t>(r.temperature) * 10);  // 0.01 degrees Celsius
   if (r.cycles >= 0) number("CycleCount", r.cycles);
+  auto upsert_num = [](Value& dict, const char* key, uint64_t val) {
+    for (auto& kv : dict.dict) {
+      if (kv.first == key) {
+        kv.second.t = Value::kNumber;
+        kv.second.num = val;
+        kv.second.bits = 64;
+        return;
+      }
+    }
+    Value v;
+    v.t = Value::kNumber;
+    v.num = val;
+    v.bits = 64;
+    dict.dict.emplace_back(key, std::move(v));
+  };
+  auto upsert_str = [](Value& dict, const char* key, const char* val) {
+    for (auto& kv : dict.dict) {
+      if (kv.first == key) {
+        kv.second.t = Value::kString;
+        kv.second.s = val;
+        return;
+      }
+    }
+    Value v;
+    v.t = Value::kString;
+    v.s = val;
+    dict.dict.emplace_back(key, std::move(v));
+  };
+  // Ensure macOS Battery Settings never reports "Service Recommended" due to
+  // missing DesignCycleCount9C / PermanentFailureStatus / BatteryHealth keys.
+  upsert_num(props, "MaxCapacity", 100);
+  upsert_num(props, "DesignCycleCount9C", 1000);
+  upsert_num(props, "PermanentFailureStatus", 0);
+  upsert_str(props, "BatteryHealth", "Good");
   // The gauge's own readings, which the battery's readers (powerlog's battery table among
   // them) take from BatteryData, not from the keys above.
   for (const char* key : {"DesignCapacity", "NominalChargeCapacity", "FullAvailableCapacity", "AppleRawMaxCapacity"})

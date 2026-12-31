@@ -17,6 +17,7 @@ extern uint32_t g_panel_width;
 extern uint32_t g_panel_height;
 extern uint32_t g_panel_ppi;
 extern int g_touch_rotate;  // degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas
+extern bool g_enable_battery;  // expose AppleSmartBattery on macOS when --battery-socket is set
 
 // Answers an IOKit MIG request (ids 2800..2899) sent to the main port or to an IOKit
 // object. Returns false if the routine is not one handled here.

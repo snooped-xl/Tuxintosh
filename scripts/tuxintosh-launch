@@ -913,6 +913,25 @@ def run_desktop(args, monitor, lock, previous):
             # saved root. First-run app setup can still choose a location.
             cmd.extend(["--root", DEFAULT_ROOT, "--kernel", kernel])
         player = HERE / "bin/tuxintosh-audio"
+        battery_proc = None
+        battery_dir = None
+        battery_helper = PROJECT / "scripts/host-battery.py"
+        if battery_helper.is_file() and host is not None:
+            try:
+                bat_mod = runpy.run_path(str(battery_helper))
+                if bat_mod["has_system_battery"]():
+                    base = os.environ.get("XDG_RUNTIME_DIR")
+                    if not base or not os.path.isabs(base) or len(os.fsencode(base)) > 65:
+                        base = "/tmp"
+                    battery_dir = tempfile.TemporaryDirectory(prefix="tuxintosh-bat-", dir=base)
+                    bat_sock = os.path.join(battery_dir.name, "battery")
+                    cmd.extend(["--kernel-arg=--battery-socket", "--kernel-arg=" + bat_sock])
+                    battery_proc = subprocess.Popen(
+                        ["/usr/bin/python3", "-I", str(battery_helper), bat_sock,
+                         "--watch-pid", str(os.getpid())],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            except OSError as exc:
+                note(f"Battery telemetry unavailable: {exc}")
         if player.is_file() and host is not None:
             try:
                 # Both ends share a fresh private directory, never a network port.
@@ -1054,6 +1073,9 @@ def run_desktop(args, monitor, lock, previous):
         stop(mic)
         stop(radio)
         stop(disks)
+        stop(battery_proc)
+        if battery_dir is not None:
+            battery_dir.cleanup()
         if speaker_dir is not None:
             speaker_dir.cleanup()
         resources.close()

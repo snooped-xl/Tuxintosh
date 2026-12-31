@@ -13,6 +13,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 HERE = Path(__file__).resolve().parent
@@ -20,7 +21,8 @@ HOME = Path.home()
 PY = '/usr/bin/python3'
 STATE = HOME / '.local/state/tuxintosh-session'
 READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIGNATURE', 'XDG_CURRENT_DESKTOP', 'HYPRLAND_CMD')
-EVENTS = ('session', 'emergency', 'ready', 'outputs')
+EVENTS = ('session', 'emergency', 'ready', 'outputs',
+          'mic-mute', 'touchpad-toggle', 'touchpad-off', 'touchpad-on')
 STABLE = 120
 
 
@@ -530,8 +532,33 @@ def main():
                         layout.env = guest
                         mgr = Controller(guest, layout)
                         record('Compositor ready')
+                        dev_mod = HERE / 'device_state.py'
+                        if dev_mod.is_file():
+                            dev_api = runpy.run_path(str(dev_mod))
+                            threading.Thread(
+                                target=dev_api['restore_state'],
+                                args=(STATE / 'device-state.json', guest),
+                                daemon=True,
+                            ).start()
                     elif mgr and k == 'outputs':
                         layout.restore()
+                    elif mgr and k in ('mic-mute', 'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
+                        dev_mod = HERE / 'device_state.py'
+                        if dev_mod.is_file():
+                            dev_api = runpy.run_path(str(dev_mod))
+                            sp = STATE / 'device-state.json'
+                            if k == 'mic-mute':
+                                muted = dev_api['toggle_mic_mute'](sp, mgr.env)
+                                record('Mic ' + ('muted' if muted else 'unmuted'))
+                            elif k == 'touchpad-toggle':
+                                off = dev_api['toggle_touchpad'](sp, mgr.env)
+                                record('Touchpad ' + ('disabled' if off else 'enabled'))
+                            elif k == 'touchpad-off':
+                                dev_api['set_touchpad_disabled'](True, sp, mgr.env)
+                                record('Touchpad disabled')
+                            elif k == 'touchpad-on':
+                                dev_api['set_touchpad_disabled'](False, sp, mgr.env)
+                                record('Touchpad enabled')
                     elif mgr and k:
                         mgr.on_command(k)
                     if mgr:

@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Display policy for the private login. Only the guest clock is synthesized."""
 import configparser
+import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,116 @@ class Screen(NamedTuple):
     # The compositor starts at the preferred resolution. Only use a faster
     # advertised timing at exactly that size. Never interpolate a modeline.
     mode: str = "preferred"
+    vrr: bool = False
+
+
+class _DrmObjProps(ctypes.Structure):
+    _fields_ = [
+        ("count_props", ctypes.c_uint32),
+        ("props", ctypes.POINTER(ctypes.c_uint32)),
+        ("prop_values", ctypes.POINTER(ctypes.c_uint64)),
+    ]
+
+
+class _DrmPropRes(ctypes.Structure):
+    _fields_ = [
+        ("prop_id", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("name", ctypes.c_char * 32),
+        ("count_values", ctypes.c_int),
+        ("values", ctypes.POINTER(ctypes.c_uint64)),
+        ("count_enums", ctypes.c_int),
+        ("enums", ctypes.c_void_p),
+        ("count_blobs", ctypes.c_int),
+        ("blob_ids", ctypes.POINTER(ctypes.c_uint32)),
+    ]
+
+
+_DRM_MODE_OBJECT_CONNECTOR = 0xC0C0C0C0
+
+
+def _drm_connector_prop_vrr(card, connector_id):
+    """Query the DRM KMS 'vrr_capable' connector property via libdrm."""
+    try:
+        libdrm = ctypes.CDLL("libdrm.so.2")
+        libdrm.drmModeObjectGetProperties.restype = ctypes.POINTER(_DrmObjProps)
+        libdrm.drmModeObjectGetProperties.argtypes = [
+            ctypes.c_int, ctypes.c_uint32, ctypes.c_uint32,
+        ]
+        libdrm.drmModeGetProperty.restype = ctypes.POINTER(_DrmPropRes)
+        libdrm.drmModeGetProperty.argtypes = [ctypes.c_int, ctypes.c_uint32]
+    except OSError:
+        return False
+    try:
+        fd = os.open(f"/dev/dri/{card}", os.O_RDONLY | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        props = libdrm.drmModeObjectGetProperties(
+            fd, connector_id, _DRM_MODE_OBJECT_CONNECTOR
+        )
+        if not props:
+            return False
+        try:
+            for i in range(props.contents.count_props):
+                prop = libdrm.drmModeGetProperty(fd, props.contents.props[i])
+                if not prop:
+                    continue
+                try:
+                    if prop.contents.name == b"vrr_capable":
+                        return bool(props.contents.prop_values[i])
+                finally:
+                    libdrm.drmModeFreeProperty(prop)
+        finally:
+            libdrm.drmModeFreeObjectProperties(props)
+    finally:
+        os.close(fd)
+    return False
+
+
+def drm_vrr_capable(name, drm=Path("/sys/class/drm")):
+    """Check whether Linux DRM reports VRR capability for a connector."""
+    if not valid_name(name):
+        return False
+    alt = name.replace("HDMI-", "HDMI-A-", 1) if re.fullmatch(r"HDMI-[0-9]+", name) else name
+    try:
+        for entry in Path(drm).iterdir():
+            match = re.fullmatch(r"(card[0-9]+)-(.+)", entry.name)
+            if not match or match[2] not in (name, alt):
+                continue
+            try:
+                if (entry / "status").read_text().strip() != "connected":
+                    continue
+            except OSError:
+                continue
+            try:
+                if (entry / "vrr_capable").read_text().strip() == "1":
+                    return True
+            except OSError:
+                pass
+            try:
+                conn_id = int((entry / "connector_id").read_text().strip())
+            except (OSError, ValueError):
+                continue
+            if _drm_connector_prop_vrr(match[1], conn_id):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def vrr_paced_rate(hz, vrr_active):
+    """Keep VRR frames cleanly inside the display ceiling (~0.25 ms headroom).
+
+    Fixed-refresh panels retain their exact native rate. On active VRR
+    displays, subtracting ceil(hz^2 / 4500) (minimum 2 Hz) maintains a
+    constant ~0.24-0.29 ms margin across 120..300 Hz so scheduling jitter
+    never collides with the VRR ceiling and triggers VSync backpressure.
+    """
+    if not vrr_active or hz < 60:
+        return hz
+    margin = max(2, math.ceil((hz * hz) / 4500.0))
+    return max(48, hz - margin)
 
 
 def native_mode(row, width, height):
@@ -62,7 +174,8 @@ def screen(row):
     if type(rate) not in (int, float) or not 10 <= rate <= 1000:
         return None
     hz = min(round(rate), 300)
-    return Screen(row["name"], w, h, hz, x, y, native_mode(row, w, h))
+    vrr = row.get("vrr") is True
+    return Screen(row["name"], w, h, hz, x, y, native_mode(row, w, h), vrr)
 
 
 def select_outputs(rows, primary=None, secondary=None, single=False):
@@ -93,8 +206,11 @@ def arguments(screens):
     if not screens:
         return ["--size", "1920x1080", "--rate", "60"]
     first = screens[0]
+    rate = min(s.hz for s in screens)
+    if all(s.vrr for s in screens) and os.environ.get("TUX_VRR_PACING", "1") != "0":
+        rate = vrr_paced_rate(rate, True)
     args = ["--primary", first.name, "--size", f"{first.width}x{first.height}",
-            "--rate", str(min(s.hz for s in screens))]
+            "--rate", str(rate)]
     if len(screens) == 2:
         args.extend(["--secondary", screens[1].name])
     return args
@@ -135,6 +251,9 @@ def mouse_rules(path):
 
 def render(screens, mouse=""):
     text = (HERE / "desktop.lua").read_text() + mouse
+    if any(output.vrr for output in screens):
+        # Enable global VRR across all windows on VRR-capable displays.
+        text += "hl.config({misc={vrr=1}})\n"
     for index, output in enumerate(screens):
         if not valid_name(output.name):
             raise ValueError("Invalid connector name")
@@ -142,8 +261,9 @@ def render(screens, mouse=""):
         if mode != "preferred" and not re.fullmatch(
                 rf"{output.width}x{output.height}@[0-9]{{1,4}}(?:\.[0-9]{{1,6}})?", mode):
             raise ValueError("Invalid monitor mode")
+        vrr_opt = ", vrr=1" if output.vrr else ""
         text += (f'hl.monitor({{output="{output.name}", mode="{mode}", '
-                 f'position="{index * output.width}x0", scale=1}})\n')
+                 f'position="{index * output.width}x0", scale=1{vrr_opt}}})\n')
         if index == 0:
             text += f'hl.config({{cursor={{default_monitor="{output.name}"}}}})\n'
         # Keep previous releases on the same monitors during recovery.
@@ -190,7 +310,15 @@ class Layout:
             rows = json.loads(self.ctl("-j", "monitors") or "[]")
         except (ValueError, RecursionError):
             return []
-        return rows if isinstance(rows, list) else []
+        if not isinstance(rows, list):
+            return []
+        if self.env:
+            for row in rows:
+                if isinstance(row, dict) and row.get("vrr") is not True:
+                    name = row.get("name")
+                    if valid_name(name) and drm_vrr_capable(name):
+                        row["vrr"] = True
+        return rows
 
     def _default_layout(self):
         self.write(())

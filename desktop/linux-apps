@@ -1577,6 +1577,9 @@ def sync_root(root, package):
     changed = 0
     created = 0
     icon_rendered = 0
+    # Render missing icons in parallel across CPU cores to keep app sync snappy.
+    to_render = {}
+    prepared = []
     for desktop_id in sorted(entries):
         item = entries[desktop_id]
         client_id = ids[desktop_id]
@@ -1586,13 +1589,28 @@ def sync_root(root, package):
         marker = snapshot[0].get(bundle_dir.name)
         current = bundle_is_current(bundle_dir, item, client_id, surface_bytes, marker)
         saved = existing_icon(icon, item, bundle_dir, old_entry) if marker else None
+        prepared.append((desktop_id, item, client_id, bundle_dir, current, saved))
+        if not saved:
+            to_render[desktop_id] = (item["icon"], item["name"])
+    rendered_icons = {}
+    if len(to_render) > 1:
+        from concurrent.futures import ThreadPoolExecutor
+        workers = min(4, len(to_render), os.cpu_count() or 2)
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {did: pool.submit(render_icns, icon, ic, nm) for did, (ic, nm) in to_render.items()}
+            for did, fut in futs.items():
+                rendered_icons[did] = fut.result()
+    elif len(to_render) == 1:
+        did, (ic, nm) = next(iter(to_render.items()))
+        rendered_icons[did] = render_icns(icon, ic, nm)
+    for desktop_id, item, client_id, bundle_dir, current, saved in prepared:
         icon_bytes = None
         if saved:
             icon_source, stamp = saved
         else:
             icon_source = str(icon.find(item["icon"]) or "")
             stamp = icon_stamp(icon_source)
-            icon_bytes = render_icns(icon, item["icon"], item["name"])
+            icon_bytes = rendered_icons[desktop_id]
             icon_rendered += 1
         if not current or not saved:
             existed = bundle_dir.exists()

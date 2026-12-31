@@ -11,7 +11,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "session"
-MODULES = ("session.py", "displays.py", "guard.py", "recovery.py", "status.py", "desktop.lua")
+MODULES = ("session.py", "displays.py", "device_state.py", "guard.py", "recovery.py", "status.py", "desktop.lua")
 FILES = {*MODULES, "login.json", "logo.png"}
 FORMAT = "tuxintosh-login-1"
 
