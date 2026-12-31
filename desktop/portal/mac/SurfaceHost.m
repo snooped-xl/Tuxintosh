@@ -145,29 +145,6 @@ static BOOL postRequest(const char *kind) {
 }
 static id<MTLDevice> gpu;
 static id<MTLCommandQueue> queue;
-
-// The guest driver may rely on a waiter to pump completion. Keep one waiter
-// for the shared Metal queue, in commit order, away from AppKit and input.
-static double displayRefreshRate(void) {
-    CGDisplayModeRef mode=CGDisplayCopyDisplayMode(CGMainDisplayID());
-    double hz=mode ? CGDisplayModeGetRefreshRate(mode) : 0;
-    if(mode)CGDisplayModeRelease(mode);
-    if(!isfinite(hz) || hz<30 || hz>300)hz=72;
-    return hz;
-}
-static void waitForFrame(id<MTLCommandBuffer> cmd,dispatch_block_t completed) {
-    static dispatch_queue_t waits;
-    static dispatch_once_t once;
-    dispatch_once(&once,^{
-        waits=dispatch_queue_create("org.tuxintosh.portal.frame-waits",DISPATCH_QUEUE_SERIAL);
-    });
-    dispatch_async(waits,^{
-        @autoreleasepool {
-            [cmd waitUntilCompleted];
-            dispatch_async(dispatch_get_main_queue(),completed);
-        }
-    });
-}
 #include "draw.inc"
 #include "WindowState.h"
 #include "CursorState.h"
@@ -356,7 +333,6 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic) unsigned key, session;
 @property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
-@property(nonatomic) double pendingSince, drawableBackoff;
 @property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed;
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic) BOOL metadataPresented;
@@ -487,7 +463,16 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return [self bufferPoint:e.locationInWindow];
 }
 - (void)button:(NSEvent *)e down:(int)d {
-    if(d)[self syncModifiers:e.modifierFlags edge:0];
+    if(d){
+        if(!_popup && !_subsurface && _shell && (!NSApp.isActive || !_shell.isKeyWindow)){
+            [NSApp activateIgnoringOtherApps:YES];
+            [_shell makeKeyAndOrderFront:nil];
+            input(_key,"focus 1");
+    activeCopySurface=_key;
+    ensureClipOutReader();
+        }
+        [self syncModifiers:e.modifierFlags edge:0];
+    }
     NSPoint p=[self point:e]; input(_key,"button %d %d %d %d",272+(int)MIN(4,e.buttonNumber),d,(int)p.x,(int)p.y);
 }
 - (void)mouseDown:(NSEvent *)e {
@@ -538,8 +523,6 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;input(_key,"focus 1");
-    activeCopySurface=_key;
-    ensureClipOutReader();
     // A picker or Cmd-Tab can return keyboard focus to a stationary pointer.
     // The seat cleared the old pointer focus on resign. Restore the actual
     // hit view without moving the system cursor or activating another window.
@@ -555,7 +538,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)windowDidResignKey:(NSNotification *)n {
     resignCopy(_key);
-    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;input(_key,"focus 0");
+    (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;hasLastMove=NO;input(_key,"focus 0");
 }
 - (void)publishMode:(const char *)kind value:(BOOL)value {
     if(mode.revision)input(_key,"%s %d %d",kind,!!value,mode.revision);
@@ -688,6 +671,8 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     metal=[CAMetalLayer layer];metal.device=gpu;metal.pixelFormat=MTLPixelFormatBGRA8Unorm;
     metal.framebufferOnly=NO;metal.opaque=NO;metal.contentsScale=1;metal.drawableSize=size;
     metal.displaySyncEnabled=NO;metal.maximumDrawableCount=3;
+    if([metal respondsToSelector:@selector(setAllowsNextDrawableTimeout:)])
+        metal.allowsNextDrawableTimeout=NO;
     self.layer=metal;self.wantsLayer=YES;
     if(_subsurface){self.autoresizingMask=NSViewMinYMargin;return;}
     NSRect f=NSMakeRect(0,0,size.width,size.height);
@@ -850,61 +835,19 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     if(!token && pixels.length!=(staged?row*h:4UL*w*h))return nil;
     if(staged && staging.length<row*h)return nil;
     extent=size;
-    if(!CGSizeEqualToSize(metal.drawableSize,size))metal.drawableSize=size;
-    if(!token && !staged) {
-        if(!staging || staging.length<row*h)staging=[gpu newBufferWithLength:row*h options:MTLResourceStorageModeShared];
-        void *dst=staging.contents;
-        const void *src=pixels.bytes;
-        if(!dst || !src)return nil;
-        if(row==4*w)memcpy(dst,src,row*h);
-        else for(NSUInteger y=0;y<h;y++)memcpy((char*)dst+y*row,(const char*)src+y*4*w,4*w);
-    }
-    if(_drawableBackoff>0 && CACurrentMediaTime()<_drawableBackoff)return nil;
-    id<CAMetalDrawable> drawable=[metal nextDrawable];
-    id<MTLTexture> target=drawable.texture;
-    if(!target||target.width!=w||target.height!=h){
-        // Back off briefly when WindowServer withholds drawables (background/occluded
-        // window) so nextDrawable cannot trap the AppKit main loop in 1-second stalls.
-        _drawableBackoff=CACurrentMediaTime()+0.05;
-        if(!frames)fprintf(stderr,"missing or mismatched drawable\n");
-        return nil;
-    }
-    _drawableBackoff=0;
-    // An exact BGRA upload or uncropped GPU frame can land in the drawable
-    // directly via blit when alpha does not need forcing. Cropped and
-    // alpha-corrected surfaces still use the full texture render pass.
-    BOOL full=(crop.size.width<=0 || crop.size.height<=0 ||
-              NSEqualRects(crop,NSMakeRect(0,0,w,h)));
-    BOOL directBlit=(token!=0 && full && (!forceOpaque || metal.opaque));
-    BOOL sample=pipeline && !directBlit && (token || forceOpaque || !full);
-    if((sample||token) && (source.width!=w || source.height!=h)) {
-        MTLTextureDescriptor *desc=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:w height:h mipmapped:NO];
-        // On unified-memory GPUs (AMD/Intel iGPUs), single-mip Managed
-        // textures can alias CPU memory directly and bypass vkCmdCopyBufferToImage
-        // interception in libportal_layer.so. Two mip levels force a device-local
-        // image with explicit staging blit so DMA-BUF import always triggers.
-        desc.mipmapLevelCount=(token && gpu.hasUnifiedMemory) ? 2 : 1;
-        desc.storageMode=MTLStorageModeManaged;desc.usage=MTLTextureUsageShaderRead;
-        source=[gpu newTextureWithDescriptor:desc];
-    }
-    if(sample && !source)return nil;
-    id<MTLCommandBuffer> cmd=[queue commandBuffer];
-    if(!cmd)return nil;
-    if(token) {
-        if(!source)return nil;
-        uint32_t pid=portalID,x=(uint32_t)w,y=(uint32_t)h;
-        // The private GPU service replaces this control message with a copy
-        // from a shared GPU allocation. No Linux frame pixels pass through AppKit.
-        uint32_t msg[16]={0x50464b41,0x324c5452,0x524b524d,2,pid,token,x,y,~pid,~token,~x,~y,
-                   0xbfb32ca1,0x90d91277,_session,_key};
-        [source replaceRegion:MTLRegionMake2D(0,0,16,1) mipmapLevel:0 withBytes:msg bytesPerRow:sizeof msg];
-        if(frames<3)fprintf(stderr,"gpu texture app=%u seq=%u\n",pid,token);
-        if(!sample) {
-            id<MTLBlitCommandEncoder> blit=[cmd blitCommandEncoder];
-            [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
-                       sourceSize:MTLSizeMake(w,h,1) toTexture:target destinationSlice:0
-                 destinationLevel:0 destinationOrigin:MTLOriginMake(0,0,0)];
-            [blit endEncoding];
+    BOOL schedule=NO;
+    @synchronized(self) {
+        if(invalidated)return NO;
+        if(token && (!portalID || w<16 || token==failedToken))return NO;
+        pendingPixels=pixels;
+        pendingSize=size;
+        pendingToken=token;
+        pendingCrop=crop;
+        pendingForceOpaque=forceOpaque;
+        hasPending=YES;
+        if(!renderScheduled){
+            renderScheduled=YES;
+            schedule=YES;
         }
     } else {
     id<MTLBlitCommandEncoder> enc=[cmd blitCommandEncoder];
@@ -1094,6 +1037,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     return candidate;
 }
 - (void)scan:(NSTimer *)sender {
+    double monoNow=CACurrentMediaTime();
     unsigned focusedKey=0;
     if(NSApp.active){
         for(Surface *v in windows.allValues)
@@ -1175,19 +1119,6 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 [view apply:d parent:parent];view.lastMetadata=json;view.metadataPresented=(seq==view.sequence);
             }
             if(seq<=view.sequence)continue;
-            // Process window state even under GPU pressure, but leave newer
-            // pixels with the producer until our staging resources are free.
-            view.newest=seq;
-            if(view.pending){
-                // Watchdog: if a background/occluded Metal command buffer stalls >3s,
-                // release the wedge and ask the compositor for a fresh token.
-                if(view.pendingSince>0 && CACurrentMediaTime()-view.pendingSince>3.0){
-                    uint32_t stuck=(uint32_t)view.pending;
-                    view.pending=0;view.pendingSince=0;
-                    if([d[@"transport"] isEqual:@"dma"])
-                        input(view.key,"refresh %u %u",stuck>>16,stuck&65535);
-                }else continue;
-            }
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
@@ -1206,24 +1137,10 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
                 [view apply:d parent:parent];view.lastMetadata=json;
                 mapped=YES;emptySince=0;
             }
-            uint32_t token=dma?(uint32_t)seq:0;
-            id<MTLCommandBuffer> cmd=[view submit:pixels size:size dmaSequence:token];
-            if(!cmd){retry=YES;continue;}
-            view.pending=view.newest=seq;
-            view.pendingSince=CACurrentMediaTime();
-            waitForFrame(cmd,^{
-                // A relaunch can reuse an ID before an old command finishes.
-                if(self->windows[identifier]!=view || self->failed || self->linuxExited)return;
-                if(view.pending!=seq)return;
-                view.pending=0;view.pendingSince=0;
-                BOOL ok=[view finish:cmd token:token];
-                if(ok)view.sequence=seq;
-                view.metadataPresented=ok && view.newest==seq;
-                if(!view.metadataPresented)self->retry=YES;
-                // Consume only the latest replacement. A failed frame with
-                // no successor uses the normal timer/refresh recovery path.
-                if(view.newest>seq)[self tick:nil];
-            });
+            if([view present:pixels size:size dmaSequence:dma?(uint32_t)seq:0]){
+                view.sequence=seq;
+                view.metadataPresented=YES;
+            }else retry=YES;
         }
         for(NSNumber *k in gone) {
             // Confirm the metadata file is actually absent (ENOENT) before
@@ -1403,6 +1320,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     txAppStopPlayback();
     [self releasePointer];
     (void)note;endCopy();stopClipOutReader();[timer invalidate];[self stopWatching];
+    for(Surface *v in windows.allValues)[v invalidate];
     if(!linuxExited){
         for(Surface *v in windows.allValues)if(!v.subsurface)input(v.key,"close");
         postRequest("stop");

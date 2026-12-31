@@ -362,27 +362,32 @@ func TestSeedStillWallpaper(t *testing.T) {
 	}
 }
 
-// The plug-in of missing hardware leaves the folder that coreaudiod loads, the others stay,
-// and a second run changes nothing.
+// The plug-ins of missing hardware leave the folders that coreaudiod and UserEventAgent load,
+// the others stay, and a second run changes nothing.
 func TestDisableMissingIntelHardware(t *testing.T) {
-	root := t.TempDir()
-	for _, name := range []string{"BTAudioHALPlugin.driver", "MacAudio.driver"} {
-		if err := os.MkdirAll(filepath.Join(root, intelAudioPlugIns, name, "Contents"), 0o755); err != nil {
-			t.Fatal(err)
+	for _, c := range []struct{ folder, disabled, missing, kept string }{
+		{intelAudioPlugIns, intelAudioPlugInsDisabled, "BTAudioHALPlugin.driver", "MacAudio.driver"},
+		{intelUserEventPlugIns, intelUserEventPlugInsDisabled, "BluetoothUserAgent-Plugin.plugin", "com.apple.netsvcproxy.plugin"},
+	} {
+		root := t.TempDir()
+		for _, name := range []string{c.missing, c.kept} {
+			if err := os.MkdirAll(filepath.Join(root, c.folder, name, "Contents"), 0o755); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	for run := 0; run < 2; run++ {
-		if err := disableMissingIntelHardware(root); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(filepath.Join(root, intelAudioPlugIns, "BTAudioHALPlugin.driver")); err == nil {
-			t.Fatal("the Bluetooth plug-in is still in the folder")
-		}
-		if _, err := os.Stat(filepath.Join(root, intelAudioPlugInsDisabled, "BTAudioHALPlugin.driver", "Contents")); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := os.Stat(filepath.Join(root, intelAudioPlugIns, "MacAudio.driver")); err != nil {
-			t.Fatal(err)
+		for run := 0; run < 2; run++ {
+			if err := disableMissingIntelHardware(root); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, c.folder, c.missing)); err == nil {
+				t.Fatalf("%s is still in the folder", c.missing)
+			}
+			if _, err := os.Stat(filepath.Join(root, c.disabled, c.missing, "Contents")); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, c.folder, c.kept)); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
 }

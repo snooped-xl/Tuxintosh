@@ -111,6 +111,23 @@ If setup finds an earlier installation, it reuses the existing system and lock d
 
 Keep a copy of the prior build and back up the guest before upgrading. Never run two versions against the same guest at once.
 
+To update only the DMG mounter (Tuxintosh Disk Image Opener, `apfelkern-disk` and the login helper that registers the `.dmg` viewer) in an existing macOS installation, close Tuxintosh first and run:
+
+```sh
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+root="$data/Tuxintosh/root"
+if [ ! -d "$root" ] && [ -d "$data/Apfelkern/root" ]; then root="$data/Apfelkern/root"; fi
+./scripts/build-tuxintosh.sh
+build/host/fwprep host-session -root "$root" \
+    -session build/guest-session/tuxintosh-session
+build/host/fwprep host-volumes -root "$root" \
+    -cli guest/disk-opener/build/apfelkern-disk \
+    -opener "guest/disk-opener/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener" \
+    -backup "$root.volumes-backup-$(date +%Y%m%d-%H%M%S)"
+```
+
+`host-volumes` keeps the previous helper binaries in the new backup directory. Reopen Tuxintosh; double-clicking a `.dmg` in Finder then uses the updated opener after the login helper registers it. The full desktop installer (`desktop/guest/install.py --root "$root" --driver "$PWD/build/metal/driver"`) also installs both helpers and the app bundle when `MACSDK` is set.
+
 New Tahoe installs include Apple’s **Apps** icon in the default Dock when available. Upgrades preserve your layout. To add it yourself, press **Shift-Command-G** in Finder, enter `/System/Applications`, then drag **Apps** to the app side of the Dock. You can also [open the Apps view in Spotlight](https://support.apple.com/guide/mac-help/open-apps-in-spotlight-mh35840/mac) with **Command-Space**, then **Command-1**.
 
 ### 3. Add Linux apps, Finder and Spotlight

@@ -34,6 +34,21 @@ desktop/guest/install.py --root "$root" \
 
 The installer derives a job cache from the active guest cache and leaves the firmware backup untouched. It refuses to replace an existing metadata service or unknown files in a target bundle. Updates go through staged copies with rollback on errors. Re-running against an unchanged installation leaves the files in place. If a later firmware preparation regenerates the job cache, repeat registration after preparation.
 
+### Updating the disk image helpers only
+
+Close Tuxintosh first. After `./scripts/build-tuxintosh.sh`, refresh the two helper executables and the login helper that registers the `.dmg` viewer:
+
+```sh
+build/host/fwprep host-session -root "$root" \
+    -session build/guest-session/tuxintosh-session
+build/host/fwprep host-volumes -root "$root" \
+    -cli guest/disk-opener/build/apfelkern-disk \
+    -opener "guest/disk-opener/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener" \
+    -backup "$root.volumes-backup-$(date +%Y%m%d-%H%M%S)"
+```
+
+`host-volumes` needs a new backup directory outside the guest root. Alternatively, when the desktop components are built with `MACSDK`, `desktop/guest/install.py --root "$root" --driver "$PWD/build/metal/driver"` updates both helpers together with `Info.plist` and the other guest components.
+
 The Linux application manager generates the login script that registers the Finder components and starts TuxIndex. This installer does not manage login preferences or Finder favorites. To pin Linux, open `/Volumes` in Finder and drag Linux to Favorites.
 
 ## Real-time H.264

@@ -2767,7 +2767,7 @@ class Manager:
                 [str(PORTAL / "linux-portal-broker")], stdin=subprocess.DEVNULL,
                 stdout=broker_log, stderr=subprocess.STDOUT, env=comp_env,
                 cwd=str(self.package), start_new_session=True, close_fds=True,
-                preexec_fn=_priority_preexec(-4, 1))
+                preexec_fn=_portal_nice)
         except OSError as exc:
             broker_log.close(); display_log.close()
             self._fail(inst, f"Could not start the GPU portal service: {exc}")
@@ -2806,7 +2806,7 @@ class Manager:
                 stdout=display_log, stderr=subprocess.STDOUT, env=display_env,
                 pass_fds=(pacing.fileno(),) if pacing else (),
                 cwd=str(self.package), start_new_session=True, close_fds=True,
-                preexec_fn=_priority_preexec(-4, 1))
+                preexec_fn=_portal_nice)
         except OSError as exc:
             display_log.close()
             self._fail(inst, f"Could not start the Wayland display: {exc}")

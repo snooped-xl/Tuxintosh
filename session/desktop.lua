@@ -8,7 +8,7 @@ hl.config({
     input={follow_mouse=0, accel_profile="flat"},
     misc={disable_autoreload=true, disable_hyprland_logo=true, disable_splash_rendering=true,
           background_color="rgb(0e1219)", enable_anr_dialog=false,
-          exit_window_retains_fullscreen=true},
+          exit_window_retains_fullscreen=true, vrr=1},
     render={direct_scanout=1},
     ecosystem={no_update_news=true, no_donation_nag=true},
     cursor={sync_gsettings_theme=false}

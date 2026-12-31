@@ -45,13 +45,14 @@ class PanelEgl(unittest.TestCase):
                 self.assertEqual(command[0], launch["APP"])
                 self.assertEqual("--kernel-arg=--early-readback" in command, mode == "high-refresh")
                 self.assertEqual("--kernel-arg=--prepare-scanout" in command,
-                                 mode in ("accelerated", "below-threshold", "opt-out"))
+                                 mode in ("accelerated", "below-threshold", "opt-out", "apps-only"))
                 env = window.call_args.kwargs["env"]
                 self.assertNotIn("TUX_PANEL_TIMING_SOCKET", env)
                 for key, value in (("TUX_PANEL_SHARED", "1"), ("TUX_PANEL_PAIR", "1"), ("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
                                    ("TUX_PANEL_GPU", "1"), ("TUX_PANEL_FLUSH", "1"),
                                    ("QT_XCB_GL_INTEGRATION", "xcb_glx")):
-                    self.assertEqual(env.get(key), value if running else None)
+                    enabled = running
+                    self.assertEqual(env.get(key), value if enabled else None)
 
     def test_application_and_login_default_to_glx_even_if_egl_probe_would_pass(self):
         for platform in ("xcb", "xcb;wayland"):

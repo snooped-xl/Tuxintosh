@@ -909,6 +909,36 @@ func macJobProgram(job map[string]any) string {
 	return ""
 }
 
+// Launch events that an on-demand agent needs before it accepts a connection.
+// networkserviceproxy exchanges a message and its saved file handles with the
+// netsvcproxy plugin of UserEventAgent through these streams, and resumes its
+// listeners afterwards. Without them it runs and never checks in, and a client's
+// synchronous request (Safari's Private Access Token check) waits forever.
+var macAgentHandshakeEvents = map[string][]string{
+	"com.apple.networkserviceproxy": {
+		"com.apple.networkserviceproxy",
+		"com.apple.networkserviceproxy.file-descriptor-maintainer",
+	},
+}
+
+// stripMacAgentTriggers leaves an agent to start on demand through its MachServices.
+func stripMacAgentTriggers(job map[string]any) {
+	label, _ := job["Label"].(string)
+	events, _ := job["LaunchEvents"].(map[string]any)
+	for _, key := range []string{"RunAtLoad", "KeepAlive", "LaunchEvents", "StartInterval", "StartCalendarInterval"} {
+		delete(job, key)
+	}
+	kept := map[string]any{}
+	for _, stream := range macAgentHandshakeEvents[label] {
+		if event, ok := events[stream]; ok {
+			kept[stream] = event
+		}
+	}
+	if len(kept) != 0 {
+		job["LaunchEvents"] = kept
+	}
+}
+
 // pruneMacLaunchd trims hardware- and cloud-only Apple daemons from the offline system
 // image's launchd cache and LaunchDaemons/LaunchAgents directories so boot stays responsive.
 // It never adds any iDroid jobs under /System (the desktop helper lives strictly on the
@@ -974,11 +1004,7 @@ func pruneMacLaunchd(root string) error {
 				if macCoreAgents[label] || macCoreAgents[baseLabel] {
 					continue
 				}
-				delete(job, "RunAtLoad")
-				delete(job, "KeepAlive")
-				delete(job, "LaunchEvents")
-				delete(job, "StartInterval")
-				delete(job, "StartCalendarInterval")
+				stripMacAgentTriggers(job)
 				continue
 			}
 			if macCoreDaemons[label] {
@@ -1114,11 +1140,7 @@ func pruneMacLaunchd(root string) error {
 				}
 				continue
 			}
-			delete(job, "RunAtLoad")
-			delete(job, "KeepAlive")
-			delete(job, "LaunchEvents")
-			delete(job, "StartInterval")
-			delete(job, "StartCalendarInterval")
+			stripMacAgentTriggers(job)
 			outAgent, err := plist.Marshal(job, plist.XMLFormat)
 			if err != nil {
 				continue

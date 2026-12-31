@@ -432,22 +432,29 @@ def process(root,state,tool,box,name,volumes=None,usb=None):
             if volumes is None or not Path('/usr/bin/fusermount3').is_file() or not os.access('/dev/fuse',os.R_OK|os.W_OK):
                 reply=open_image(root,state,tool,image)
             else:
-                volumes.reap()
-                previous=set(volumes.live)
-                mounted=volumes.attach(image)
-                reply='OK\n'+mounted['mount']
-                apps=[p for p in mounted['path'].iterdir()
-                      if p.name.lower().endswith('.app') and not p.is_symlink() and p.is_dir()]
-                if apps and image.startswith('/'+HOME+'/'):
-                    # LaunchServices misidentifies intact bundles on the virtual
-                    # volume. Give Finder the validated, local bundle tree instead.
-                    # Never eject a pre-existing mount or a volume still in use.
-                    if mounted['tag'] not in previous:
-                        with contextlib.suppress(Problem,OSError,subprocess.SubprocessError):
-                            volumes.detach(mounted['dev'])
+                try:
+                    volumes.reap()
+                    previous=set(volumes.live)
+                    mounted=volumes.attach(image)
+                    reply='OK\n'+mounted['mount']
+                    apps=[p for p in mounted['path'].iterdir()
+                          if p.name.lower().endswith('.app') and not p.is_symlink() and p.is_dir()]
+                    if apps and image.startswith('/'+HOME+'/'):
+                        # LaunchServices misidentifies intact bundles on the virtual
+                        # volume. Give Finder the validated, local bundle tree instead.
+                        # Never eject a pre-existing mount or a volume still in use.
+                        if mounted['tag'] not in previous:
+                            with contextlib.suppress(Problem,OSError,subprocess.SubprocessError):
+                                volumes.detach(mounted['dev'])
+                        reply=open_image(root,state,tool,image)
+                    elif any(arm_only(p) for p in apps):
+                        reply+='\nThis image includes an Apple silicon app. Choose an Intel or Universal build on this Mac.'
+                except (Problem,OSError,subprocess.SubprocessError) as exc:
+                    # FUSE volume mounts depend on host permissions and kernel
+                    # support. Keep double-click working through the validated
+                    # read-only extraction path when a volume cannot be attached.
+                    print('Tuxintosh disk image: volume unavailable, extracting:',exc,file=sys.stderr,flush=True)
                     reply=open_image(root,state,tool,image)
-                elif any(arm_only(p) for p in apps):
-                    reply+='\nThis image includes an Apple silicon app. Choose an Intel or Universal build on this Mac.'
         else:reply=open_image(root,state,tool,text)
     except Problem as e: reply='ERR\n'+str(e)
     except Exception as e:

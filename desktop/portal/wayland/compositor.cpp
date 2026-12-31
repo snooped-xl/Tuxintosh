@@ -160,11 +160,12 @@ struct Portal : QObject {
     Presentation presentation;
     QWaylandOutput* output=nullptr;
     QWaylandSeat* seat=nullptr;
-    // Qt 6.4 advertises a v4 seat, so native clients that batch wheel
-    // input until wl_pointer.frame never dispatch even a complete turn.
-    // Offer v5 through the same Qt seat, respecting lower bind versions.
-    // The bundled satellite already translates v4 to v5 and also frames
-    // relative-only motion. Keep that adapter on the original Qt seat.
+    // QtWaylandCompositor (including Qt 6.12) still advertises a v4 wl_seat
+    // and a v1 wl_data_device_manager. Native Chromium/Electron clients batch
+    // wheel input until wl_pointer.frame (v5) and never scroll on v4; modern
+    // Offer v5 wl_seat (except to xwayland-satellite, which translates v4->v5).
+    // DataDeviceBridge supplies a spec-compliant v1-v3 wl_data_device_manager
+    // for clients including GLFW/kitty, Chromium and GTK4.
     wl_global* framedSeat=nullptr;
     static bool isSatellite(const wl_client* client){
         pid_t pid=0;
@@ -671,7 +672,6 @@ struct Portal : QObject {
             connect(&tick,&QTimer::timeout,this,pump);
             tick.start(std::max(1,(1000+hz/2)/hz));
         };
-        presentation.setup(comp.display(),output,static_cast<uint32_t>(period));
         const itimerspec when{{0,period},{0,period}};
         frameClock=timerfd_create(CLOCK_MONOTONIC,TFD_NONBLOCK|TFD_CLOEXEC);
         if(frameClock<0 || timerfd_settime(frameClock,0,&when,nullptr)<0){
@@ -707,9 +707,8 @@ struct Portal : QObject {
         selection.cancel();
         while(!windows.empty())remove(windows.begin()->first);
         wl_display_destroy_clients(comp.display());
-        if(framedSeat || dataDevice.global()){
+        if(framedSeat || dataDevice.global())
             wl_display_set_global_filter(comp.display(),nullptr,nullptr);
-        }
         if(framedSeat)wl_global_destroy(framedSeat);
         xkb_state_unref(state);
     }
@@ -775,10 +774,6 @@ struct Portal : QObject {
             auto& v=windows[sub];
             v.id=sub;v.container=id;v.surface=s;v.prefix="win-"+QByteArray::number(sub);
             v.view=new QWaylandView(nullptr,this);v.view->setOutput(output);v.view->setSurface(s);v.view->setPrimary();
-            if(auto* sp=QWaylandSurfacePrivate::get(s); sp && sp->subsurface){
-                v.position=sp->subsurface->position();
-                v.metadata=true;
-            }
             connect(s,&QWaylandSurface::subsurfacePositionChanged,this,[this,sub](QPoint pos){
                 auto i=windows.find(sub);if(i==windows.end())return;
                 i->second.position=pos;i->second.metadata=true;
@@ -1242,10 +1237,15 @@ struct Portal : QObject {
         if(pointer.captured() && mouse!=w.id &&
            (!windows.count(mouse) || root(mouse)!=root(w.id)))return;
         const bool press=button && n[3];
-        // A second down of a held button indicates a missing release
-        // (menu, external picker or interrupted native drag). Repair the
-        // old grab before routing this event, including across roots.
-        if(press && buttons.count(n[2]))releaseButtons();
+        if(pointer.captured() && mouse!=w.id &&
+           (!windows.count(mouse) || root(mouse)!=root(w.id))){
+            if(!windows.count(mouse) || keyboard!=root(mouse))pointer.focus(0,nullptr,{});
+            else return;
+        }
+        // A second down of a held button or a fresh press during an active drag
+        // indicates a missing release (menu, tab detach, popup or external picker).
+        // Repair the old grab before routing this event so input never freezes.
+        if(press && (buttons.count(n[2]) || dataDevice.active()))releaseButtons();
         if(dataDevice.active() && (!buttons.count(272) || !surfaceId(dataDevice.origin())))releaseButtons();
         if(dataDevice.active()){
             if(x>=0 && y>=0 && x<w.size.width() && y<w.size.height()){

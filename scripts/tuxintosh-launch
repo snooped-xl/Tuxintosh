@@ -6,8 +6,8 @@ import ctypes as c
 import re
 import fcntl
 import os
-import plistlib
 from pathlib import Path
+import plistlib
 import resource
 import secrets
 import shutil
@@ -572,7 +572,7 @@ def use_default_heap(selected):
                      "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
 
 
-def begin_gpu(addr, verbose, selected, portal_dir=None, vram_mb=None, lost=None):
+def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
     env = graphics_environment(os.environ, selected)
@@ -611,8 +611,8 @@ def begin_gpu(addr, verbose, selected, portal_dir=None, vram_mb=None, lost=None)
     # before starting the portal, volumes, audio and network helpers.
     with gpu_page_policy():
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, env=env, cwd=home,
-                                preexec_fn=_priority_preexec(-6, 0))
+                                stderr=subprocess.STDOUT, env=env, cwd=home)
+    set_process_nice(proc.pid, -10)
     ready = threading.Event()
     threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr, lost), daemon=True).start()
     try:
@@ -1215,7 +1215,7 @@ def run_desktop(args, monitor, lock, previous):
             try:
                 if args.diagnostic:
                     note(f"Vulkan selection: {selected}")
-                host = begin_gpu(addr, args.diagnostic, selected, portal_dir, vram_mb=vram_mb, lost=gpu_lost)
+                host = begin_gpu(addr, args.diagnostic, selected, portal_dir, lost=gpu_lost, vram_mb=vram_mb)
                 ensure_applegva_video(DEFAULT_ROOT)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
@@ -1427,7 +1427,8 @@ def run_desktop(args, monitor, lock, previous):
                 configure_panel_gl(env)
         if closing:
             return 1
-        window = subprocess.Popen(cmd, env=env, preexec_fn=_priority_preexec(-6, 0))
+        window = subprocess.Popen(cmd, env=env)
+        set_process_nice(window.pid, -9)
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)
         if closing:

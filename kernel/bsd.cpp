@@ -47,6 +47,7 @@
 #include "filesec.h"
 #include "loader.h"
 #include "log.h"
+#include "netagent_tokens.h"  // Tuxintosh
 #include "intel_activation.h"  // Tuxintosh: private launchd fileport queues.
 #include "memobj.h"
 #include "path.h"
@@ -2001,7 +2002,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0xc0644e03u: {  // CTLIOCGINFO (struct ctl_info: id, name[96])
           if (!a[2] || !vm::range_in_guest(a[2], 100)) return Sys::fail(d::EFAULT_);
           const char* name = gp<char>(a[2]) + 4;
-          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u : 1u;
+          uint32_t id = !strncmp(name, "com.apple.network.statistics", 96) ? 2u :
+                        !strncmp(name, netagent::kControlName, 96) ? netagent::kControlId : 1u;
           memcpy(gp<void>(a[2]), &id, 4);
           return Sys::ok();
         }

@@ -842,6 +842,7 @@ def handle_volume(action):
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@')
             if pct is not None:
+                _persist_device_state('speaker_muted', muted)
                 _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
                      level=pct / 100.0, accent='red' if muted else 'blue', muted=muted)
             return 0
@@ -849,6 +850,7 @@ def handle_volume(action):
             subprocess.run([wpctl, 'set-mute', '@DEFAULT_AUDIO_SOURCE@', 'toggle'],
                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=1.5)
             _, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SOURCE@')
+            _persist_device_state('mic_muted', muted)
             _hud('Microphone', 'Muted' if muted else 'Active', icon='mic',
                  accent='red' if muted else 'green', muted=muted,
                  note='Audio input muted' if muted else 'Audio input live')
@@ -856,6 +858,21 @@ def handle_volume(action):
     except (OSError, subprocess.SubprocessError):
         return 1
     return 64
+
+
+def _device_state():
+    path = HERE / 'device_state.py'
+    return runpy.run_path(str(path)) if path.is_file() else None
+
+
+def _persist_device_state(key, value):
+    api = _device_state()
+    if api is None:
+        return
+    path = STATE / 'device-state.json'
+    state = api['load_state'](path)
+    state[key] = bool(value)
+    api['save_state'](state, path)
 
 
 def handle_touchpad(action):
@@ -881,16 +898,15 @@ def handle_touchpad(action):
             sibling = prefix + '-mouse'
             if sibling in mice and sibling not in targets:
                 targets.append(sibling)
-    state_file = Path(env['XDG_RUNTIME_DIR']) / 'tuxintosh-touchpad.state'
+    api = _device_state()
+    state_file = STATE / 'device-state.json'
+    saved = api['load_state'](state_file).get('touchpad_disabled') if api else None
     if action == 'on':
         enable = True
     elif action == 'off':
         enable = False
     else:
-        cur = '1'
-        with contextlib.suppress(OSError):
-            cur = state_file.read_text().strip() or '1'
-        enable = (cur == '0')
+        enable = bool(saved)
     lua_val = 'true' if enable else 'false'
     ok = False
     for name in targets:
@@ -907,8 +923,10 @@ def handle_touchpad(action):
             pass
     if not ok:
         return 1
-    with contextlib.suppress(OSError):
-        state_file.write_text('1\n' if enable else '0\n')
+    if api:
+        state = api['load_state'](state_file)
+        state['touchpad_disabled'] = not enable
+        api['save_state'](state, state_file)
     _hud('Touchpad', 'Enabled' if enable else 'Disabled', icon='touchpad',
          accent='green' if enable else 'amber', muted=not enable,
          note='Built-in trackpad active' if enable else 'Built-in trackpad locked')

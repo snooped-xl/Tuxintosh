@@ -22,6 +22,7 @@
 #include "bsd_aio.h"
 #include "sysv_sem.h"
 #include "guest_tcp.h"
+#include "netagent_tokens.h"  // Tuxintosh
 #include "socket_owner.h"
 #include "gpu.h"
 #include "window_backdrop.h"
@@ -624,6 +625,7 @@ void init_first(int32_t pid) {
   sysv_sem::init();
   guest_tcp::init();
   socket_owner::init();
+  netagent::init();  // Tuxintosh
   g->next_pid = pid + 1;
   // Tuxintosh: keep detached descendants in the guest's wait hierarchy.
   // Linux otherwise adopts them into a host ancestor outside this table.

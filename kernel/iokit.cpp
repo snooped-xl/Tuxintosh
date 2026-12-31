@@ -1032,7 +1032,7 @@ void load() {
   add_virtual_services();
   for (size_t i = 0; i < g_nodes.size() && g_battery < 0; ++i)
     if (conforms(g_nodes[i], "IOPMPowerSource")) g_battery = static_cast<int>(i);
-  add_battery();
+  if (g_battery < 0 && g_enable_battery && identity::mac()) add_battery();
   add_network_stack();
   add_smc();
   add_haptics();

@@ -567,31 +567,46 @@ static void start_linux_apps(void) {
   _exit(127);
 }
 
+static int run_disk_opener(const char* opener, const char* option) {
+  int child = fork();
+  if (child == 0) {
+    char* const args[] = {(char*)opener, (char*)option, (char*)0};
+    execv(opener, args);
+    _exit(127);
+  }
+  int status = 0;
+  if (child < 0 || waitpid(child, &status, 0) != child) return -1;
+  return (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : -1;
+}
+
 // Tuxintosh: register Tuxintosh Disk Image Opener as the default .dmg viewer
 // when installed so double-clicking any .dmg in Finder works immediately.
-// Only retries if LaunchServices itself has not initialized yet (exit 3 or 4,
-// before LSSetDefaultRoleHandlerForContentType is ever called); once the
-// handler change is requested (exit 0 or 7), stop immediately so macOS never
-// opens duplicate confirmation prompts.
+// Retry only failures before a handler change is accepted (queue unavailable,
+// LaunchServices registration/type not ready, or handler update error), so
+// macOS never opens duplicate confirmation prompts. Once registration has
+// requested the change, poll --status without changing anything again because
+// LaunchServices can lag behind the new default at login.
 static void register_disk_opener(void) {
   static const char opener[] =
       "/Applications/Tuxintosh Disk Image Opener.app/Contents/MacOS/TuxintoshDiskImageOpener";
   int pid = fork();
   if (pid != 0) return;
   sleep(3);
-  for (int attempt = 0; attempt < 3; ++attempt) {
-    if (attempt > 0) sleep(5);
-    int child = fork();
-    if (child == 0) {
-      char* const args[] = {(char*)opener, "--register", (char*)0};
-      execv(opener, args);
-      _exit(127);
+  for (int attempt = 0; attempt < 4; ++attempt) {
+    if (attempt > 0) sleep(4);
+    int code = run_disk_opener(opener, "--register");
+    if (code == 0) _exit(0);
+    if (code == 7) {
+      // The handler was set, but Finder's resolved default did not update yet.
+      for (int check = 0; check < 6; ++check) {
+        sleep(2);
+        if (run_disk_opener(opener, "--status") == 0) _exit(0);
+      }
+      _exit(0);
     }
-    int status = 0;
-    if (child < 0 || waitpid(child, &status, 0) != child) _exit(0);
-    int code = (status & 0x7f) == 0 ? ((status >> 8) & 0xff) : -1;
-    // Retry ONLY if LSRegisterURL failed (3) or UTType was not ready yet (4).
-    if (code != 3 && code != 4) _exit(0);
+    // Retry only before the handler was changed: queue unavailable (2),
+    // LSRegisterURL failed (3), UTType not ready (4), handler update failed (6).
+    if (code != 2 && code != 3 && code != 4 && code != 6) _exit(0);
   }
   _exit(0);
 }

@@ -38,6 +38,7 @@
 #include "darwin.h"
 #include "gen/trap_names.inc"
 #include "guest_tcp.h"
+#include "netagent_tokens.h"  // Tuxintosh: token counts of network agents.
 #include "socket_owner.h"
 #include "identity.h"
 #include "kevent.h"
@@ -140,7 +141,14 @@ void ctl_register(int fd, int peer) {
   g_ctl_sockets.push_back(CtlSocket{fd, peer, 0, {}, {}, {}});
 }
 
+uint64_t socket_cookie(int fd) {
+  uint64_t cookie = 0;
+  socklen_t n = sizeof cookie;
+  return getsockopt(fd, SOL_SOCKET, SO_COOKIE, &cookie, &n) ? 0 : cookie;
+}
+
 void ctl_connect(int fd, uint32_t ctl_id) {
+  if (ctl_id == netagent::kControlId) netagent::connected(socket_cookie(fd));  // Tuxintosh
   std::lock_guard<std::mutex> lock(g_ctl_lock);
   for (auto& s : g_ctl_sockets) {
     if (s.fd == fd) {
@@ -1583,6 +1591,23 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
       return Sys::fail(d::err(errno));
     packet_info::assign(fd, updated);
     return Sys::ok();
+  }
+  // Tuxintosh: the token options of a network agent's control socket.
+  if (domain == AF_UNIX && level == netagent::kLevel) {
+    uint8_t value[netagent::kMaxAnswer]{};
+    if (get) {
+      socklen_t n = 0;
+      if (a[3] && a[4] && !copy_in(&n, a[4], sizeof n)) return Sys::fail(d::EFAULT_);
+      if (n && n <= sizeof value && !copy_in(value, a[3], n)) return Sys::fail(d::EFAULT_);
+      const int error = netagent::get(socket_cookie(fd), opt, value, n);
+      if (error > 0) return Sys::fail(d::err(error));
+      if (!error) return copy_out(a[3], value, n) ? Sys::ok() : Sys::fail(d::EFAULT_);
+    } else {
+      const size_t head = a[3] ? std::min<size_t>(a[4], sizeof value) : 0;
+      if (head && !copy_in(value, a[3], head)) return Sys::fail(d::EFAULT_);
+      const int error = netagent::set(socket_cookie(fd), opt, value, a[3] ? a[4] : 0);
+      if (error >= 0) return error ? Sys::fail(d::err(error)) : Sys::ok();
+    }
   }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
   if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {

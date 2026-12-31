@@ -27,15 +27,39 @@ var intelMissingAudioPlugIns = []string{
 	"BTAudioHALPlugin.driver",
 }
 
+// The folder of UserEventAgent's plug-ins, and the folder beside it for the ones taken out.
+const (
+	intelUserEventPlugIns         = "System/Library/UserEventPlugins"
+	intelUserEventPlugInsDisabled = "System/Library/UserEventPlugins (disabled by Apfelkern)"
+)
+
+// Event plug-ins for hardware that the guest does not have.
+//
+// BluetoothUserAgent-Plugin waits in its initializer, without a timeout, for the state of
+// the controller from bluetoothd (macDisabledDaemons). UserEventAgent loads its plug-ins
+// one after the other on its main thread, so in the Aqua session none of the later ones
+// loaded: no com.apple.xpc.activity, and no netsvcproxy, for which networkserviceproxy
+// waits before it accepts a connection.
+var intelMissingUserEventPlugIns = []string{
+	"BluetoothUserAgent-Plugin.plugin",
+}
+
 // disableMissingIntelHardware moves the plug-ins of missing hardware out of the way. A
 // second run finds nothing to move.
 func disableMissingIntelHardware(root string) error {
-	for _, name := range intelMissingAudioPlugIns {
-		from := filepath.Join(root, intelAudioPlugIns, name)
+	if err := setPlugInsAside(root, intelAudioPlugIns, intelAudioPlugInsDisabled, intelMissingAudioPlugIns); err != nil {
+		return err
+	}
+	return setPlugInsAside(root, intelUserEventPlugIns, intelUserEventPlugInsDisabled, intelMissingUserEventPlugIns)
+}
+
+func setPlugInsAside(root, folder, disabled string, names []string) error {
+	for _, name := range names {
+		from := filepath.Join(root, folder, name)
 		if _, err := os.Stat(from); err != nil {
 			continue
 		}
-		to := filepath.Join(root, intelAudioPlugInsDisabled, name)
+		to := filepath.Join(root, disabled, name)
 		if err := os.MkdirAll(filepath.Dir(to), 0o755); err != nil {
 			return err
 		}

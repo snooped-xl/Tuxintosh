@@ -207,8 +207,11 @@ def arguments(screens):
         return ["--size", "1920x1080", "--rate", "60"]
     first = screens[0]
     rate = min(s.hz for s in screens)
-    if all(s.vrr for s in screens) and os.environ.get("TUX_VRR_PACING", "1") != "0":
-        rate = vrr_paced_rate(rate, True)
+    if all(s.vrr for s in screens):
+        if os.environ.get("TUX_VRR_PACING", "1") != "0":
+            rate = vrr_paced_rate(rate, True)
+    else:
+        rate = vrr_target_rate(rate)
     args = ["--primary", first.name, "--size", f"{first.width}x{first.height}",
             "--rate", str(rate)]
     if len(screens) == 2:
