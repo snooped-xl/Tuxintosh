@@ -7,6 +7,7 @@ import re
 import fcntl
 import os
 from pathlib import Path
+import resource
 import secrets
 import shutil
 import contextlib
@@ -66,6 +67,56 @@ GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
                "Codex (GPU)", "Codex (Service)")
 SURFACE_MB = 1024
 
+
+def surface_ram_mb(vram_mb=None):
+    """Scale gpu-host surface RAM budget with host VRAM (1024..4096 MiB)."""
+    override = os.environ.get("TUX_SURFACE_RAM_MB")
+    if override:
+        try:
+            return max(512, min(8192, int(override)))
+        except ValueError:
+            pass
+    if isinstance(vram_mb, (int, float)) and vram_mb >= 4096:
+        scaled = int((vram_mb * 0.35) // 256) * 256
+        return max(SURFACE_MB, min(4096, scaled))
+    return SURFACE_MB
+
+
+def _apply_priority(nice_target, io_level):
+    """Set CPU nice (clamped to RLIMIT_NICE) and Linux BE I/O priority."""
+    with contextlib.suppress(OSError, ValueError):
+        target = int(nice_target)
+        if target < 0:
+            soft, _ = resource.getrlimit(resource.RLIMIT_NICE)
+            min_nice = 20 - soft if soft > 0 else 0
+            target = max(target, min_nice)
+        os.setpriority(os.PRIO_PROCESS, 0, target)
+    with contextlib.suppress(OSError, AttributeError):
+        libc = c.CDLL("libc.so.6")
+        # Linux x86_64 SYS_ioprio_set=251, IOPRIO_WHO_PROCESS=1, IOPRIO_CLASS_BE=2
+        libc.syscall(251, 1, 0, (2 << 13) | max(0, min(7, int(io_level))))
+
+
+def normalize_priority():
+    """Lift degraded nice (>0) or IDLE I/O class inherited from a display manager."""
+    with contextlib.suppress(OSError):
+        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
+            os.setpriority(os.PRIO_PROCESS, 0, 0)
+    with contextlib.suppress(OSError, AttributeError):
+        libc = c.CDLL("libc.so.6")
+        current = libc.syscall(252, 1, 0)
+        if current >= 0:
+            cls = current >> 13
+            data = current & 0x1fff
+            if cls == 3 or (cls == 2 and data > 4):
+                libc.syscall(251, 1, 0, (2 << 13) | 4)
+
+
+def _priority_preexec(nice_target, io_level):
+    def _setup():
+        _apply_priority(nice_target, io_level)
+    return _setup
+
 def note(msg):
     # An interrupted launcher may no longer have a live output pipe.
     with contextlib.suppress(OSError):
@@ -105,7 +156,9 @@ class SpeakerClient:
         while not self.done.is_set():
             start = time.monotonic()
             try:
-                self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL)
+                self.process = subprocess.Popen(
+                    self.command, stdin=subprocess.DEVNULL,
+                    preexec_fn=_priority_preexec(-6, 0))
                 while not self.done.wait(1):
                     if self.process.poll() is not None:
                         note(f"Speaker player exited ({self.process.returncode}). Reconnecting.")
@@ -228,7 +281,7 @@ def use_default_heap(selected):
     return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
 
 
-def begin_gpu(addr, verbose, selected, portal_dir=None):
+def begin_gpu(addr, verbose, selected, portal_dir=None, vram_mb=None):
     home = STATE / "driver"
     home.mkdir(exist_ok=True, mode=0o700)
     env = graphics_environment(os.environ, selected)
@@ -250,7 +303,8 @@ def begin_gpu(addr, verbose, selected, portal_dir=None):
                    TUXINTOSH_PORTAL_DIR=str(portal_dir))
         if verbose:
             env["TUXINTOSH_PORTAL_TRACE"] = "1"
-    cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []), "--surface-ram", str(SURFACE_MB), addr]
+    cmd = [HERE / "bin/gpu-host", *(["-v"] if verbose else []),
+           "--surface-ram", str(surface_ram_mb(vram_mb)), addr]
     log = STATE / "gpu.log"
     if log.is_file():
         log.replace(STATE / "previous.log")
@@ -259,7 +313,8 @@ def begin_gpu(addr, verbose, selected, portal_dir=None):
     # before starting the portal, volumes, audio and network helpers.
     with gpu_page_policy():
         proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                stderr=subprocess.STDOUT, env=env, cwd=home)
+                                stderr=subprocess.STDOUT, env=env, cwd=home,
+                                preexec_fn=_priority_preexec(-6, 0))
     ready = threading.Event()
     threading.Thread(target=log_host, args=(proc.stdout, ready, log, addr), daemon=True).start()
     try:
@@ -523,6 +578,8 @@ def drm_native_size(monitor=None, drm=Path("/sys/class/drm")):
                 candidates.append((conn, short, f"{w}x{h}"))
     except OSError:
         return None
+    if not candidates:
+        return None
     if monitor and not monitor.startswith("XWAYLAND"):
         for conn, short, size in candidates:
             if monitor in (conn, short):
@@ -586,6 +643,7 @@ def mac_heap_defaults(selected):
 
 
 def main():
+    normalize_priority()
     parser = argparse.ArgumentParser(description=__doc__)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
@@ -836,10 +894,18 @@ def run_desktop(args, monitor, lock, previous):
                     portal_dir = None
         if selected:
             addr = "@tuxintosh-" + secrets.token_hex(16)
+            vram_mb = None
+            try:
+                pc_probe = runpy.run_path(str(HERE / "bin/pc-inventory.py"))
+                card_probe = pc_probe["video_device"](env=graphics_environment(os.environ, selected))
+                if card_probe:
+                    vram_mb = card_probe[1]
+            except (OSError, ValueError, RuntimeError, KeyError, TypeError):
+                pass
             try:
                 if args.diagnostic:
                     note(f"Vulkan selection: {selected}")
-                host = begin_gpu(addr, args.diagnostic, selected, portal_dir)
+                host = begin_gpu(addr, args.diagnostic, selected, portal_dir, vram_mb=vram_mb)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:
@@ -1027,7 +1093,7 @@ def run_desktop(args, monitor, lock, previous):
                 configure_panel_gl(env)
         if closing:
             return 1
-        window = subprocess.Popen(cmd, env=env)
+        window = subprocess.Popen(cmd, env=env, preexec_fn=_priority_preexec(-6, 0))
         window_fd = os.pidfd_open(window.pid)
         resources.callback(os.close, window_fd)
         if closing:
