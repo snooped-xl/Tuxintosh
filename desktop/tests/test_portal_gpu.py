@@ -32,6 +32,19 @@ class PortalGraphics(unittest.TestCase):
         self.assertEqual(result, dict(selected, VK_DRIVER_FILES=selected["TUX_GPU_ICD"],
                                       VK_ICD_FILENAMES=selected["TUX_GPU_ICD"]))
 
+    def test_intel(self):
+        inherited = dict(__GLX_VENDOR_LIBRARY_NAME="nvidia", __NV_PRIME_RENDER_OFFLOAD="1",
+                         __EGL_VENDOR_LIBRARY_FILENAMES="/old/nvidia.json",
+                         VK_ICD_FILENAMES="/old/nvidia.json", VK_DRIVER_FILES="/old/nvidia.json",
+                         VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal", DRI_PRIME="1")
+        selected = dict(TUX_GPU_VENDOR="intel", TUX_GPU_ICD="/drivers/intel_icd.x86_64.json",
+                        DRI_PRIME="pci-0000_08_00_0", TUXINTOSH_RENDER_NODE="/dev/dri/renderD128")
+        result = self.portal(graphics_environment(inherited, selected))
+        self.assertEqual(result, dict(selected, VK_DRIVER_FILES=selected["TUX_GPU_ICD"],
+                                      VK_ICD_FILENAMES=selected["TUX_GPU_ICD"]))
+        self.assertEqual(self.portal(dict(TUX_GPU_VENDOR="intel"))["VK_DRIVER_FILES"],
+                         "/usr/share/vulkan/icd.d/intel_icd.json")
+
     def test_nvidia(self):
         for src, icd in [({}, "/usr/share/vulkan/icd.d/nvidia_icd.json"),
                          (dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/drivers/nv.json"), "/drivers/nv.json")]:
@@ -44,7 +57,7 @@ class PortalGraphics(unittest.TestCase):
 
     def test_multilib_only_expands_client_driver_list_for_same_vendor(self):
         with tempfile.TemporaryDirectory() as root:
-            for vendor, prefix in (("amd", "radeon"), ("nvidia", "nvidia")):
+            for vendor, prefix in (("amd", "radeon"), ("intel", "intel"), ("nvidia", "nvidia")):
                 with self.subTest(vendor=vendor):
                     native = Path(root) / (prefix + "_icd.x86_64.json")
                     compat = Path(root) / (prefix + "_icd.i686.json")

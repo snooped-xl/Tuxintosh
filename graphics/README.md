@@ -1,6 +1,6 @@
 # Graphics
 
-The macOS guest submits Metal work through Reims. The Linux GPU service translates it for Vulkan. The display window presents completed frames through Qt and OpenGL. The host accepts NVIDIA's Vulkan driver or experimental AMD acceleration through Mesa RADV. See the [build instructions](../README.md) for the complete driver and host build.
+The macOS guest submits Metal work through Reims. The Linux GPU service translates it for Vulkan. The display window presents completed frames through Qt and OpenGL. The host accepts NVIDIA's Vulkan driver or experimental Mesa acceleration through RADV for AMD and ANV for Intel. See the [build instructions](../README.md) for the complete driver and host build.
 
 ## Metal memory on Linux
 

@@ -152,8 +152,8 @@ def client_graphics_env(base):
     """Allow 32-bit game clients when the distro ships split Vulkan manifests."""
     env = base.copy()
     primary = Path(env.get("TUX_GPU_ICD") or "")
-    if primary.name in ("radeon_icd.x86_64.json", "nvidia_icd.x86_64.json",
-                        "intel_icd.x86_64.json", "intel_hasvk_icd.x86_64.json"):
+    if primary.name in ("radeon_icd.x86_64.json", "intel_icd.x86_64.json",
+                        "intel_hasvk_icd.x86_64.json", "nvidia_icd.x86_64.json"):
         compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
         if compat.is_file():
             drivers = os.pathsep.join((str(primary), str(compat)))
@@ -2373,11 +2373,20 @@ class Manager:
         # The launcher selects the render node and clears conflicting offload
         # settings. The broker, compositor and clients must use the same ICD.
         icd = env.get("TUX_GPU_ICD")
-        if env.get("TUX_GPU_VENDOR", "nvidia") == "nvidia":
+        vendor = env.get("TUX_GPU_VENDOR", "nvidia")
+        if vendor == "nvidia":
             # Also support older NVIDIA-only launchers.
             icd = icd or "/usr/share/vulkan/icd.d/nvidia_icd.json"
             env.update(__EGL_VENDOR_LIBRARY_FILENAMES="/usr/share/glvnd/egl_vendor.d/10_nvidia.json",
                        __GL_SHADER_DISK_CACHE="0")
+        else:
+            for key in ("__GLX_VENDOR_LIBRARY_NAME", "__EGL_VENDOR_LIBRARY_FILENAMES",
+                        "__EGL_VENDOR_LIBRARY_DIRS", "__NV_PRIME_RENDER_OFFLOAD",
+                        "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus",
+                        "__GL_SHADER_DISK_CACHE"):
+                env.pop(key, None)
+            if vendor == "intel":
+                icd = icd or "/usr/share/vulkan/icd.d/intel_icd.json"
         if icd:
             env.update(VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd)
         return env

@@ -75,7 +75,7 @@ struct GPU {
             fprintf(stderr,"device=%s render=%u:%u\n",gpu->properties.deviceName,major(gpu->render),minor(gpu->render));
             break;
         }
-        check(physical,"no matching AMD or NVIDIA Vulkan render node");vkGetPhysicalDeviceMemoryProperties(physical,&memTypes);
+        check(physical,"no matching AMD, Intel or NVIDIA Vulkan render node");vkGetPhysicalDeviceMemoryProperties(physical,&memTypes);
         vkGetPhysicalDeviceQueueFamilyProperties(physical,&count,nullptr);
         std::vector<VkQueueFamilyProperties> families(count);vkGetPhysicalDeviceQueueFamilyProperties(physical,&count,families.data());
         for(uint32_t i=0;i<count;i++)if(families[i].queueFlags&VK_QUEUE_GRAPHICS_BIT){family=i;break;}

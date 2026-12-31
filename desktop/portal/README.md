@@ -22,7 +22,7 @@ The [satellite patch](satellite-output-focus.patch) is under the upstream MPL 2.
 
 ## Offscreen GPU check
 
-From the repository root, compile the standalone DMA-BUF test. Choose an accessible render node and set its matching vendor to `amd` or `nvidia`.
+From the repository root, compile the standalone DMA-BUF test. Choose an accessible render node and set its matching vendor to `amd`, `intel` or `nvidia`.
 
 ```sh
 mkdir -p build
@@ -39,7 +39,7 @@ Native Wayland clients negotiate a seat up to version 5 on Qt 6.4, so programs s
 
 Focus changes release abandoned drags and reconcile button and modifier state. The bridge checks its event pipe when reconnecting and drains queued fallback events before resuming direct delivery.
 
-* The broker and compositor share the Metal host's NVIDIA or AMD RADV render node. To request a particular node, set `TUXINTOSH_RENDER_NODE` to its DRM device path. For 32-bit games on distributions with separate Vulkan manifests, install the matching i686 driver package alongside the x86-64 driver.
+* The broker and compositor share the Metal host's NVIDIA, AMD RADV or Intel ANV render node. To request a particular node, set `TUXINTOSH_RENDER_NODE` to its DRM device path. For 32-bit games on distributions with separate Vulkan manifests, install the matching i686 driver package alongside the x86-64 driver.
 * Eligible single-plane DMA-BUF frames stay alive until the receiver finishes a GPU transfer. AppKit presents the resulting Metal texture. Other supported layouts use GPU staging, with up to three frames per surface and 256 MiB total per broker. Shared-memory clients can supply pixels without DMA-BUF.
 * Relative mouse input needs a focused window, a pointer lock or confinement request, and active input capture. Losing focus or missing a heartbeat releases capture.
 * Linux apps can supply a shared-memory pointer image up to 128×128 pixels. The portal uses its logical size and hotspot over that surface. Discrete wheels send three steps per event for desktop scrolling and one for grabs or zoom shortcuts. Precise scrolling retains fractional distances.

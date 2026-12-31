@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Launch Tuxintosh with Reims on Mesa RADV, Intel ANV, or NVIDIA Vulkan."""
+"""Launch Tuxintosh with Reims on NVIDIA, Mesa RADV or Mesa ANV Vulkan."""
 import argparse
 import ctypes as c
 import re
@@ -53,7 +53,7 @@ ICD_NAMES = {"amd": ("radeon_icd.x86_64.json", "radeon_icd.json"),
              "intel": ("intel_icd.x86_64.json", "intel_icd.json",
                        "intel_hasvk_icd.x86_64.json", "intel_hasvk_icd.json"),
              "nvidia": ("nvidia_icd.x86_64.json", "nvidia_icd.json")}
-VENDORS = {0x1002: "amd", 0x8086: "intel", 0x10de: "nvidia"}
+VENDORS = {0x1002: "amd", 0x10de: "nvidia", 0x8086: "intel"}
 STATE_HOME = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state")
 LEGACY_STATE = STATE_HOME / "apfelkern-metal"
 STATE = (LEGACY_STATE if LEGACY_STATE.is_dir() or DEFAULT_ROOT.parent.name == "Apfelkern"
@@ -245,7 +245,7 @@ def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
     if (not requested and preference in ("auto", "nvidia") and "nvidia" in manifests
             and os.access(dev.parent / "nvidiactl", os.R_OK | os.W_OK)):
         return dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD=manifests["nvidia"])
-    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (Mesa RADV, Intel ANV, or NVIDIA required)")
+    raise RuntimeError(f"No usable Vulkan GPU for {requested or preference} (NVIDIA, Mesa RADV or Intel ANV required)")
 
 
 def portal_available(selected):
@@ -263,22 +263,25 @@ def graphics_environment(source, selected):
     for key in ("DRI_PRIME", "MESA_VK_DEVICE_SELECT", "VK_LOADER_DEVICE_SELECT",
                 "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE", "TUXINTOSH_RENDER_NODE"):
         env.pop(key, None)
-    if selected["TUX_GPU_VENDOR"] in ("amd", "intel"):
+    if selected["TUX_GPU_VENDOR"] == "nvidia":
+        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
+    else:
         for key in ("__GLX_VENDOR_LIBRARY_NAME", "__EGL_VENDOR_LIBRARY_FILENAMES",
                     "__EGL_VENDOR_LIBRARY_DIRS", "__NV_PRIME_RENDER_OFFLOAD",
-                    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus"):
+                    "__NV_PRIME_RENDER_OFFLOAD_PROVIDER", "__VK_LAYER_NV_optimus",
+                    "__GL_SHADER_DISK_CACHE"):
             env.pop(key, None)
-    else:
-        env["__GLX_VENDOR_LIBRARY_NAME"] = "nvidia"
     env.update(selected)
     env.update(VK_DRIVER_FILES=selected["TUX_GPU_ICD"], VK_ICD_FILENAMES=selected["TUX_GPU_ICD"])
     return env
 
 
 def use_default_heap(selected):
-    # Keep the standard host and guest allocators on Mesa Vulkan (RADV/ANV).
-    # Finder repeatedly exited during login on Tahoe 26.7.3 with custom heap settings.
-    return os.getenv("TUX_DEFAULT_HEAP", "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
+    # Keep the standard host and guest allocators on Mesa drivers (RADV and
+    # ANV). Finder repeatedly exited during login on Tahoe 26.7.3 with the
+    # custom heap settings.
+    return os.getenv("TUX_DEFAULT_HEAP",
+                     "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
 
 
 def begin_gpu(addr, verbose, selected, portal_dir=None, vram_mb=None):
@@ -649,7 +652,7 @@ def main():
     mode.add_argument("--display-only", action="store_true", help="use the original kernel with host OpenGL display scaling")
     mode.add_argument("--software", action="store_true", help="use the original kernel and software display")
     parser.add_argument("--gpu", choices=("auto", "amd", "intel", "nvidia"), default="auto",
-                        help="Vulkan driver for Metal (default: auto; AMD uses RADV, Intel uses ANV)")
+                        help="Vulkan driver for Metal (default: auto; AMD uses Mesa RADV, Intel uses Mesa ANV)")
     parser.add_argument("--diagnostic", action="store_true", help="include per-client GPU timings for this run")
     parser.add_argument("--apps-only", action="store_true", help="use Metal in apps and software desktop composition")
     parser.add_argument("--rate", type=int, choices=range(10,301), metavar="HZ", default=None,
@@ -948,7 +951,8 @@ def run_desktop(args, monitor, lock, previous):
                     cmd.append("--kernel-arg=--gpu-glass")
                 for name in GPU_EXCLUDE:
                     cmd.extend(["--kernel-arg=--gpu-not", "--kernel-arg=" + name])
-                driver = {"amd": "AMD RADV", "intel": "Intel ANV", "nvidia": "NVIDIA"}[selected["TUX_GPU_VENDOR"]]
+                driver = {"amd": "AMD RADV", "intel": "Intel ANV", "nvidia": "NVIDIA"}.get(
+                    selected["TUX_GPU_VENDOR"], selected["TUX_GPU_VENDOR"])
                 note(f"Metal via Reims and {driver} Vulkan is ready. Metal excluded for ChatGPT graphics helpers.")
                 if portal_dir is not None and manager.is_file():
                     if os.environ.get("TUX_LINUX_FILES","1")!="0":
