@@ -929,9 +929,11 @@ def run_desktop(args, monitor, lock, previous):
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
                     cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
-                # Lab switch, independent of the uncapped benchmark. The
-                # display link and sender keep the requested refresh rate.
-                if not args.unpaced and os.environ.get("TUX_EARLY_READBACK") == "1":
+                # On high-refresh NVIDIA desktops a second full refresh wait
+                # is visible as pointer lag. The pipe still limits each head.
+                early = (selected.get("TUX_GPU_VENDOR") == "nvidia" and
+                         args.rate >= 120 and not args.apps_only)
+                if not args.unpaced and os.environ.get("TUX_EARLY_READBACK", "1" if early else "0") == "1":
                     cmd.append("--kernel-arg=--early-readback")
                 elif (not args.unpaced and
                       selected.get("TUX_GPU_VENDOR") == "nvidia" and

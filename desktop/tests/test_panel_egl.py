@@ -19,12 +19,16 @@ class PanelEgl(unittest.TestCase):
         gpu = dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/fixture.json")
         source = dict(TUX_DESKTOP="0", TUX_PANEL_TIMING_SOCKET="/stale",
                       XDG_SESSION_TYPE="wayland", WAYLAND_DISPLAY="fixture")
-        for mode in ("display-only", "gpu-failed", "accelerated", "high-refresh"):
+        for mode, rate in (("display-only", 180), ("gpu-failed", 180), ("accelerated", 72),
+                           ("below-threshold", 119), ("high-refresh", 120), ("high-refresh", 180),
+                           ("opt-out", 180), ("apps-only", 180)):
+            running = mode not in ("display-only", "gpu-failed")
+            settings = dict(source, TUX_EARLY_READBACK="0") if mode == "opt-out" else source
             args = SimpleNamespace(display_only=mode == "display-only", software=False, gpu="auto",
-                                   rate=180 if mode == "high-refresh" else 72, unpaced=False, size="1920x1080", diagnostic=False,
-                                   secondary=None, apps_only=False)
+                                   rate=rate, unpaced=False, size="2560x1440", diagnostic=False,
+                                   secondary=None, apps_only=mode == "apps-only")
             start = Mock(side_effect=RuntimeError() if mode == "gpu-failed" else None)
-            with (self.subTest(mode=mode), patch.dict(os.environ, source, clear=True),
+            with (self.subTest(mode=mode, rate=rate), patch.dict(os.environ, settings, clear=True),
                   patch.dict(run.__globals__, signal=Mock(), note=Mock(), desktop_scope=Mock(),
                              select_gpu=Mock(return_value=gpu), begin_gpu=start, stop=Mock(),
                              default_pages=Mock(return_value=True), SCRATCH=Mock()),
@@ -37,14 +41,16 @@ class PanelEgl(unittest.TestCase):
                 with self.assertRaises(StopIteration):
                     run(args, None, Mock(), [])
                 self.assertEqual(start.called, mode != "display-only")
-                self.assertEqual(window.call_args.args[0][0], launch["APP"])
+                command = window.call_args.args[0]
+                self.assertEqual(command[0], launch["APP"])
+                self.assertEqual("--kernel-arg=--early-readback" in command, mode == "high-refresh")
+                self.assertEqual("--kernel-arg=--prepare-scanout" in command, mode == "accelerated")
                 env = window.call_args.kwargs["env"]
                 self.assertNotIn("TUX_PANEL_TIMING_SOCKET", env)
                 for key, value in (("TUX_PANEL_SHARED", "1"), ("TUX_PANEL_PAIR", "1"), ("TUX_PANEL_HOST_IMMEDIATE", "1"), ("__GL_SYNC_TO_VBLANK", "0"),
                                    ("TUX_PANEL_GPU", "1"), ("TUX_PANEL_FLUSH", "1"),
                                    ("QT_XCB_GL_INTEGRATION", "xcb_glx")):
-                    enabled = mode == "accelerated" or (mode == "high-refresh" and
-                                key not in ("TUX_PANEL_SHARED", "TUX_PANEL_PAIR"))
+                    enabled = running and (rate == 72 or key not in ("TUX_PANEL_SHARED", "TUX_PANEL_PAIR"))
                     self.assertEqual(env.get(key), value if enabled else None)
 
     def test_application_and_login_default_to_glx_even_if_egl_probe_would_pass(self):

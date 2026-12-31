@@ -120,7 +120,9 @@ A superseded buffer that no consumer has claimed becomes eligible for a GPU snap
 
 On NVIDIA the bridge can reuse up to four completed imports per Vulkan device for 250 ms each. Each buffer must be at most 12 MiB. The driver needs the same device, queue family, surface, session, layout and Linux open file description. If the kernel cannot confirm the identity, the bridge imports the buffer again. Set `TUX_REUSE_IMPORT=0` to disable reuse.
 
-At 72 Hz on NVIDIA, the display pipe begins readback up to 4.2 ms before the refresh boundary. Presentation and completions still wait for that boundary. Each display has a separate reader. Set `TUX_PREPARE_SCANOUT=0` to restore the previous timing. The early readback experiment below takes precedence.
+At 72 Hz on NVIDIA, the display pipe begins readback up to 4.2 ms before the refresh boundary. Presentation and completions still wait for that boundary. Each display has a separate reader. Set `TUX_PREPARE_SCANOUT=0` to restore the previous timing. An explicit `TUX_EARLY_READBACK=1` takes precedence.
+
+On NVIDIA desktops at 120 Hz and above, the launcher enables early readback for the accelerated Mac desktop. The first frame after idle waits at least until the refresh boundary to give the GPU time to start drawing. During continuous motion, each display can start one readback per refresh and the native panel sends the result as soon as it is ready. The guest refresh clock stays at the selected rate. Set `TUX_EARLY_READBACK=0` to restore the previous timing or `TUX_EARLY_READBACK=1` to try it at other rates.
 
 For an NVIDIA panel under XWayland at any refresh rate the Qt host can submit a complete frame directly to the outer compositor. The launcher enables this only after the GPU service starts. Set `TUX_PANEL_HOST_IMMEDIATE=0` to restore the extra swap wait. Neither option uncaps the Mac. The bridge keeps the Linux application's own rendering and synchronization settings.
 
@@ -130,7 +132,6 @@ The following experiments are off by default. Change the launch environment for 
 
 | Variable | Effect |
 |---|---|
-| `TUX_EARLY_READBACK=1` | Allow one early readback batch per display tick when new content arrives. This can change frame pacing. It leaves the Mac refresh clock in place. |
 | `TUX_PROTECT=observe` | Record timing decisions in memory without issuing pacing requests. Optional `TUX_PROTECT_LOG` selects a diagnostic file in a private directory. |
 | `TUX_PROTECT=adaptive` | On a single 72 Hz head, use repeated late frames and a cooperating surface's activity to trial slower frame callbacks. A second head forces observation. No global limit applies. |
 | `TUX_PANEL_TIMING_LOG` | Select a private file for host timing, activity and geometry. Limit the duration of a trace. |

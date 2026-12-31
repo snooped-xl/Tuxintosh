@@ -89,7 +89,10 @@ void set_scanout(bool (*lock)(Picture*, unsigned), void (*unlock)(), unsigned he
   locks[head] = lock;
   unlocks[head] = unlock;
 }
-void changed(bool by_host, unsigned head) { assert(!by_host && head <= 1); }
+void changed(bool by_host, unsigned head, bool early) {
+  assert(!by_host && head <= 1);
+  if (early) assert(g_early_readback);
+}
 bool g_unpaced = false;
 bool g_dual_panel;
 int g_refresh_hz = 72;
@@ -97,12 +100,14 @@ int g_refresh_hz = 72;
 }
 using namespace idroid;
 using namespace idroid::iokit;
-int main(int argc, char**) {
+int main(int argc, char** argv) {
   alarm(5);
   intel_display::Shared shared{};
   intel_display::shared = &shared;
   const bool dual = argc > 1;
-  const bool high = argc > 2;
+  const bool high = argc > 2 && !strcmp(argv[2], "high");
+  hostlink::g_early_readback = argc > 2 && !strcmp(argv[2], "early");
+  hostlink::g_prepare_scanout = argc > 2 && !strcmp(argv[2], "prepare");
   hostlink::g_dual_panel = dual;
   auto add = [](int parent, const char* name, const char* cls) {
     int idx = static_cast<int>(g_nodes.size());
