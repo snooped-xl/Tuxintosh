@@ -38,6 +38,8 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Tuxintosh: pre-exit focus handoff for abrupt foreground GUI exits.
+int32_t front_exit_watch(int32_t watch_pid, int32_t timeout_ms);
 // Does not return on a thread of a process that another of its threads is ending.
 void stay_if_ending();
 

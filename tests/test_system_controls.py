@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BATTERY = runpy.run_path(str(ROOT / "scripts/host-battery.py"))
+VOLUME = runpy.run_path(str(ROOT / "desktop/volume.py"))
 BRIGHTNESS = runpy.run_path(str(ROOT / "scripts/host-brightness.py"))
 CONTROLS = runpy.run_path(str(ROOT / "desktop/system_controls.py"))
 SESSION = runpy.run_path(str(ROOT / "session/session.py"))
@@ -72,6 +73,19 @@ class TestHostBattery(unittest.TestCase):
             self.assertIsNone(BATTERY["read_battery_report"](Path(tmp)))
 
 
+class TestVolumeHostSync(unittest.TestCase):
+    def test_host_mixer_sync_detection_and_sound_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "sound.json").write_text('{"v":1,"volume":0.5,"mute":false}\n')
+            fd = __import__("os").open(str(p), __import__("os").O_RDONLY | __import__("os").O_DIRECTORY)
+            try:
+                self.assertEqual(VOLUME["read_sound_state"](fd), (0.5, False))
+                self.assertAlmostEqual(VOLUME["read_sound"](fd), 0.25)
+            finally:
+                __import__("os").close(fd)
+
+
 class TestHostBrightness(unittest.TestCase):
     def test_prefers_raw_backlight_and_clamps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +106,9 @@ class TestHostBrightness(unittest.TestCase):
             self.assertEqual(info, ("nvidia_wmi_ec_backlight", 150, 200, 75))
             self.assertEqual(BRIGHTNESS["clamp_raw_for_percent"](0, 200, min_percent=2), 4)
             self.assertEqual(BRIGHTNESS["clamp_raw_for_percent"](150, 200, min_percent=2), 200)
+            control = CONTROLS["read_backlight"](bl)
+            self.assertEqual(control["device"], "nvidia_wmi_ec_backlight")
+            self.assertEqual(control["percent"], 75)
 
 
 class TestSystemControlsParsers(unittest.TestCase):
@@ -152,6 +169,15 @@ Video
             "volume": 70,
             "muted": True,
         })
+        sources = CONTROLS["parse_wpctl_sources"](sample)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0], {
+            "id": 61,
+            "name": "Built-in Audio Analog Stereo",
+            "default": True,
+            "volume": 100,
+            "muted": False,
+        })
 
     def test_png_icons_valid_for_tray_inc(self):
         for encoded in (
@@ -197,6 +223,11 @@ class TestSessionHotkeys(unittest.TestCase):
             "handle_kbd_backlight",
             "handle_asus",
             "is_asus_auto_brightness",
+            "_adjust_brightness",
+            "_adjust_kbd_backlight",
+            "_handle_asus",
+            "_wpctl_read_volume",
+            "_hud",
         ):
             self.assertIn(fn, mod)
 

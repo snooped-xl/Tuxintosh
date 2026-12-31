@@ -16,3 +16,6 @@ void dns_proxy_wait(void);
 int network_status(struct host_radios* out);
 int network_menu(void);
 int network_print(void);
+void ensure_front_application(const unsigned int self_psn[2], int ignore_pid);
+void session_set_log_fd(int fd);
+void prewarm_finder_cache(void);

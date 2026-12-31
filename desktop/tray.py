@@ -13,12 +13,15 @@ import json
 import os
 from pathlib import Path
 import re
+import runpy
 import secrets
 import signal
 import stat
 import struct
 import time
 import unicodedata
+
+HERE = Path(__file__).resolve().parent
 
 import dbus
 import dbus.service
@@ -371,13 +374,25 @@ class Item:
 
 
 class Host:
-    def __init__(self, box, bus, loop):
+    def __init__(self, box, bus, loop, gui_env=None):
         self.box, self.bus, self.loop = box, bus, loop
         self.apps, self.entries, self.waiting = {}, {}, {}
         self.pending = False
         self.active, self.snapshot = None, None
         self.watcher, self.external = None, None
         self.outstanding = 0
+        self.controls = None
+        if os.environ.get("TUX_SYSTEM_CONTROLS", "1") != "0":
+            mod_path = HERE / "system_controls.py"
+            if mod_path.is_file():
+                try:
+                    mod = runpy.run_path(str(mod_path))
+                    self.controls = mod["SystemControls"](
+                        self.changed, gui_env=gui_env,
+                        idle_add=GLib.idle_add, timeout_add=GLib.timeout_add,
+                    )
+                except Exception:
+                    self.controls = None
         self.events = os.open("tray-events", os.O_RDWR | os.O_NONBLOCK | os.O_NOFOLLOW, dir_fd=box)
         st = os.fstat(self.events)
         if (not stat.S_ISFIFO(st.st_mode) or st.st_uid != os.getuid()
@@ -599,6 +614,8 @@ class Host:
         if not isinstance(tok, str) or self.budget < 1:
             return
         self.budget -= 1
+        if self.controls is not None and self.controls.handle(msg):
+            return
         for obj in self.entries.values():
             if obj.token == tok and obj.public:
                 obj.action(msg)
@@ -622,6 +639,12 @@ class Host:
                 self.loop.quit()
                 return
         items, used = [], 64
+        if self.controls is not None:
+            for row in self.controls.items():
+                size = len(json.dumps(row, ensure_ascii=False).encode()) + 2
+                if size + used <= MAX_BYTES:
+                    items.append(row)
+                    used += size
         for obj in self.entries.values():
             if not obj.public:
                 continue
@@ -660,7 +683,13 @@ def main():
     if st.st_uid != os.getuid() or st.st_mode & 0o077:
         return 1
     # Run without a display or any autolaunch mechanism. The launch manager
-    # explicitly selects the same local bus used by its apps.
+    # explicitly selects the same local bus used by its apps. Keep a copy of
+    # display variables only for user-initiated system control dialogs.
+    gui_env = {
+        key: os.environ[key]
+        for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE")
+        if key in os.environ
+    }
     for key in ("DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "XAUTHORITY", "GTK_MODULES", "GTK_PATH"):
         os.environ.pop(key, None)
     os.environ.update(GSETTINGS_BACKEND="memory", NO_AT_BRIDGE="1", GTK_USE_PORTAL="0", GIO_USE_VFS="local")
@@ -670,7 +699,7 @@ def main():
     DBusGMainLoop(set_as_default=True)
     loop = GLib.MainLoop()
     bus = dbus.bus.BusConnection(address)
-    app = Host(box, bus, loop)
+    app = Host(box, bus, loop, gui_env=gui_env)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGTERM, loop.quit)
     GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGINT, loop.quit)
     loop.run()

@@ -8,10 +8,14 @@ import math
 import os
 from pathlib import Path
 import re
+import secrets
 import select
+import shutil
 import signal
 import stat
+import struct
 import subprocess
+import threading
 import time
 
 
@@ -24,7 +28,7 @@ def birth(pid):
         return 0
 
 
-def read_sound(box):
+def read_sound_state(box):
     fd = os.open('sound.json', os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW,
                  dir_fd=box)
     try:
@@ -38,8 +42,106 @@ def read_sound(box):
     if (not isinstance(data, dict) or data.get('v') != 1 or type(data.get('mute')) is not bool
             or type(data.get('volume')) not in (float, int) or not 0 <= data['volume'] <= 1):
         raise ValueError('unexpected sound control')
+    return float(data['volume']), bool(data['mute'])
+
+
+def read_sound(box):
+    vol, mute = read_sound_state(box)
     # Identical to the Mac audio HAL. Leave channel volume and mute alone.
-    return 0.0 if data['mute'] else float(data['volume']) ** 2
+    return 0.0 if mute else vol ** 2
+
+
+def host_mixer_sync_enabled():
+    flag = os.environ.get('TUX_HOST_MIXER_SYNC')
+    if flag == '1':
+        return True
+    if flag == '0':
+        return False
+    return (os.environ.get('TUX_PRIVATE_BUS') == '1'
+            and os.environ.get('XDG_SESSION_DESKTOP') == 'Tuxintosh')
+
+
+def _write_guest_file(box, name, payload):
+    temp = '.vol-stage-' + secrets.token_hex(8)
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=box)
+        try:
+            with contextlib.suppress(OSError):
+                os.setxattr(fd, 'user.idroid.owner', struct.pack('<II', 501, 20))
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        os.replace(temp, name, src_dir_fd=box, dst_dir_fd=box)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=box)
+        return False
+
+
+def read_host_sink(wpctl):
+    try:
+        out = subprocess.check_output(
+            [wpctl, 'get-volume', '@DEFAULT_AUDIO_SINK@'],
+            stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True, timeout=1.5,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    m = re.search(r'Volume:\s*([0-9]+(?:\.[0-9]+)?)', out)
+    if not m:
+        return None
+    vol = max(0.0, min(1.0, float(m.group(1))))
+    return vol, '[MUTED]' in out
+
+
+def apply_host_sink(wpctl, vol, mute):
+    vol = max(0.0, min(1.0, float(vol)))
+    try:
+        subprocess.run(
+            [wpctl, 'set-volume', '-l', '1.0', '@DEFAULT_AUDIO_SINK@', f'{vol:.4f}'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=1.5, check=False,
+        )
+        subprocess.run(
+            [wpctl, 'set-mute', '@DEFAULT_AUDIO_SINK@', '1' if mute else '0'],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            timeout=1.5, check=False,
+        )
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def start_sink_watcher(pactl, wake_w, stop_event):
+    def loop():
+        while not stop_event.is_set():
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [pactl, 'subscribe'],
+                    stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                    text=True, bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if stop_event.is_set():
+                        break
+                    if ' on sink ' in line or ' on server ' in line:
+                        with contextlib.suppress(OSError):
+                            os.write(wake_w, b'1')
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if proc is not None:
+                    with contextlib.suppress(OSError, subprocess.SubprocessError):
+                        proc.terminate()
+                        proc.wait(timeout=1)
+            if not stop_event.is_set():
+                stop_event.wait(2.0)
+    t = threading.Thread(target=loop, daemon=True)
+    t.start()
+    return t
 
 
 class Worker:
@@ -158,6 +260,11 @@ def main():
         return 64
     box = os.open(opts.box, os.O_DIRECTORY | os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
     worker = Worker()
+    wpctl = shutil.which('wpctl')
+    pactl = shutil.which('pactl')
+    host_sync = host_mixer_sync_enabled() and bool(wpctl)
+    wake_r = wake_w = -1
+    stop_event = threading.Event()
     try:
         info = os.fstat(box)
         if info.st_uid != os.getuid() or (info.st_mode & 0o077):
@@ -165,10 +272,52 @@ def main():
         partial = b''
         last = None
         gain = 1.0
+        host_state = None
+        if host_sync:
+            _write_guest_file(box, 'host-mixer', b'1\n')
+            # Snapshot existing sound.json stat so initial boot syncs host -> guest
+            # instead of overwriting PipeWire with CoreAudio's default 0.75.
+            with contextlib.suppress(OSError):
+                s = os.stat('sound.json', dir_fd=box, follow_symlinks=False)
+                last = (s.st_ino, s.st_mtime_ns, s.st_ctime_ns)
+            cur = read_host_sink(wpctl)
+            if cur is not None:
+                host_state = cur
+                payload = (f'{{"v":1,"volume":{cur[0]:.6f},"mute":'
+                           f'{"true" if cur[1] else "false"}}}\n').encode('ascii')
+                _write_guest_file(box, 'host-sound.json', payload)
+            if pactl:
+                wake_r, wake_w = os.pipe2(os.O_NONBLOCK | os.O_CLOEXEC)
+                start_sink_watcher(pactl, wake_w, stop_event)
         while True:
-            # No PCM ever goes through this process. Read control bytes only
-            # on replacement while Linux applications are active.
-            if worker.active:
+            if host_sync:
+                # 1. Host PipeWire sink -> macOS CoreAudio (hotkeys, output switch, tray)
+                cur = read_host_sink(wpctl)
+                if cur is not None and (host_state is None
+                                        or abs(cur[0] - host_state[0]) > 0.004
+                                        or cur[1] != host_state[1]):
+                    host_state = cur
+                    payload = (f'{{"v":1,"volume":{cur[0]:.6f},"mute":'
+                               f'{"true" if cur[1] else "false"}}}\n').encode('ascii')
+                    _write_guest_file(box, 'host-sound.json', payload)
+                # 2. macOS Control Center Sound slider -> Host PipeWire sink
+                try:
+                    s = os.stat('sound.json', dir_fd=box, follow_symlinks=False)
+                    changed = s.st_ino, s.st_mtime_ns, s.st_ctime_ns
+                    if last != changed:
+                        gvol, gmute = read_sound_state(box)
+                        last = changed
+                        if (host_state is None
+                                or abs(gvol - host_state[0]) > 0.006
+                                or gmute != host_state[1]):
+                            host_state = (gvol, gmute)
+                            apply_host_sink(wpctl, gvol, gmute)
+                except (ValueError, OSError, RecursionError):
+                    pass
+                gain = 1.0
+            elif worker.active:
+                # No PCM ever goes through this process. Read control bytes only
+                # on replacement while Linux applications are active.
                 try:
                     s = os.stat('sound.json', dir_fd=box, follow_symlinks=False)
                     changed = s.st_ino, s.st_mtime_ns, s.st_ctime_ns
@@ -178,7 +327,14 @@ def main():
                 except (ValueError, OSError, RecursionError):
                     pass
             worker.sync(gain)
-            if not select.select([0], [], [], .06 if worker.active else None)[0]:
+            wait_fds = [0] + ([wake_r] if wake_r >= 0 else [])
+            timeout = .06 if worker.active else (.15 if host_sync else None)
+            ready = select.select(wait_fds, [], [], timeout)[0]
+            if wake_r >= 0 and wake_r in ready:
+                with contextlib.suppress(OSError):
+                    while os.read(wake_r, 4096):
+                        pass
+            if 0 not in ready:
                 continue
             data = os.read(0, 8192)
             if not data:
@@ -191,6 +347,16 @@ def main():
                 if 0 < len(row) <= 2048:
                     worker.update(row)
     finally:
+        stop_event.set()
+        if wake_r >= 0:
+            with contextlib.suppress(OSError):
+                os.close(wake_r)
+        if wake_w >= 0:
+            with contextlib.suppress(OSError):
+                os.close(wake_w)
+        if host_sync:
+            with contextlib.suppress(OSError):
+                os.unlink('host-mixer', dir_fd=box)
         worker.close()
         os.close(box)
 

@@ -1182,3 +1182,10 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
+# Compatibility aliases for device scripts and earlier hotkey handlers.
+_adjust_brightness = adjust_brightness
+_adjust_kbd_backlight = handle_kbd_backlight
+_handle_asus = handle_asus
+
+

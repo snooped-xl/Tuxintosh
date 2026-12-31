@@ -280,11 +280,12 @@ def parse_nmcli_wifi_list(output):
     return sorted(by_ssid.values(), key=lambda n: (not n["in_use"], -n["signal"], n["ssid"].lower()))
 
 
-def parse_wpctl_sinks(output):
-    """Parse PipeWire Audio Sinks from `wpctl status` output."""
-    sinks = []
+def _parse_wpctl_section(output, section_name):
+    """Parse a PipeWire Audio section ('Sinks:' or 'Sources:') from `wpctl status`."""
+    entries = []
     in_audio = False
-    in_sinks = False
+    in_section = False
+    markers = ("Sinks:", "Sources:", "Filters:", "Streams:", "Devices:")
     line_re = re.compile(
         r"^[\s│├└─]*(\*)?\s*(\d+)\.\s+(.+?)\s+\[vol:\s*([0-9.]+)(\s+MUTED)?\]\s*$"
     )
@@ -292,39 +293,49 @@ def parse_wpctl_sinks(output):
         stripped = raw.strip()
         if stripped == "Audio":
             in_audio = True
-            in_sinks = False
+            in_section = False
             continue
         if in_audio and stripped in ("Video", "Settings"):
             break
         if not in_audio:
             continue
-        if "Sinks:" in raw:
-            in_sinks = True
+        if section_name in raw:
+            in_section = True
             continue
-        if in_sinks and any(marker in raw for marker in ("Sources:", "Filters:", "Streams:", "Devices:")):
-            in_sinks = False
+        if in_section and any(marker in raw for marker in markers):
+            in_section = False
             continue
-        if not in_sinks:
+        if not in_section:
             continue
         m = line_re.match(raw)
         if not m:
             continue
         default = bool(m.group(1))
-        sink_id = int(m.group(2))
+        dev_id = int(m.group(2))
         name = m.group(3).strip()
         try:
             vol_pct = max(0, min(150, round(float(m.group(4)) * 100)))
         except ValueError:
             vol_pct = 100
         muted = bool(m.group(5))
-        sinks.append({
-            "id": sink_id,
+        entries.append({
+            "id": dev_id,
             "name": name,
             "default": default,
             "volume": vol_pct,
             "muted": muted,
         })
-    return sinks
+    return entries
+
+
+def parse_wpctl_sinks(output):
+    """Parse PipeWire Audio Sinks from `wpctl status` output."""
+    return _parse_wpctl_section(output, "Sinks:")
+
+
+def parse_wpctl_sources(output):
+    """Parse PipeWire Audio Sources (microphones/inputs) from `wpctl status` output."""
+    return _parse_wpctl_section(output, "Sources:")
 
 
 # ---- Backlight helpers (systemd-logind, no sudo) ----
@@ -576,6 +587,7 @@ class SystemControls:
         self._lock = threading.Lock()
         self._nmcli = shutil.which("nmcli")
         self._wpctl = shutil.which("wpctl")
+        self._pactl = shutil.which("pactl")
         self._busctl = shutil.which("busctl")
 
         self._wifi_enabled = True
@@ -591,8 +603,11 @@ class SystemControls:
 
         self._brightness = None
         self._sinks = []
+        self._sources = []
 
         self._refresh_all_async()
+        if self._pactl and self._wpctl and os.environ.get("TUX_AUDIO_SUBSCRIBE", "1") != "0":
+            self._run_bg(self._watch_audio_events)
         if self._timeout_add is not None:
             self._timeout_add(12000, self._periodic_tick)
 
@@ -636,6 +651,41 @@ class SystemControls:
                 return True
         return False
 
+    def _watch_audio_events(self):
+        """Subscribe to PipeWire/Pulse sink/source/server events for instant menu bar sync."""
+        last_refresh = 0.0
+        while True:
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [self._pactl, "subscribe"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not (" on sink " in line or " on source " in line or " on server " in line):
+                        continue
+                    now = time.monotonic()
+                    if now - last_refresh < 0.05:
+                        continue
+                    last_refresh = now
+                    if self._refresh_audio():
+                        self._notify_change()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            time.sleep(2.0)
+
     def _refresh_audio(self):
         if not self._wpctl:
             return False
@@ -644,11 +694,13 @@ class SystemControls:
                 [self._wpctl, "status"], text=True, stderr=subprocess.DEVNULL, timeout=2
             )
             sinks = parse_wpctl_sinks(out)
+            sources = parse_wpctl_sources(out)
         except (OSError, subprocess.SubprocessError):
             return False
         with self._lock:
-            if sinks != self._sinks:
+            if sinks != self._sinks or sources != self._sources:
                 self._sinks = sinks
+                self._sources = sources
                 return True
         return False
 
@@ -867,9 +919,27 @@ class SystemControls:
                 "toggle": "radio",
                 "state": 1 if (not muted and preset == nearest) else 0,
             })
+        if self._sources:
+            cur_in = next((s for s in self._sources if s["default"]), self._sources[0])
+            mic_muted = cur_in["muted"]
+            menu.append({"separator": True})
+            menu.append({"id": 3006, "label": "Input Device", "enabled": False})
+            for idx, src in enumerate(self._sources[:12]):
+                menu.append({
+                    "id": 3300 + idx,
+                    "label": src["name"],
+                    "enabled": True,
+                    "toggle": "radio",
+                    "state": 1 if src["default"] else 0,
+                })
+            menu.append({
+                "id": 3007,
+                "label": "Unmute Microphone" if mic_muted else "Mute Microphone",
+                "enabled": True,
+            })
         return {
             "id": AUDIO_ID,
-            "title": "Audio Output",
+            "title": "Sound",
             "tooltip": f"{cur['name']} — {'Muted' if muted else f'{vol}%'} (scroll to adjust)",
             "icon": make_audio_icon(waves=waves, muted=muted),
             "menuOnly": True,
@@ -1083,6 +1153,8 @@ class SystemControls:
                 cmd = [self._wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "10%+"]
             elif item == 3005:
                 cmd = [self._wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"]
+            elif item == 3007:
+                cmd = [self._wpctl, "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]
             elif isinstance(item, int) and 3100 <= item < 3112:
                 idx = item - 3100
                 with self._lock:
@@ -1092,6 +1164,12 @@ class SystemControls:
             elif isinstance(item, int) and 3200 <= item < 3200 + len(VOLUME_PRESETS):
                 pct = VOLUME_PRESETS[item - 3200]
                 cmd = [self._wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"]
+            elif isinstance(item, int) and 3300 <= item < 3312:
+                idx = item - 3300
+                with self._lock:
+                    src = self._sources[idx] if idx < len(self._sources) else None
+                if src:
+                    cmd = [self._wpctl, "set-default", str(src["id"])]
         if cmd is None:
             return
 
@@ -1101,7 +1179,7 @@ class SystemControls:
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     timeout=3,
                 )
-                if item_was_preset := (action == "click" and isinstance(msg.get("item"), int) and msg["item"] >= 3200):
+                if action == "click" and isinstance(msg.get("item"), int) and 3200 <= msg["item"] < 3200 + len(VOLUME_PRESETS):
                     subprocess.run(
                         [self._wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
