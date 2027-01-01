@@ -41,9 +41,11 @@ class PortalGraphics(unittest.TestCase):
                         DRI_PRIME="pci-0000_08_00_0", TUXINTOSH_RENDER_NODE="/dev/dri/renderD128")
         result = self.portal(graphics_environment(inherited, selected))
         self.assertEqual(result, dict(selected, VK_DRIVER_FILES=selected["TUX_GPU_ICD"],
-                                      VK_ICD_FILENAMES=selected["TUX_GPU_ICD"]))
+                                      VK_ICD_FILENAMES=selected["TUX_GPU_ICD"],
+                                      TUX_REUSE_IMPORT="1", MESA_SHADER_CACHE_MAX_SIZE="4G"))
         self.assertEqual(self.portal(dict(TUX_GPU_VENDOR="intel"))["VK_DRIVER_FILES"],
                          "/usr/share/vulkan/icd.d/intel_icd.json")
+        self.assertEqual(self.portal(dict(TUX_GPU_VENDOR="intel"))["TUX_REUSE_IMPORT"], "1")
 
     def test_nvidia(self):
         for src, icd in [({}, "/usr/share/vulkan/icd.d/nvidia_icd.json"),
@@ -69,6 +71,31 @@ class PortalGraphics(unittest.TestCase):
                     for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
                         self.assertEqual(base[key], str(native))
                         self.assertEqual(client[key], os.pathsep.join(map(str, (native, compat))))
+
+    def test_intel_legacy_manifest_multilib_expansion(self):
+        with tempfile.TemporaryDirectory() as root:
+            native = Path(root) / "intel_icd.json"
+            compat = Path(root) / "intel_icd.i686.json"
+            native.touch()
+            base = self.portal(dict(TUX_GPU_VENDOR="intel", TUX_GPU_ICD=str(native)))
+            self.assertEqual(bridge["client_graphics_env"](base), base)
+            compat.touch()
+            client = bridge["client_graphics_env"](base)
+            for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
+                self.assertEqual(client[key], os.pathsep.join(map(str, (native, compat))))
+            # An Intel fallback environment carries VK_DRIVER_FILES without TUX_GPU_ICD.
+            fallback = self.portal(dict(TUX_GPU_VENDOR="intel", VK_DRIVER_FILES=str(native)))
+            self.assertEqual(bridge["client_graphics_env"](fallback)["VK_DRIVER_FILES"],
+                             os.pathsep.join(map(str, (native, compat))))
+
+    def test_intel_fallback_clears_stale_selection_and_uses_existing_manifest(self):
+        with patch.object(bridge["Path"], "is_file", lambda p: p.name == "intel_icd.json"):
+            result = self.portal(dict(TUX_GPU_VENDOR="intel",
+                                      MESA_VK_DEVICE_SELECT="1002:15bf",
+                                      VK_LOADER_DRIVERS_SELECT="nvidia_icd.json"))
+        self.assertEqual(result["VK_DRIVER_FILES"], "/usr/share/vulkan/icd.d/intel_icd.json")
+        self.assertNotIn("MESA_VK_DEVICE_SELECT", result)
+        self.assertNotIn("VK_LOADER_DRIVERS_SELECT", result)
 
 
 if __name__ == "__main__":

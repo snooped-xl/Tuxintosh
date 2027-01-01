@@ -34,8 +34,8 @@ class Graphics(unittest.TestCase):
         (self.dev / node).touch()
         return str(self.dev / node)
 
-    def select(self, vendor="auto", node=None):
-        return self.api["select_gpu"](vendor, node, dev=self.dev, drm=self.drm, dirs=[self.icd])
+    def select(self, vendor="auto", node=None, **kwargs):
+        return self.api["select_gpu"](vendor, node, dev=self.dev, drm=self.drm, dirs=[self.icd], **kwargs)
 
     def test_mesa_manifest_variants_and_pci(self):
         node = self.add_gpu()
@@ -109,6 +109,36 @@ class Graphics(unittest.TestCase):
                                  DRI_PRIME="pci-0000_08_00_0", TUXINTOSH_RENDER_NODE=node))
             self.assertEqual(self.select()["TUX_GPU_VENDOR"], "intel")
 
+    def test_intel_hybrid_policy_and_aliases(self):
+        prefer = self.api["preferred_gpu_vendor"]
+        self.assertEqual(prefer("i915", {"intel"}, ac_power=False), "intel")
+        self.assertEqual(prefer("xe", {"intel"}, ac_power=False), "intel")
+        for driver in ("i915", "xe"):
+            self.assertEqual(prefer(driver, {"intel", "nvidia"}, ac_power=True), "nvidia")
+            self.assertEqual(prefer(driver, {"intel", "nvidia"}, ac_power=False), "intel")
+        self.assertEqual(prefer("amdgpu", {"amd", "nvidia"}, ac_power=True), "nvidia")
+        self.assertEqual(prefer("amdgpu", {"amd", "nvidia"}, ac_power=False), "amd")
+
+        self.add_gpu("0x8086", "0000:08:00.0", True, 128)
+        self.add_gpu("0x10de", "0000:01:00.0", False, 129)
+        (self.icd / "intel_icd.json").touch()
+        (self.icd / "nvidia_icd.json").touch()
+        on_ac = self.select(display_driver="i915", ac_power=True)
+        self.assertEqual(on_ac["TUX_GPU_VENDOR"], "nvidia")
+        self.assertEqual(on_ac["DRI_PRIME"], "pci-0000_01_00_0")
+        on_battery = self.select(display_driver="i915", ac_power=False)
+        self.assertEqual(on_battery["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(on_battery["DRI_PRIME"], "pci-0000_08_00_0")
+        self.assertEqual(self.select("intel")["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(self.select("anv")["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(self.select("igpu")["TUX_GPU_VENDOR"], "intel")
+
+    def test_intel_only_igpu_alias(self):
+        self.add_gpu("0x8086")
+        (self.icd / "intel_icd.json").touch()
+        self.assertEqual(self.select("igpu")["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(self.select("anv")["TUX_GPU_VENDOR"], "intel")
+
     def test_intel_ignores_legacy_and_lavapipe_manifests(self):
         self.add_gpu("0x8086")
         for name in ("intel_icd.i686.json", "intel_hasvk_icd.json", "lvp_icd.json"):
@@ -123,8 +153,9 @@ class Graphics(unittest.TestCase):
         (self.icd / "intel_icd.json").touch()
         stale = {"DRI_PRIME": "1", "__GLX_VENDOR_LIBRARY_NAME": "nvidia",
                  "__NV_PRIME_RENDER_OFFLOAD": "1", "__EGL_VENDOR_LIBRARY_FILENAMES": "/old/nvidia.json",
-                 "MESA_VK_DEVICE_SELECT": "10de:1f02", "VK_ICD_FILENAMES": "/old.json",
-                 "VK_DRIVER_FILES": "/old.json"}
+                 "MESA_VK_DEVICE_SELECT": "10de:1f02", "VK_LOADER_DRIVERS_SELECT": "nvidia_icd.json",
+                 "VK_ICD_FILENAMES": "/old.json", "VK_DRIVER_FILES": "/old.json",
+                 "__GL_SHADER_DISK_CACHE_SIZE": "4294967296", "LIBGL_ALWAYS_SOFTWARE": "1"}
         selected = self.select("intel")
         env = self.api["graphics_environment"](stale, selected)
         self.assertEqual(stale["DRI_PRIME"], "1")
@@ -133,6 +164,9 @@ class Graphics(unittest.TestCase):
         self.assertNotIn("__NV_PRIME_RENDER_OFFLOAD", env)
         self.assertNotIn("__EGL_VENDOR_LIBRARY_FILENAMES", env)
         self.assertNotIn("MESA_VK_DEVICE_SELECT", env)
+        self.assertNotIn("VK_LOADER_DRIVERS_SELECT", env)
+        self.assertNotIn("__GL_SHADER_DISK_CACHE_SIZE", env)
+        self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", env)
         for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
             self.assertEqual(env[key], selected["TUX_GPU_ICD"])
 

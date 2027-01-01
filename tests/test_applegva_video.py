@@ -41,8 +41,10 @@ class TestAppleGVAVideo(unittest.TestCase):
             hevc_bin = root / "Library/GPUBundles/AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver"
             self.assertEqual(dst_bin.read_bytes(), b"MACHO-DUMMY")
             self.assertEqual(hevc_bin.read_bytes(), b"MACHO-DUMMY")
-            self.assertEqual(dst_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
-            self.assertEqual(hevc_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
+            # Copies keep the verified system extension single-linked.
+            self.assertNotEqual(dst_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
+            self.assertNotEqual(hevc_bin.stat().st_ino, (src / "Contents/MacOS/reims-graphics").stat().st_ino)
+            self.assertEqual((src / "Contents/MacOS/reims-graphics").stat().st_nlink, 1)
 
             gva_data = plistlib.loads((prefs / "com.apple.AppleGVA.plist").read_bytes())
             self.assertIs(gva_data.get("gvaForceAMDKE"), True)

@@ -16,6 +16,7 @@ bool matches_digest(const uint8_t* data, size_t len, const char* expected) {
 }
 
 int main() {
+  using tuxintosh::h264::File;
   using tuxintosh::h264::files;
   using tuxintosh::h264::prepared;
   const char* root = "./guest";
@@ -46,6 +47,26 @@ int main() {
   fs::create_symlink("missing", alt / "reims-graphics.bundle");
   assert(!prepared(root));
   fs::remove(alt / "reims-graphics.bundle");
+  assert(prepared(root));
+  auto copy_bundle = [&](const char* bundle, const File& f) {
+    auto rel = fs::path(f.path).lexically_relative("System/Library/Extensions/reims-graphics.bundle");
+    auto dst = alt / bundle / rel;
+    fs::create_directories(dst.parent_path());
+    fs::copy_file(root / fs::path(f.path), dst, fs::copy_options::overwrite_existing);
+    chmod(dst.c_str(), f.mode);
+    return dst;
+  };
+  for (size_t i = 0; i < 4; ++i) copy_bundle("reims-graphics.bundle", files[i]);
+  auto hevc = alt / "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver";
+  fs::create_directories(hevc.parent_path());
+  fs::copy_file(root / fs::path(files[1].path), hevc, fs::copy_options::overwrite_existing);
+  chmod(hevc.c_str(), files[1].mode);
+  assert(prepared(root));
+  std::fstream(hevc, std::ios::in | std::ios::out).put('!');
+  assert(!prepared(root));
+  std::ofstream(hevc, std::ios::binary) << std::string(files[1].size, '*');
+  assert(prepared(root));
+  fs::remove_all(alt);
   assert(prepared(root));
   assert(chmod(pref.c_str(), 0666) == 0);
   assert(!prepared(root));

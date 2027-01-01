@@ -54,7 +54,11 @@ class GpuPanel final : public QOpenGLWidget, protected QOpenGLFunctions {
   QTimer fencePoll_;
   bool gpuPicture_ = false, importLogged_ = false;
   bool rotate_ = qEnvironmentVariableIntValue("TUX_PANEL_TEXTURE_RING") == 1;
-  const bool flush_ = qEnvironmentVariableIntValue("TUX_PANEL_FLUSH") == 1;
+  // Mesa submits a GL fence only on a flush. Keep the NVIDIA/launcher default,
+  // but make direct GPU import self-sufficient when TUX_PANEL_FLUSH is unset.
+  const bool flush_ = qEnvironmentVariableIsSet("TUX_PANEL_FLUSH")
+      ? qEnvironmentVariableIntValue("TUX_PANEL_FLUSH") == 1
+      : qEnvironmentVariableIntValue("TUX_PANEL_GPU") == 1;
   QSize allocated_;
   QRegion dirty_;
   QRect viewport_;

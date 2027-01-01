@@ -149,12 +149,24 @@ WAYLAND_ENV = {
 def client_graphics_env(base):
     """Allow 32-bit game clients when the distro ships split Vulkan manifests."""
     env = base.copy()
-    primary = Path(env.get("TUX_GPU_ICD") or "")
-    if primary.name in ("radeon_icd.x86_64.json", "intel_icd.x86_64.json", "nvidia_icd.x86_64.json"):
-        compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
-        if compat.is_file():
-            drivers = os.pathsep.join((str(primary), str(compat)))
-            env.update(VK_DRIVER_FILES=drivers, VK_ICD_FILENAMES=drivers)
+    value = env.get("TUX_GPU_ICD") or ""
+    if not value and env.get("TUX_GPU_VENDOR") == "intel":
+        value = env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or ""
+    primary = Path(value.split(os.pathsep, 1)[0]) if value else None
+    compat = None
+    if primary is not None:
+        if primary.name in ("radeon_icd.x86_64.json", "intel_icd.x86_64.json", "nvidia_icd.x86_64.json"):
+            compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
+        elif env.get("TUX_GPU_VENDOR") == "intel" and primary.name in ("intel_icd.x86_64.json", "intel_icd.json"):
+            candidates = (
+                primary.with_name("intel_icd.i686.json"),
+                Path("/usr/lib32/vulkan/icd.d/intel_icd.i686.json"),
+                Path("/usr/lib32/vulkan/icd.d/intel_icd.json"),
+            )
+            compat = next((path for path in candidates if path.is_file() and path != primary), None)
+    if compat is not None and compat.is_file():
+        drivers = os.pathsep.join((str(primary), str(compat)))
+        env.update(VK_DRIVER_FILES=drivers, VK_ICD_FILENAMES=drivers)
     return env
 
 
@@ -2568,6 +2580,24 @@ class Manager:
                         "__GL_SHADER_DISK_CACHE"):
                 env.pop(key, None)
             if vendor == "intel":
+                env.setdefault("TUX_REUSE_IMPORT", "1")
+                for key in ("MESA_VK_DEVICE_SELECT", "MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE",
+                            "VK_LOADER_DEVICE_SELECT", "VK_LOADER_DRIVERS_SELECT",
+                            "VK_LOADER_DRIVERS_DISABLE", "__GL_SHADER_DISK_CACHE_SIZE",
+                            "__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "__GL_GSYNC_ALLOWED",
+                            "__GL_VRR_ALLOWED"):
+                    env.pop(key, None)
+                if not icd:
+                    icd = ((env.get("VK_DRIVER_FILES") or env.get("VK_ICD_FILENAMES") or "")
+                           .split(os.pathsep, 1)[0] or None)
+                if not icd:
+                    for candidate in ("/usr/share/vulkan/icd.d/intel_icd.x86_64.json",
+                                      "/usr/share/vulkan/icd.d/intel_icd.json",
+                                      "/etc/vulkan/icd.d/intel_icd.x86_64.json",
+                                      "/etc/vulkan/icd.d/intel_icd.json"):
+                        if Path(candidate).is_file():
+                            icd = candidate
+                            break
                 icd = icd or "/usr/share/vulkan/icd.d/intel_icd.json"
         if icd:
             env.update(VK_DRIVER_FILES=icd, VK_ICD_FILENAMES=icd)

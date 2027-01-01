@@ -151,10 +151,10 @@ def panel_identity(monitor, drm=Path('/sys/class/drm')):
 MESA_VENDORS = {'amd': 0x1002, 'intel': 0x8086}
 
 
-def _drm_vram_mib(device):
-    # amdgpu exposes the total in sysfs. Intel's i915 does not, so fall back to
-    # the largest nonzero PCI memory BAR (BAR2 holds local memory on discrete
-    # Arc) or a driver-provided local-memory attribute.
+def _drm_vram_mib(device, vendor_id=None):
+    # amdgpu exposes the total in sysfs. Intel's i915 does not, so use a
+    # driver-provided local-memory attribute or Intel's discrete local-memory
+    # BAR2. Do not mistake BAR0 MMIO for VRAM.
     for name in ('mem_info_vram_total', 'lmem_total_bytes', 'vram_total_bytes'):
         path = device / name
         if not path.is_file():
@@ -162,37 +162,54 @@ def _drm_vram_mib(device):
         try:
             total = int(path.read_text())
         except (OSError, ValueError):
+            if vendor_id == 0x8086:
+                continue
             return None
-        if not 0 < total <= 1 << 42:
+        if 0 < total <= 1 << 42:
+            return total >> 20
+        if vendor_id != 0x8086:
             return None
-        return total >> 20
     try:
         lines = (device / 'resource').read_text().splitlines()
     except OSError:
         lines = []
-    bars = []
-    for line in lines:
+
+    def bar_size(line):
         fields = line.split()
         if len(fields) < 3:
-            continue
+            return None
         try:
             start, end = int(fields[0], 16), int(fields[1], 16)
         except ValueError:
-            continue
-        if end >= start:
-            bars.append(end - start + 1)
-    if bars:
-        total = max(bars)
-        if not 0 < total <= 1 << 42:
             return None
-        return total >> 20
+        if end < start:
+            return None
+        total = end - start + 1
+        return total if 0 < total <= 1 << 42 else None
+
+    if vendor_id == 0x8086:
+        total = bar_size(lines[2]) if len(lines) > 2 else None
+        if total:
+            return total >> 20
+        # Some Intel sysfs layouts expose BAR2 through resource2 only. A
+        # missing/zero BAR2 must not fall back to an unrelated small BAR0.
+        try:
+            total = (device / 'resource2').stat().st_size
+        except OSError:
+            total = 0
+        if 0 < total <= 1 << 42:
+            return total >> 20
+        return None
+    bars = [total for line in lines if (total := bar_size(line))]
+    if bars:
+        return max(bars) >> 20
     try:
         total = (device / 'resource2').stat().st_size
     except OSError:
         total = 0
-    if not 0 < total <= 1 << 42:
-        return None
-    return total >> 20
+    if 0 < total <= 1 << 42:
+        return total >> 20
+    return None
 
 
 def _mesa_video_device(env, drm, vendor_id):
@@ -220,11 +237,17 @@ def _mesa_video_device(env, drm, vendor_id):
         pci_id = int((device / 'device').read_text(), 16)
     except (OSError, ValueError):
         return None
-    mib = _drm_vram_mib(device)
+    mib = _drm_vram_mib(device, vendor_id)
     if not mib or mib > 1 << 22:
         return None
 
     probe = dict(env, LC_ALL='C')
+    if vendor_id == 0x8086:
+        for key in ('DRI_PRIME', 'MESA_VK_DEVICE_SELECT', 'VK_LOADER_DEVICE_SELECT',
+                    'MESA_VK_DEVICE_SELECT_FORCE_DEFAULT_DEVICE', 'VK_LOADER_DRIVERS_SELECT',
+                    'VK_LOADER_DRIVERS_DISABLE', 'LIBGL_ALWAYS_SOFTWARE', 'GALLIUM_DRIVER',
+                    'LP_NUM_THREADS'):
+            probe.pop(key, None)
     if env.get('TUX_GPU_ICD'):
         probe.update(VK_DRIVER_FILES=env['TUX_GPU_ICD'], VK_ICD_FILENAMES=env['TUX_GPU_ICD'])
     summary = subprocess.check_output(['/usr/bin/vulkaninfo', '--summary'], env=probe,

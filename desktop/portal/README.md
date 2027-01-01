@@ -118,7 +118,7 @@ The Linux indexer also watches CPU stalls within its own desktop scope when avai
 
 A superseded buffer that no consumer has claimed becomes eligible for a GPU snapshot after 36 ms. The newest unclaimed image has 150 ms outside the active case described above. Claimed buffers wait for the consumer's fence. If the release socket is full, the broker retries the acknowledgement without copying again.
 
-On NVIDIA the bridge can reuse up to four completed imports per Vulkan device for 250 ms each. Each buffer must be at most 12 MiB. The driver needs the same device, queue family, surface, session, layout and Linux open file description. If the kernel cannot confirm the identity, the bridge imports the buffer again. Set `TUX_REUSE_IMPORT=0` to disable reuse.
+On NVIDIA and Intel the bridge can reuse up to four completed imports per Vulkan device for 250 ms each. Each buffer must be at most 12 MiB. The driver needs the same device, queue family, surface, session, layout and Linux open file description. If the kernel cannot confirm the identity, the bridge imports the buffer again. Set `TUX_REUSE_IMPORT=0` to disable reuse.
 
 At 72 Hz on NVIDIA, the display pipe begins readback up to 4.2 ms before the refresh boundary. Presentation and completions still wait for that boundary. Each display has a separate reader. Set `TUX_PREPARE_SCANOUT=0` to restore the previous timing. An explicit `TUX_EARLY_READBACK=1` takes precedence.
 

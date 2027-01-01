@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QOpenGLContext>
 #include <QOpenGLExtraFunctions>
+#include <QStringList>
 
 // Each dedicated Vulkan allocation has one GL pixel unpack buffer. The
 // producer has already finished writing by the time the packet arrives.
@@ -26,13 +27,25 @@ class PanelImports {
 
   bool initialize(QOpenGLContext* ctx) {
     auto* gl = ctx->extraFunctions();
-    // The launcher selects NVIDIA. Until the producer exports a device UUID,
-    // decline multi-GPU NVIDIA configurations rather than guess a match.
-    GLint count = 0;
+    while (gl->glGetError() != GL_NO_ERROR) {}
+    // The launcher selects one GPU. NVIDIA uses a single device check; Intel
+    // Mesa also supports GL_EXT_memory_object_fd and is matched by the render
+    // node selected through DRI_PRIME.
+    const QByteArray vendor(reinterpret_cast<const char*>(gl->glGetString(GL_VENDOR)));
+    const bool nvidia = vendor.startsWith("NVIDIA");
+    const bool intel = vendor.startsWith("Intel");
     if (!ctx->hasExtension("GL_EXT_memory_object") || !ctx->hasExtension("GL_EXT_memory_object_fd") ||
-        !QByteArray(reinterpret_cast<const char*>(gl->glGetString(GL_VENDOR))).startsWith("NVIDIA") ||
-        QDir("/proc/driver/nvidia/gpus").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size() != 1)
+        (!nvidia && !intel) ||
+        (nvidia && QDir("/proc/driver/nvidia/gpus").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size() != 1))
       return false;
+    if (intel) {
+      const int nodes = QDir("/dev/dri").entryList(QStringList() << QStringLiteral("renderD*"),
+                                                  QDir::Files | QDir::System).size();
+      if (nodes > 1 && (qgetenv("TUXINTOSH_RENDER_NODE").isEmpty() ||
+                        qgetenv("DRI_PRIME").isEmpty()))
+        return false;
+    }
+    GLint count = 0;
     gl->glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
     if (count != 1 || gl->glGetError() != GL_NO_ERROR) return false;
     create_ = reinterpret_cast<decltype(create_)>(ctx->getProcAddress("glCreateMemoryObjectsEXT"));
@@ -111,6 +124,7 @@ class PanelImports {
     if ((!create_ || !destroy_ || !parameter_ || !import_ || !storage_) && !initialize(ctx))
       return false;
     auto* gl = ctx->extraFunctions();
+    while (gl->glGetError() != GL_NO_ERROR) {}
     poll(gl);
     auto& page = pages_[frame->info.slot / 2];
     if (page.fence || frame->owner->gpuDisabled || gl->glGetError() != GL_NO_ERROR) return false;

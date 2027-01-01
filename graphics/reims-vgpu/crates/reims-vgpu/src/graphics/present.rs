@@ -293,9 +293,7 @@ impl<P: Platform> PresentQueue<P> {
     #[cfg(target_os = "linux")]
     pub(super) fn panel_ready(&self, writers: &[RgfxSurfaceWriter]) -> bool {
         let state = self.state.lock();
-        writers.iter().all(|w| {
-            state.finished.get(&w.queue_obj_id).is_some_and(|&done| done >= w.seqno)
-        })
+        writers.iter().all(|w| written(&state.finished, &state.submitted, &state.apart, w))
     }
 
     /// The presents of the displays `presented` shows, display `i` by `presented[i]`.
