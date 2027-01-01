@@ -7,6 +7,17 @@
 #include <QOpenGLExtraFunctions>
 #include <QStringList>
 
+// Drain stale GL errors without hanging the GUI thread on a lost context.
+inline bool drainPanelGlErrors(QOpenGLExtraFunctions* gl) {
+  constexpr GLenum kContextLost = 0x0507;
+  for (int i = 0; i < 32; ++i) {
+    const GLenum error = gl->glGetError();
+    if (error == GL_NO_ERROR) return true;
+    if (error == kContextLost) return false;
+  }
+  return false;
+}
+
 // Each dedicated Vulkan allocation has one GL pixel unpack buffer. The
 // producer has already finished writing by the time the packet arrives.
 // The reverse direction needs a GPU fence, even if a swap is skipped.
@@ -27,7 +38,7 @@ class PanelImports {
 
   bool initialize(QOpenGLContext* ctx) {
     auto* gl = ctx->extraFunctions();
-    while (gl->glGetError() != GL_NO_ERROR) {}
+    if (!drainPanelGlErrors(gl)) return false;
     // The launcher selects one GPU. NVIDIA uses a single device check; Intel
     // Mesa also supports GL_EXT_memory_object_fd and is matched by the render
     // node selected through DRI_PRIME.
@@ -124,7 +135,7 @@ class PanelImports {
     if ((!create_ || !destroy_ || !parameter_ || !import_ || !storage_) && !initialize(ctx))
       return false;
     auto* gl = ctx->extraFunctions();
-    while (gl->glGetError() != GL_NO_ERROR) {}
+    if (!drainPanelGlErrors(gl)) return false;
     poll(gl);
     auto& page = pages_[frame->info.slot / 2];
     if (page.fence || frame->owner->gpuDisabled || gl->glGetError() != GL_NO_ERROR) return false;

@@ -1206,7 +1206,7 @@ void* volume_main(void* arg) {
     if (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
       ssize_t n = read(in, record, sizeof record);
       if (n == 0) break;  // the driver closed the device: nothing left to relay
-      if (n < 0 && errno != EAGAIN && errno != EINTR) continue;
+      if (n < 0 && errno != EAGAIN && errno != EINTR) break;
       if (n == static_cast<ssize_t>(sizeof record)) {
         uint32_t magic;
         memcpy(&magic, record, 4);

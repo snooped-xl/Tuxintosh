@@ -935,10 +935,9 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
   if (dir_only && !S_ISDIR(st.st_mode)) return Sys::fail(d::ENOTDIR_);
   // Tuxintosh: keep ATTR_CMN_USERACCESS consistent with access(2) here,
   // including when neither the owner nor the mode was requested separately.
-  const bool apps_access = (common & 0x200000u) && S_ISDIR(st.st_mode) &&
-                           d::mac_applications_dir(host_path, fd);
-  bool need_owner = apps_access || (common & (0x8000u | 0x10000u)) != 0;
-  bool need_mode = apps_access || (common & 0x20000u) != 0;
+  const bool user_access = (common & 0x200000u) != 0;
+  bool need_owner = user_access || (common & (0x8000u | 0x10000u)) != 0;
+  bool need_mode = user_access || (common & 0x20000u) != 0;
   if (pin.fd >= 0 && !S_ISLNK(st.st_mode) && (need_owner || need_mode)) {
     // O_PATH cannot use fgetxattr. Keep owner and mode on this same inode.
     char proc[32];
@@ -1068,7 +1067,7 @@ Sys pack_getattrlist(const char* host_path, const char* guest_path, const uint32
       case 0x100000: o.put32(document); break;
       case 0x200000: {  // Tuxintosh: user access, R|W|X
         const auto& cr = proc::cred();
-        o.put32(apps_access ? d::guest_access_bits(st, host_path, fd, cr.euid, cr.egid) : 7);
+        o.put32(d::guest_access_bits(st, host_path, fd, cr.euid, cr.egid));
         break;
       }
       case 0x400000: {  // ATTR_CMN_EXTENDED_SECURITY
@@ -2233,6 +2232,12 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_chmod: case B_fchmodat: {
       bool isat = n == B_fchmodat;
       if ((e = at(isat ? static_cast<int64_t>(a[0]) : d::AT_FDCWD_, a[isat ? 1 : 0], true, hp))) { *out = Sys::fail(e); return true; }
+      struct stat st;
+      if (stat(hp, &st)) { *out = Sys::fail(d::err(errno)); return true; }
+      d::apply_guest_mode(st, hp, -1, true, true, false);
+      const auto who = proc::cred().euid;
+      if (who && who != st.st_uid) { *out = Sys::fail(d::EPERM_); return true; }
+      if (d::get_guest_flags(hp, -1, true) & 0x60006u) { *out = Sys::fail(d::EPERM_); return true; }
       int r = d::set_guest_mode(hp, -1, static_cast<uint32_t>(a[isat ? 2 : 1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
@@ -2241,14 +2246,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
       EventMetadata event;
       int fd = static_cast<int>(a[0]);
       if ((e = event.bind(fd))) { *out = Sys::fail(e); return true; }
+      struct stat st;
       if (event.file()) {
-        struct stat st;
         if (stat(event.file(), &st)) { *out = Sys::fail(d::err(errno)); return true; }
         d::apply_guest_mode(st, event.file(), -1, true, true, false);
-        const auto who = proc::cred().euid;
-        if (who && who != st.st_uid) { *out = Sys::fail(d::EPERM_); return true; }
         fd = -1;
+      } else {
+        if (fstat(fd, &st)) { *out = Sys::fail(d::err(errno)); return true; }
+        d::apply_guest_mode(st, nullptr, fd, true, true, false);
       }
+      const auto who = proc::cred().euid;
+      if (who && who != st.st_uid) { *out = Sys::fail(d::EPERM_); return true; }
+      if (d::get_guest_flags(event.file(), fd, true) & 0x60006u) { *out = Sys::fail(d::EPERM_); return true; }
       int r = d::set_guest_mode(event.file(), fd, static_cast<uint32_t>(a[1]));
       *out = r ? Sys::fail(r) : Sys::ok();
       return true;
@@ -2276,7 +2285,7 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::fail(d::EPERM_);
         return true;
       }
-      if (event.file() && proc::cred().euid && gid != UINT32_MAX && gid != st.st_gid &&
+      if (proc::cred().euid && gid != UINT32_MAX && gid != st.st_gid &&
           gid != proc::cred().egid) { *out = Sys::fail(d::EPERM_); return true; }
       int err_own = d::set_owner(fd >= 0 ? nullptr : hp, fd, uid == 0xffffffffu ? st.st_uid : uid,
                                  gid == 0xffffffffu ? st.st_gid : gid, follow);

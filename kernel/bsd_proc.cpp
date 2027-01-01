@@ -68,7 +68,8 @@ void task_counters(int pid, uint8_t* b) {
 
 Sys copy_out(uint64_t buf, uint64_t cap, const void* src, size_t len) {
   if (cap < len) return Sys::fail(d::ENOMEM_);
-  memcpy(reinterpret_cast<void*>(buf), src, len);
+  if (!vm::range_in_guest(buf, len) || !::idroid::trap::copy_out(buf, src, len))
+    return Sys::fail(d::EFAULT_);
   return Sys::ok(len);
 }
 
@@ -157,14 +158,17 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
       proc::cred_of_pid(pid, &cr);  // the target's ids
       // struct proc_bsdinfo (136 bytes) and struct proc_taskinfo (96 bytes), as XNU lays them
       // out; PROC_PIDTASKALLINFO is the one followed by the other.
+      proc::Info pinfo{};
+      const bool exited_pid = proc::info_of_pid(self, &pinfo) && pinfo.exited;
       auto bsdinfo = [&](uint8_t* b) {
-        uint32_t v[12] = {0x10 /*LP64*/, 2 /*SRUN*/, 0, static_cast<uint32_t>(self),
+        uint32_t v[12] = {0x10 /*LP64*/, exited_pid ? 5u : 2u /*SZOMB/SRUN*/, 0,
+                          static_cast<uint32_t>(self),
                           static_cast<uint32_t>(target_ppid), cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid,
                           cr.svgid};
         memcpy(b, v, 48);
         strncpy(reinterpret_cast<char*>(b + 48), exe_name(target_path), 16);
         strncpy(reinterpret_cast<char*>(b + 64), exe_name(target_path), 32);
-        uint32_t pgid = static_cast<uint32_t>(self);
+        uint32_t pgid = static_cast<uint32_t>(proc::pgid_of(self));
         uint32_t nfiles = guest_tcp::count(pid);
         memcpy(b + 96, &nfiles, 4);
         memcpy(b + 100, &pgid, 4);
@@ -193,7 +197,7 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
         case 13: {  // PROC_PIDT_SHORTBSDINFO
           uint8_t b[64] = {};
           uint32_t v[4] = {static_cast<uint32_t>(self), static_cast<uint32_t>(target_ppid),
-                           static_cast<uint32_t>(self), 2};
+                           static_cast<uint32_t>(proc::pgid_of(self)), exited_pid ? 5u : 2u};
           memcpy(b, v, 16);
           strncpy(reinterpret_cast<char*>(b + 16), exe_name(target_path), 16);
           uint32_t tail[7] = {0x10 /*LP64*/, cr.euid, cr.egid, cr.ruid, cr.rgid, cr.svuid, cr.svgid};
@@ -201,10 +205,9 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
           return copy_out(buf, cap, b, sizeof b);
         }
         case 11: {  // PROC_PIDPATHINFO: copies the NUL-terminated path and returns 0
-          size_t len = strlen(target_path) + 1;
-          if (cap < len) return Sys::fail(d::ENOMEM_);
-          memcpy(reinterpret_cast<void*>(buf), target_path, len);
-          return Sys::ok(0);
+          const size_t len = strlen(target_path) + 1;
+          Sys r = copy_out(buf, cap, target_path, len);
+          return r.err ? r : Sys::ok();
         }
         case 18: {  // PROC_PIDT_BSDINFOWITHUNIQID: proc_bsdinfo + proc_uniqidentifierinfo
           uint8_t b[192] = {};
@@ -248,10 +251,11 @@ Sys proc_info(Ctx& c, const uint64_t* a) {
     }
     case 9: {  // PIDRUSAGE (proc_pid_rusage): rusage_info_v0..v6, all zero
       static const uint32_t kSizes[7] = {96, 144, 160, 248, 296, 304, 464};
+      static const uint8_t zero[464] = {};
       if (flavor < 0 || flavor > 6) return Sys::fail(d::EINVAL_);
       if (!proc::path_of(pid, nullptr, 0)) return Sys::fail(d::ESRCH_);
-      memset(reinterpret_cast<void*>(buf), 0, kSizes[flavor]);
-      return Sys::ok();
+      Sys r = copy_out(buf, cap, zero, kSizes[flavor]);
+      return r.err ? r : Sys::ok();
     }
     // Tuxintosh: the calls that end or signal another process. launchd ends a job with
     // proc_terminate or proc_terminate_delegate. Without them launchd left the job running, and

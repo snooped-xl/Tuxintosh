@@ -67,15 +67,15 @@ fi
 
 detect_distro_install_cmd() {
     if command -v pacman >/dev/null 2>&1; then
-        echo "sudo pacman -S --needed hyprland gtk-layer-shell qt6-wayland python-gobject gtk3"
+        echo "sudo pacman -S --needed hyprland gtk-layer-shell qt6-wayland python-gobject gtk3 xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland"
     elif command -v dnf >/dev/null 2>&1; then
-        echo "sudo dnf install hyprland gtk-layer-shell qt6-qtwayland python3-gobject gtk3"
+        echo "sudo dnf install hyprland gtk-layer-shell qt6-qtwayland python3-gobject gtk3 xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland"
     elif command -v apt-get >/dev/null 2>&1; then
-        echo "sudo apt install hyprland libgtk-layer-shell0 qt6-wayland python3-gi gir1.2-gtk-3.0"
+        echo "sudo apt install hyprland libgtk-layer-shell0 qt6-wayland python3-gi gir1.2-gtk-3.0 xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland"
     elif command -v zypper >/dev/null 2>&1; then
-        echo "sudo zypper install hyprland libgtk-layer-shell0 qt6-wayland python3-gobject gtk3"
+        echo "sudo zypper install hyprland libgtk-layer-shell0 qt6-wayland python3-gobject gtk3 xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland"
     else
-        echo "Install Hyprland (start-hyprland + hyprctl), gtk-layer-shell, qt6-wayland, and python3-gobject/GTK 3 using your package manager."
+        echo "Install Hyprland (start-hyprland + hyprctl), gtk-layer-shell, qt6-wayland, python3-gobject/GTK 3, and xdg-desktop-portal with its GTK and Hyprland backends using your package manager."
     fi
 }
 
@@ -90,6 +90,11 @@ check_prereqs() {
     if ! /usr/bin/python3 -c "import ctypes; ctypes.CDLL('libgtk-layer-shell.so.0')" >/dev/null 2>&1; then
         missing+=("gtk-layer-shell")
     fi
+    for portal in xdg-desktop-portal xdg-desktop-portal-gtk xdg-desktop-portal-hyprland; do
+        if [[ ! -x "/usr/libexec/$portal" && ! -x "/usr/lib/$portal" ]]; then
+            missing+=("$portal")
+        fi
+    done
 
     if (( ${#missing[@]} > 0 )); then
         echo "[missing] Prerequisites not yet installed:"

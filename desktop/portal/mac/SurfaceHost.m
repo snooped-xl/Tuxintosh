@@ -1287,6 +1287,14 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
                                 int w=[only.lastApplied[@"width"] intValue];
                                 int h=[only.lastApplied[@"height"] intValue];
                                 only.lastMetadata=json;
+                                if(w>=1 && h>=1 && w<=4096 && h<=4096 && w<16){
+                                    // Ignore tiny DMA helper surfaces without retrying forever.
+                                    only.sequence=fastSeq;
+                                    only.metadataPresented=YES;
+                                    singleWinIno=wst.st_ino;
+                                    lastChange=st.st_mtimespec;
+                                    return;
+                                }
                                 if(w>=1 && h>=1 && w<=4096 && h<=4096 &&
                                    [only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)fastSeq]){
                                     only.sequence=fastSeq;
@@ -1307,6 +1315,13 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
                                         only.lastApplied=d;
                                     }
                                     only.lastMetadata=json;
+                                    if(w<16){
+                                        only.sequence=seq;
+                                        only.metadataPresented=YES;
+                                        singleWinIno=wst.st_ino;
+                                        lastChange=st.st_mtimespec;
+                                        return;
+                                    }
                                     if([only present:nil size:NSMakeSize(w,h) dmaSequence:(uint32_t)seq]){
                                         only.sequence=seq;
                                         only.metadataPresented=YES;
@@ -1394,6 +1409,12 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
             if(seq<=view.sequence)continue;
             NSSize size=NSMakeSize(w,h);
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
+            if(dma && w<16) {
+                // Tiny helper surfaces cannot carry the 16x1 GPU control row.
+                // Retire their sequence instead of retrying the same frame forever.
+                if(view){view.sequence=seq;view.lastMetadata=json;view.metadataPresented=YES;}
+                continue;
+            }
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
                                                  4UL*w*h,nil,w,d[@"shm_inode"]);
             if((!dma && (!pixels || pixels.length!=4UL*w*h)) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
@@ -1536,7 +1557,8 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
         [app addItemWithTitle:[@"Quit " stringByAppendingString:name] action:@selector(terminate:) keyEquivalent:@"q"];
     NSString *appID=bridgeField(bundle, @"AppID");
     terminal=[name.lowercaseString isEqual:@"kitty"] || [appID.lowercaseString isEqual:@"kitty"] ||
-        [appID hasPrefix:@"file-"] || [bridgeField(bundle, @"Terminal") boolValue];
+        [bridgeField(bundle, @"TerminalEmulator") boolValue] ||
+        [bridgeField(bundle, @"Terminal") boolValue];
     NSMenu *edit=[[NSMenu alloc] initWithTitle:@"Edit"];
     [main addItemWithTitle:@"Edit" action:NULL keyEquivalent:@""].submenu=edit;
     NSEventModifierFlags flags=NSEventModifierFlagCommand|(terminal?NSEventModifierFlagShift:0);

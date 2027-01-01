@@ -38,6 +38,27 @@ class DesktopTokens(unittest.TestCase):
                         self.assertEqual(agent.read_bytes(), disabled if mode == "system" else original)
                         self.assertEqual((cache.read_bytes(), daemon.read_bytes()), baseline)
                     self.assertEqual(agent.read_bytes(), original)
+                # A previous boot's crash-loop evidence selects the system
+                # service unless the user explicitly asked for normal mode.
+                log = lib.parent.parent / "private/var/log/com.apple.xpc.launchd/launchd.log"
+                log.parent.mkdir(parents=True)
+                log.write_text(
+                    "2027-01-01 15:27:34.899370 (user/501/com.apple.ctkd [484]) "
+                    "<Notice>: service has crashed 18 times in a row (last was dirty)\n")
+                self.assertTrue(m._ctkd_crashing(lib.parent.parent))
+                with patch.dict(os.environ, {}, clear=True), m.selected_events(lib.parent.parent):
+                    self.assertEqual(agent.read_bytes(), disabled)
+                self.assertEqual(agent.read_bytes(), original)
+                with patch.dict(os.environ, TUX_CTK_MODE="normal"), m.selected_events(lib.parent.parent):
+                    self.assertEqual(agent.read_bytes(), original)
+                # Rotated logs retain the evidence after launchd.log rotates.
+                rotated = log.with_name(log.name + ".1")
+                log.replace(rotated)
+                log.write_text("current log is clean\n")
+                self.assertTrue(m._ctkd_crashing(lib.parent.parent))
+                log.write_text("no crashes here\n")
+                rotated.unlink()
+                self.assertFalse(m._ctkd_crashing(lib.parent.parent))
                 cache.write_bytes(b"unrecognized")
                 with patch.dict(os.environ, TUX_CTK_MODE="system"), m.selected_events(lib.parent.parent):
                     self.assertEqual(agent.read_bytes(), original)

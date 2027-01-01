@@ -81,6 +81,18 @@ class IntelGPUInventory(unittest.TestCase):
             f.truncate(8192 << 20)
         self.assertEqual(video_device(self.env, self.drm), (NAME, 8192))
 
+    def test_intel_rejects_small_bar2_aperture(self):
+        device = self.drm / 'renderD128/device'
+        device.joinpath('resource').write_text(
+            '0x00000000fb000000 0x00000000fbffffff 0x0000000000140204\n'
+            '0x0000000000000000 0x0000000000000000 0x0000000000000000\n'
+            '0x0000000000000000 0x000000000fffffff 0x000000000014220c\n')
+        self.assertIsNone(video_device(self.env, self.drm))
+        device.joinpath('resource').unlink()
+        with open(device / 'resource2', 'wb') as f:
+            f.truncate(256 << 20)
+        self.assertIsNone(video_device(self.env, self.drm))
+
     def test_inventory_probe_clears_inherited_selection_overrides(self):
         env = dict(self.env, DRI_PRIME='pci-0000_02_00_0',
                    MESA_VK_DEVICE_SELECT='1002:73ff', VK_LOADER_DEVICE_SELECT='1002:73ff',

@@ -80,6 +80,36 @@ class PanelEgl(unittest.TestCase):
             self.assertNotIn("__GL_SYNC_TO_VBLANK", env)
             self.assertNotIn("QT_XCB_GL_INTEGRATION", env)
 
+    def test_non_paced_launches_clear_inherited_panel_transport(self):
+        run = launch["run_desktop"]
+        gpu = dict(TUX_GPU_VENDOR="intel", TUX_GPU_ICD="/fixture.json")
+        panel = dict(TUX_PANEL_SHARED="1", TUX_PANEL_PAIR="1", TUX_PANEL_GPU="1",
+                     TUX_PANEL_FLUSH="1", TUX_PANEL_HOST_IMMEDIATE="1")
+        for label, extra, unpaced in (
+                ("x11", dict(XDG_SESSION_TYPE="x11"), False),
+                ("no-wayland", dict(XDG_SESSION_TYPE="wayland"), False),
+                ("unpaced", dict(XDG_SESSION_TYPE="wayland", WAYLAND_DISPLAY="fixture"), True)):
+            source = dict(TUX_DESKTOP="0", **panel, **extra)
+            if label == "no-wayland":
+                source["WAYLAND_DISPLAY"] = ""
+            args = SimpleNamespace(display_only=False, software=False, gpu="auto", rate=180,
+                                   unpaced=unpaced, size="1920x1080", diagnostic=False,
+                                   secondary=None, apps_only=False)
+            with (self.subTest(label=label), patch.dict(os.environ, source, clear=True),
+                  patch.dict(run.__globals__, signal=Mock(), note=Mock(), desktop_scope=Mock(),
+                             select_gpu=Mock(return_value=gpu), begin_gpu=Mock(),
+                             stop=Mock(), default_pages=Mock(return_value=True), SCRATCH=Mock()),
+                  patch.object(Path, "is_file", lambda p: p.name == "reims-graphics"),
+                  patch.object(runpy, "run_path", side_effect=OSError),
+                  patch.object(os, "open"), patch.object(os, "close"),
+                  patch.object(subprocess, "run", return_value=SimpleNamespace(returncode=0)),
+                  patch.object(subprocess, "Popen", side_effect=StopIteration) as window):
+                with self.assertRaises(StopIteration):
+                    run(args, None, Mock(), [])
+                env = window.call_args.kwargs["env"]
+                for key in panel:
+                    self.assertNotIn(key, env, key)
+
     def test_application_and_login_default_to_glx_even_if_egl_probe_would_pass(self):
         for platform in ("xcb", "xcb;wayland"):
             for value in (None, "0"):

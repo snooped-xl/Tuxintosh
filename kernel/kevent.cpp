@@ -1745,6 +1745,7 @@ int workloop_collect(uint64_t id, uint64_t changes, int nchanges, uint64_t list,
                      uint32_t thread) {
   KevHold h;
   int kq = find_workloop(id, true);
+  if (kq < 0) return 0;
   // One servicer at a time: another thread finds nothing to do. Its request is spent
   // (the servicer rescans for work when it finishes), or later activations would see
   // a request outstanding forever and never ask for a thread. Its changes still apply:

@@ -30,6 +30,8 @@ class TestAppleGVAVideo(unittest.TestCase):
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_bytes(content)
 
+            (src / "Contents/MacOS/reims-graphics").chmod(0o755)
+
             prefs = root / "Library/Preferences"
             prefs.mkdir(parents=True, exist_ok=True)
             global_p = prefs / ".GlobalPreferences.plist"
@@ -57,6 +59,14 @@ class TestAppleGVAVideo(unittest.TestCase):
 
             # Second call is idempotent.
             self.assertTrue(tux_launch.ensure_applegva_video(root))
+
+            # A byte-identical copy with the wrong mode must be repaired: the
+            # kernel checks the exact mode before accepting the driver.
+            dst_bin.chmod(0o644)
+            hevc_bin.chmod(0o644)
+            self.assertTrue(tux_launch.ensure_applegva_video(root))
+            self.assertEqual(dst_bin.stat().st_mode & 0o7777, 0o755)
+            self.assertEqual(hevc_bin.stat().st_mode & 0o7777, 0o755)
 
     def test_ensure_applegva_video_noop_without_bundle(self):
         with tempfile.TemporaryDirectory() as tmp:

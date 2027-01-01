@@ -1649,7 +1649,14 @@ int make_entry(uint64_t* size, uint64_t offset, uint32_t permission, uint32_t pa
     LocalMap lm;
     const bool covered = find_local_covering(addr, len, &lm);
     if (covered) {
-      if (want_copy && lm.lo == addr && lm.file_off == 0 && lm.cow_ro && lm.immutable) {
+      bool exact_snapshot = want_copy && lm.lo == addr && lm.hi == addr + len &&
+                            lm.file_off == 0 && lm.cow_ro && lm.immutable;
+      if (exact_snapshot) {
+        uint64_t eidx = static_cast<uint64_t>(lm.entry_id), eoff = 0, elen = 0;
+        Entry ent{};
+        exact_snapshot = resolve_range(eidx, eoff, 0, elen, ent, false) && elen == len;
+      }
+      if (exact_snapshot) {
         if (retain_snapshot(lm)) {  // Tuxintosh
           *size = len;
           *name = port_for(lm.entry_id, no_write);
@@ -1786,7 +1793,7 @@ int map_entry(uint64_t index, uint64_t* addr_io, uint64_t size, uint64_t mask, u
   // Reserve the range like an anonymous allocation, then put the object there.
   int kr = vm::map_anon(&addr, len, mask, flags, PROT_NONE);
   if (kr) { snapshot::close_backing(fd); return kr; }  // Tuxintosh
-  int prot = cur_prot ? cur_prot : PROT_READ;
+  int prot = cur_prot & 7;
   // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
   // LocalMap so immediate client `mach_vm_copy` (e.g. CSStore moving into a tagged heap
   // range) stays zero-copy; any guest write transparently unprotects via on_write_fault().
@@ -2062,7 +2069,7 @@ int map_entry_remote(int target_task, uint64_t index, uint64_t* addr_io, uint64_
     rm.state.store(3, std::memory_order_relaxed);
     rm.target_task.store(target_task, std::memory_order_relaxed);
     rm.entry_id = static_cast<int32_t>(index);
-    rm.prot = cur_prot ? (cur_prot & 7) : (PROT_READ | PROT_WRITE);
+    rm.prot = cur_prot & 7;
     rm.addr.store(addr, std::memory_order_relaxed);
     rm.end.store(addr + len, std::memory_order_relaxed);
     rm.offset = offset;

@@ -57,6 +57,31 @@ class TestLinuxAppsElectron(unittest.TestCase):
             # Re-running must not duplicate flags or feature entries.
             self.assertEqual(linux_apps.wayland_argv(app, argv), argv)
 
+    def test_detects_chromium_wrapper_by_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "helium-bundle"
+            root.mkdir()
+            (root / "helium").write_bytes(b"ELF fixture")
+            wrapper = Path(tmp) / "custom-browser"
+            wrapper.write_text(
+                "#!/bin/bash\n"
+                "export CHROME_VERSION_EXTRA=\"Arch Linux\"\n"
+                "CHROME_WRAPPER=\"$(readlink -f \"$0\")\"\n"
+                "export CHROME_WRAPPER\n"
+                "HERE=\"$(dirname \"$CHROME_WRAPPER\")\"\n"
+                "exec \"$HERE/helium\" \"$@\"\n",
+                encoding="utf-8")
+            wrapper.chmod(0o755)
+            app = {"desktop_id": "org.example.custom.desktop", "name": "Custom Browser",
+                   "terminal": False, "categories": []}
+            self.assertTrue(linux_apps.looks_chromium(app, [str(wrapper)]))
+            self.assertTrue(linux_apps.supports_native_wayland(app, [str(wrapper)]))
+            self.assertFalse(linux_apps.needs_xwayland(app, [str(wrapper)]))
+            argv = linux_apps.wayland_argv(app, [str(wrapper)])
+            self.assertIn("--ozone-platform=wayland", argv)
+            self.assertIn("--enable-gpu-rasterization", argv)
+            self.assertIn("--disable-features=Vulkan", argv)
+
     def test_detects_runtime_layout_without_app_name(self):
         with tempfile.TemporaryDirectory() as tmp:
             for marker in (Path("resources") / "app.asar", Path("chrome-sandbox")):
@@ -75,6 +100,19 @@ class TestLinuxAppsElectron(unittest.TestCase):
                     out = linux_apps.wayland_argv(app, [str(exe)])
                     self.assertIn("--enable-gpu-rasterization", out)
                     self.assertIn("--disable-features=Vulkan", out)
+
+    def test_terminal_emulator_category_sets_plist_flag(self):
+        import plistlib
+        item = {"desktop_id": "foot.desktop", "name": "Foot", "categories": "System;TerminalEmulator;",
+                "keywords": ["foot"], "terminal": False, "mime": "", "exec": "foot",
+                "path": "", "icon": "foot", "try_exec": "", "startup_wm_class": ""}
+        plist = plistlib.loads(linux_apps.info_plist(item, 123, "Foot.app"))
+        self.assertTrue(plist["TuxintoshTerminalEmulator"])
+        self.assertFalse(plist["TuxintoshTerminal"])
+        regular = dict(item, desktop_id="org.example.editor.desktop", name="Editor",
+                       categories="Utility;TextEditor;")
+        plist = plistlib.loads(linux_apps.info_plist(regular, 124, "Editor.app"))
+        self.assertFalse(plist["TuxintoshTerminalEmulator"])
 
     def test_ignores_non_electron_shell_wrapper(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -97,6 +135,53 @@ class TestLinuxAppsElectron(unittest.TestCase):
             script = Path(tmp) / "script"
             script.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
             self.assertIsNone(linux_apps.elf_needed(script))
+
+    def test_reconciles_old_intel_launchd_cache_without_dropping_kept_jobs(self):
+        import plistlib
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            xpc = root / "System/Library/xpc"
+            xpc.mkdir(parents=True)
+            (root / "System/Library/LaunchDaemons.orig").mkdir(parents=True)
+            (root / "System/Library/LaunchDaemons").mkdir()
+            (root / "System/Library/LaunchAgents").mkdir()
+            jobs = {
+                "/System/Library/LaunchDaemons/com.apple.audiomxd.plist":
+                    {"Label": "com.apple.audiomxd"},
+                "/System/Library/LaunchDaemons/com.apple.AirPlayXPCHelper.plist":
+                    {"Label": "com.apple.AirPlayXPCHelper"},
+                "/System/Library/LaunchDaemons/com.apple.loginwindow.plist":
+                    {"Label": "com.apple.loginwindow"},
+                "/System/Library/LaunchDaemons/com.apple.mobileassetd.plist":
+                    {"Label": "com.apple.mobileassetd"},
+                "/System/Library/LaunchDaemons/com.apple.powerd.plist":
+                    {"Label": "com.apple.powerd"},
+                "/System/Library/LaunchDaemons/com.apple.metadata.mds.index.plist":
+                    {"Label": "com.apple.metadata.mds.index"},
+                "/System/Library/LaunchAgents/com.apple.homed.plist":
+                    {"Label": "com.apple.homed"},
+            }
+            cache = xpc / "launchd.plist"
+            cache.write_bytes(plistlib.dumps({"LaunchDaemons": jobs}, fmt=plistlib.FMT_BINARY,
+                                             sort_keys=False))
+            for key in jobs:
+                target = root / key.lstrip("/")
+                target.write_text("job")
+            plugin = root / "System/Library/Audio/Plug-Ins/HAL/BTAudioHALPlugin.driver"
+            plugin.mkdir(parents=True)
+            self.assertEqual(linux_apps.ensure_intel_launchd(root), 3)
+            result = plistlib.loads(cache.read_bytes())["LaunchDaemons"]
+            for removed in ("audiomxd", "AirPlayXPCHelper", "homed"):
+                self.assertFalse(any(removed in key for key in result))
+            for kept in ("loginwindow", "mobileassetd", "powerd", "mds.index"):
+                self.assertTrue(any(kept in key for key in result), kept)
+            self.assertFalse((root / "System/Library/LaunchDaemons/com.apple.audiomxd.plist").exists())
+            self.assertTrue((root / "System/Library/LaunchDaemons/com.apple.loginwindow.plist").exists())
+            self.assertFalse(plugin.exists())
+            self.assertTrue((root / "System/Library/Audio/Plug-Ins/HAL (disabled by Apfelkern)"
+                             / "BTAudioHALPlugin.driver").is_dir())
+            # Idempotent after migration.
+            self.assertEqual(linux_apps.ensure_intel_launchd(root), 0)
 
     def test_portal_and_client_preexec_helpers_spawn_cleanly(self):
         # Verify owned files have no undefined globals inside preexec callbacks.

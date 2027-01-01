@@ -181,8 +181,22 @@ class Graphics(unittest.TestCase):
         self.assertNotIn("VK_LOADER_DRIVERS_SELECT", env)
         self.assertNotIn("__GL_SHADER_DISK_CACHE_SIZE", env)
         self.assertNotIn("LIBGL_ALWAYS_SOFTWARE", env)
+        self.assertEqual(env["DISABLE_LAYER_NV_OPTIMUS_1"], "1")
+        self.assertIn("VK_LAYER_NV_optimus", env["VK_LOADER_LAYERS_DISABLE"])
         for key in ("VK_DRIVER_FILES", "VK_ICD_FILENAMES"):
             self.assertEqual(env[key], selected["TUX_GPU_ICD"])
+
+    def test_mesa_graphics_environment_disables_nvidia_optimus_layers(self):
+        selected = dict(TUX_GPU_VENDOR="amd", TUX_GPU_ICD="/icd/radeon_icd.json")
+        stale = {"VK_LOADER_LAYERS_DISABLE": "VK_LAYER_existing"}
+        env = self.api["graphics_environment"](stale, selected)
+        self.assertEqual(env["DISABLE_LAYER_NV_OPTIMUS_1"], "1")
+        self.assertEqual(env["VK_LOADER_LAYERS_DISABLE"],
+                         "VK_LAYER_existing,VK_LAYER_NV_optimus,VK_LAYER_NV_present")
+        nvidia = self.api["graphics_environment"](
+            stale, dict(TUX_GPU_VENDOR="nvidia", TUX_GPU_ICD="/icd/nvidia_icd.json"))
+        self.assertNotIn("DISABLE_LAYER_NV_OPTIMUS_1", nvidia)
+        self.assertEqual(nvidia["VK_LOADER_LAYERS_DISABLE"], "VK_LAYER_existing")
 
     def test_heap_policy(self):
         guest = self.api["mac_heap_defaults"]

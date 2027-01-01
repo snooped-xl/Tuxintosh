@@ -22,7 +22,10 @@ struct HidRing {
     } else if (entry > kHidQueueSize - t) {
       if (entry >= h) return Result::full;
       // Match IODataQueue's wrap marker even when only a header fits.
-      if (kHidQueueSize - t >= 4) memcpy(entries + t, &size, 4);
+      if (kHidQueueSize - t >= 4) {
+        const uint32_t zero = 0;
+        memcpy(entries + t, &zero, 4);
+      }
       offset = 0;
     }
     memcpy(entries + offset, &size, 4);

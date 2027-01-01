@@ -439,11 +439,15 @@ def ensure_applegva_video(root):
             if dst.is_file() and not dst.is_symlink():
                 st_dst = dst.stat()
                 # Keep the installed copy separate from the system extension so
-                # its verified single-link install remains intact.
+                # its verified single-link install remains intact. A copy with
+                # the wrong mode/owner would fail the kernel's digest check, so
+                # repair it instead of taking this shortcut.
                 if (st_dst.st_dev != st_src.st_dev or st_dst.st_ino != st_src.st_ino) and \
                         st_dst.st_nlink == 1 and st_dst.st_size == st_src.st_size and \
+                        (st_dst.st_mode & 0o7777) == (st_src.st_mode & 0o7777) and \
+                        st_dst.st_uid in (0, os.geteuid()) and \
                         dst.read_bytes() == src.read_bytes():
-                    return
+                    return True
             tmp = dst.with_name(f".{dst.name}.tmp-{os.getpid()}")
             with contextlib.suppress(OSError):
                 tmp.unlink()
@@ -452,21 +456,23 @@ def ensure_applegva_video(root):
             except OSError:
                 with contextlib.suppress(OSError):
                     tmp.unlink()
-                return
+                return False
             os.replace(tmp, dst)
+            return True
         except OSError:
-            pass
+            return False
 
     gpu_bundles = root / "Library/GPUBundles"
     dst_bundle = gpu_bundles / BUNDLE
+    provisioned = True
     for rel in ("Contents/Info.plist", "Contents/MacOS/reims-graphics",
                 "Contents/Resources/wire-version-3", "Contents/_CodeSignature/CodeResources"):
         src = src_bundle / rel
         if src.is_file():
-            sync_copy(src, dst_bundle / rel)
+            provisioned = sync_copy(src, dst_bundle / rel) and provisioned
     # Alias used by AppleGVAHEVCEncoder's expected HEVC driver path.
-    sync_copy(src_bin, gpu_bundles /
-              "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver")
+    provisioned = sync_copy(src_bin, gpu_bundles /
+              "AppleIntelSKLGraphicsVADriver.bundle/Contents/MacOS/AppleIntelSKLGraphicsVADriver") and provisioned
     prefs_dir = root / "Library/Preferences"
     prefs_dir.mkdir(mode=0o755, parents=True, exist_ok=True)
     for name in ("com.apple.AppleGVA.plist", ".GlobalPreferences.plist"):
@@ -494,7 +500,8 @@ def ensure_applegva_video(root):
         except OSError:
             with contextlib.suppress(OSError):
                 tmp.unlink()
-    return True
+            provisioned = False
+    return provisioned
 
 
 _ACTIVE_DISPLAY_DRIVER = None
@@ -608,6 +615,16 @@ def graphics_environment(source, selected):
     if selected["TUX_GPU_VENDOR"] == "intel":
         env.setdefault("TUX_REUSE_IMPORT", "1")
         env.setdefault("MESA_SHADER_CACHE_MAX_SIZE", "4G")
+    if selected["TUX_GPU_VENDOR"] != "nvidia":
+        # Do not let NVIDIA Optimus implicit layers wake the dGPU out of
+        # D3cold or select it on Mesa systems (shell, Linux apps, GPU host).
+        env.setdefault("DISABLE_LAYER_NV_OPTIMUS_1", "1")
+        disabled = [item for item in env.get("VK_LOADER_LAYERS_DISABLE", "").split(",")
+                    if item]
+        for layer in ("VK_LAYER_NV_optimus", "VK_LAYER_NV_present"):
+            if layer not in disabled:
+                disabled.append(layer)
+        env["VK_LOADER_LAYERS_DISABLE"] = ",".join(disabled)
     env.update(VK_DRIVER_FILES=selected["TUX_GPU_ICD"], VK_ICD_FILENAMES=selected["TUX_GPU_ICD"])
     return env
 
@@ -631,16 +648,6 @@ def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None)
         env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
     elif selected.get("TUX_GPU_VENDOR") == "intel":
         env.setdefault("TUX_PANEL_GPU", "1")
-        env.setdefault("DISABLE_LAYER_NV_OPTIMUS_1", "1")
-        disabled = [item for item in env.get("VK_LOADER_LAYERS_DISABLE", "").split(",") if item]
-        for layer in ("VK_LAYER_NV_optimus", "VK_LAYER_NV_present"):
-            if layer not in disabled:
-                disabled.append(layer)
-        env["VK_LOADER_LAYERS_DISABLE"] = ",".join(disabled)
-    if selected.get("TUX_GPU_VENDOR") not in ("nvidia", "intel"):
-        # Do not let NVIDIA Optimus implicit layers wake the dGPU out of D3cold.
-        env.setdefault("DISABLE_LAYER_NV_OPTIMUS_1", "1")
-        env.setdefault("VK_LOADER_LAYERS_DISABLE", "VK_LAYER_NV_optimus,VK_LAYER_NV_present")
     env.update(HOME=str(home), XDG_CACHE_HOME=str(home / ".cache"), REIMS_VGPU_LOG="info")
     if not use_default_heap(selected):
         env.setdefault("MALLOC_ARENA_MAX", "8")
@@ -1201,6 +1208,12 @@ def run_desktop(args, monitor, lock, previous):
                   os.environ.get("XDG_SESSION_TYPE") == "wayland" and
                   os.environ.get("WAYLAND_DISPLAY") and platform.startswith("xcb") and
                   not args.unpaced)
+    if not paced_xcb:
+        # Inherited panel transport switches must not bypass the paced Wayland
+        # eligibility check on X11, display-only or unpaced launches.
+        for key in ("TUX_PANEL_SHARED", "TUX_PANEL_PAIR", "TUX_PANEL_GPU",
+                    "TUX_PANEL_FLUSH", "TUX_PANEL_HOST_IMMEDIATE"):
+            env.pop(key, None)
     cmd = [APP, "--scratch", SCRATCH, "--shutdown-on-close",
            "--panel", args.size, "--refresh", str(args.rate)]
     if dedicated and args.primary:

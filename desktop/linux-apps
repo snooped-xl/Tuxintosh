@@ -114,11 +114,93 @@ SPOTLIGHT_JOBS = tuple(
     f"/System/Library/{folder}/{name}"
     for folder, names in SPOTLIGHT_FILES for name in names
 )
+# Jobs pruneMacLaunchd removes from a fresh Intel root. Existing roots made by
+# an older fwprep still run them (audiomxd/AirPlayXPCHelper flood launchd.log
+# and burn CPU unless reconciled). Keep the Intel-specific jobs and Spotlight.
+INTEL_DISABLED_DAEMONS = {
+    "com.apple.DumpPanic", "com.apple.DumpPanicRecoveryOS", "com.apple.watchdogd",
+    "com.apple.fairplayd", "com.apple.AppleQEMUGuestAgent", "com.apple.analyticsd",
+    "com.apple.osanalytics.osanalyticshelper", "com.apple.systemstats.daily",
+    "com.apple.systemstats.analysis", "com.apple.softwareupdated", "com.apple.wifid",
+    "com.apple.wifiFirmwareLoader", "com.apple.bluetoothd", "com.apple.audiomxd",
+    "com.apple.AirPlayXPCHelper", "com.apple.CommCenter", "com.apple.locationd",
+    "com.apple.cloudd", "com.apple.apsd", "com.apple.backupd", "com.apple.homed",
+    "com.apple.spotlightknowledged", "com.apple.mds", "com.apple.mds_stores",
+    "com.apple.mds_spindump", "com.apple.scsid", "com.apple.IOMFB_bics_daemon",
+    "com.apple.thermalmonitord", "com.apple.peakpowermanagerd",
+    "com.apple.corebrightnessd", "com.apple.corerepaird", "com.apple.remoted",
+    "com.apple.CSCSupportd", "com.apple.clocksyncd", "com.apple.AppSSODaemon",
+    "com.apple.AppSSOAgent.login", "com.apple.timed", "com.apple.colorsyncd",
+    "com.apple.AMPDeviceDiscoveryAgent", "com.apple.Siri.agent", "com.apple.sirittsd",
+    "com.apple.SiriTTSTrainingAgent", "com.apple.sysextd",
+    "com.apple.mdmclient.daemon", "com.apple.mdmclient.daemon.runatboot",
+    "com.apple.systemkeychain", "com.apple.metadata.mds",
+    "com.apple.postfix.master", "com.apple.postfix.newaliases", "com.apple.findmymacd",
+    "com.apple.wifi.WiFiAgent", "com.apple.BTServer.cloudpairing",
+}
+INTEL_KEEP_DAEMONS = {"com.apple.mobileassetd", "com.apple.powerd"}
+INTEL_SPOTLIGHT_JOBS = {Path(path).name.removesuffix(".plist") for path in SPOTLIGHT_JOBS}
+
+
+def ensure_intel_launchd(root):
+    """Reconcile a root prepared by an older fwprep with current Intel pruning."""
+    root = Path(root)
+    cache = root / "System/Library/xpc/launchd.plist"
+    if not cache.is_file() or not (root / "System/Library/LaunchDaemons.orig").is_dir():
+        return 0
+    try:
+        current = plistlib.loads(cache.read_bytes())
+    except (OSError, plistlib.InvalidFileException, ValueError):
+        return 0
+    if not isinstance(current, dict) or not isinstance(current.get("LaunchDaemons"), dict):
+        return 0
+    jobs = current["LaunchDaemons"]
+    removed = 0
+    for key, job in list(jobs.items()):
+        if not isinstance(key, str) or not isinstance(job, dict):
+            continue
+        base = Path(key).name.removesuffix(".plist")
+        label = job.get("Label")
+        if (label in INTEL_DISABLED_DAEMONS or base in INTEL_DISABLED_DAEMONS) and \
+                base not in INTEL_KEEP_DAEMONS and label not in INTEL_KEEP_DAEMONS and \
+                base not in INTEL_SPOTLIGHT_JOBS and \
+                key.startswith(("/System/Library/LaunchDaemons/", "/System/Library/LaunchAgents/")):
+            del jobs[key]
+            removed += 1
+            try:
+                (root / key.lstrip("/")).unlink()
+            except OSError:
+                pass
+    if removed:
+        atomic_write(cache, plistlib.dumps(current, fmt=plistlib.FMT_BINARY,
+                                           sort_keys=False), 0o444)
+    # Move missing-hardware plug-ins aside as fresh Intel preparation does.
+    for folder, disabled, names in (
+        ("System/Library/Audio/Plug-Ins/HAL",
+         "System/Library/Audio/Plug-Ins/HAL (disabled by Apfelkern)",
+         ("BTAudioHALPlugin.driver",)),
+        ("System/Library/UserEventPlugins",
+         "System/Library/UserEventPlugins (disabled by Apfelkern)",
+         ("BluetoothUserAgent-Plugin.plugin",)),
+    ):
+        for name in names:
+            src = root / folder / name
+            if not os.path.lexists(src):
+                continue
+            dst = root / disabled / name
+            try:
+                dst.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
+                if os.path.lexists(dst):
+                    safe_rmtree(dst)
+                os.rename(src, dst)
+            except OSError:
+                pass
+    return removed
 CHROMIUM_TOKENS = {
     "brave", "chromium", "chrome", "google-chrome", "electron", "vivaldi", "opera",
     "msedge", "edge", "discord", "discordapp", "slack", "spotify", "obsidian",
     "notion", "postman", "vscode", "code", "codium", "vscodium", "teams",
-    "element", "signal", "whatsapp", "figma", "nwjs",
+    "element", "signal", "whatsapp", "figma", "nwjs", "helium",
 }
 REMOVE_ENV = (
     "DISPLAY", "WAYLAND_DISPLAY", "WAYLAND_SOCKET", "WAYLAND_DEBUG", "WAYLAND_DISPLAY",
@@ -155,15 +237,15 @@ def client_graphics_env(base):
     primary = Path(value.split(os.pathsep, 1)[0]) if value else None
     compat = None
     if primary is not None:
-        if primary.name in ("radeon_icd.x86_64.json", "intel_icd.x86_64.json", "nvidia_icd.x86_64.json"):
-            compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
-        elif env.get("TUX_GPU_VENDOR") == "intel" and primary.name in ("intel_icd.x86_64.json", "intel_icd.json"):
+        if primary.name in ("intel_icd.x86_64.json", "intel_icd.json"):
             candidates = (
                 primary.with_name("intel_icd.i686.json"),
                 Path("/usr/lib32/vulkan/icd.d/intel_icd.i686.json"),
                 Path("/usr/lib32/vulkan/icd.d/intel_icd.json"),
             )
             compat = next((path for path in candidates if path.is_file() and path != primary), None)
+        elif primary.name in ("radeon_icd.x86_64.json", "nvidia_icd.x86_64.json"):
+            compat = primary.with_name(primary.name.replace(".x86_64.", ".i686."))
     if compat is not None and compat.is_file():
         drivers = os.pathsep.join((str(primary), str(compat)))
         env.update(VK_DRIVER_FILES=drivers, VK_ICD_FILENAMES=drivers)
@@ -1055,15 +1137,23 @@ def looks_chromium(app, argv):
         try:
             exe = Path(resolved).resolve()
             exe_dir = exe.parent
-            if (exe_dir / "resources" / "app.asar").is_file() or (exe_dir / "chrome-sandbox").is_file():
+            if ((exe_dir / "resources" / "app.asar").is_file()
+                    or (exe_dir / "chrome-sandbox").is_file()
+                    or ((exe_dir / "resources.pak").is_file()
+                        and ((exe_dir / "icudtl.dat").is_file()
+                             or (exe_dir / "v8_context_snapshot.bin").is_file()))):
                 return True
             # Detect shell-wrapped Chromium/Electron apps that invoke an
-            # engine by name, such as `exec electron42 /path/app.asar`.
+            # engine by name, such as `exec electron42 /path/app.asar`, or
+            # Chromium wrappers with CHROME_WRAPPER markers (Helium, Chrome).
             if exe.is_file() and exe.stat().st_size <= 16384:
                 head = exe.read_bytes()
                 if head.startswith(b"#!"):
                     script = head.decode("utf-8", errors="ignore").lower()
-                    if re.search(r"(?:\belectron\d*\b|\bchromium\b|\bchrome\b|\bnwjs\b|\.asar\b)", script):
+                    if re.search(
+                        r"(?:\belectron\d*\b|\bchromium\b|\bchrome\b|\bhelium\b|\bnwjs\b|"
+                        r"\.asar\b|chrome_wrapper|chrome_version_extra|"
+                        r"\$here/(?:chrome|chromium|helium)\b)", script):
                         return True
         except OSError:
             pass
@@ -1337,6 +1427,13 @@ def kitty_blur():
     except (OSError,ValueError):pass
     return 0
 
+def is_terminal_emulator(item):
+    categories = item.get("categories") or []
+    if isinstance(categories, str):
+        categories = categories.split(";")
+    return any(str(c).strip().casefold() == "terminalemulator" for c in categories)
+
+
 def info_plist(item, app_id_value, bundle_name):
     bundle_id = bundle_identifier(item["desktop_id"])
     display = bundle_name.removesuffix(".app")
@@ -1361,6 +1458,8 @@ def info_plist(item, app_id_value, bundle_name):
         "TuxintoshClientIndex": app_id_value,
         "TuxintoshDisplayName": item["name"],
         "TuxintoshTerminal": bool(item.get("terminal") or item["name"].casefold()=="kitty"),
+        "TuxintoshTerminalEmulator": bool(is_terminal_emulator(item) or
+                                         item["name"].casefold()=="kitty"),
         "TuxintoshBackgroundBlur": kitty_blur() if item["name"].casefold()=="kitty" else 0,
         "TuxintoshRequestDirectory": GUEST_LINUX,
         "TuxintoshSurfaceDirectory": f"{GUEST_LINUX}/{app_id_value}",
@@ -1858,6 +1957,7 @@ def sync_root(root, package):
     write_catalog(support,new_apps)
     write_setup_script(root, [(desktop_id, item["bundle"]) for desktop_id, item in new_apps.items()])
     markers_added, restored, merged = ensure_spotlight(root)
+    ensure_intel_launchd(root)
     return {
         "apps": len(new_apps),
         "created": created,

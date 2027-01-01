@@ -96,5 +96,16 @@ int main(int argc, char** argv) {
   while(link.connected())step();
   link.stop();
   assert(got==3 && baseline==2);
-  puts("PASS TMS5 partial headers, slot guards, wrapped IDs, descriptor close, reconnect, stale release and stale CPU patch rejection");
+  {
+    auto owner=std::make_shared<PanelMapping>();
+    owner->gpuHeld[0]=true;
+    bool released=false, failed=true;
+    QObject::connect(owner.get(),&PanelMapping::gpuReleased,
+      [&](quint32 slot,quint32 seq,bool fail){released=slot==0 && seq==7 && !fail;failed=fail;});
+    auto skipped=std::make_shared<PanelGpuFrame>();
+    skipped->owner=owner;skipped->info.slot=0;skipped->info.seq=7;skipped->skipped=true;
+    skipped.reset();
+    assert(released && !failed && !owner->gpuDisabled && !owner->gpuHeld[0]);
+  }
+  puts("PASS TMS5 partial headers, slot guards, wrapped IDs, descriptor close, reconnect, stale release, skipped frame release and stale CPU patch rejection");
 }

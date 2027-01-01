@@ -144,7 +144,7 @@ use reims_vgpu_graphics::wire::{
 };
 #[cfg(unix)]
 use reims_vgpu_video::codec::PictureRole;
-use reims_vgpu_video::codec::encode::InputFormat;
+use reims_vgpu_video::codec::encode::{EncoderSettings, InputFormat};
 use reims_vgpu_video::codec::{PictureStart, vp9};
 use reims_vgpu_video::core::backend::{
     BackendError as VideoError, Chroma, DeviceWrite, PixelFormat,
@@ -458,7 +458,8 @@ impl<P: Platform> VaapiVideo<P> {
             );
             Arc::new([])
         };
-        let encoders = repacked_profiles(encoders, copies.as_deref(), at);
+        let input_layout = p210_input_layout(&display, &encoders);
+        let encoders = repacked_profiles(encoders, copies.as_deref(), at, input_layout);
         let mut caps = caps_of(&capabilities);
         caps.extend(encode::encode_caps_of(&encoders, &capabilities));
         let decoders = [
@@ -2228,13 +2229,17 @@ fn repacked_profiles<P: Platform>(
     encoders: Arc<[EncoderSupport]>,
     copies: Option<&dyn GpuCopies<P>>,
     at: &DisplayAt<'_>,
+    input_layout: Result<(), String>,
 ) -> Arc<[EncoderSupport]> {
     let repacked = |s: &EncoderSupport| s.profile.input_format() == InputFormat::P210;
     if !encoders.iter().any(repacked) {
         return encoders;
     }
     let why = match copies.map(|c| c.filler()) {
-        Some(Ok(_)) => return encoders,
+        Some(Ok(_)) => match input_layout {
+            Ok(()) => return encoders,
+            Err(why) => why,
+        },
         Some(Err(why)) => why,
         None => "the platform writes no encoder's inputs".to_owned(),
     };
@@ -2243,6 +2248,20 @@ fn repacked_profiles<P: Platform>(
          the encoder repacked by the GPU alone, and {why}"
     );
     encoders.iter().filter(|s| !repacked(s)).cloned().collect()
+}
+
+/// Whether a P210/4:2:2 encoder accepts a GPU-filled input import, checking the
+/// driver's input tiling layout before advertising HEVC Main 4:2:2 10.
+fn p210_input_layout(display: &Display, encoders: &[EncoderSupport]) -> Result<(), String> {
+    let Some(profile) = (encoders.iter())
+        .find(|s| s.profile.input_format() == InputFormat::P210)
+        .map(|s| s.profile)
+    else {
+        return Ok(());
+    };
+    let encoder = VideoEncoder::new(display, EncoderSettings::new(profile, 640, 360))
+        .map_err(|e| format!("its encoder input could not be opened: {e}"))?;
+    encoder.input_layout().map(|_| ())
 }
 
 /// What makes the GPU copies of a video's sessions (the module doc's second way): one copier a

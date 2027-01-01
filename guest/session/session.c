@@ -1034,7 +1034,9 @@ int main(int argc, char** argv) {
   for (; waited < 30 && !finder_to_front(); ++waited) sleep(1);
   // Start the AppKit status/focus helper AFTER Finder is running so
   // NSRunningApplication can immediately activate Finder in LaunchServices.
-  if (live_network == kLiveHost) start_session_child(argv[0], "--network-menu");
+  // It shows an unavailable state and polls network status, and also owns
+  // host-launch requests, so start it even if host links appear later.
+  start_session_child(argv[0], "--network-menu");
   // Tuxintosh: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");

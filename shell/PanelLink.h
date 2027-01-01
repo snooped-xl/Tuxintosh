@@ -40,9 +40,10 @@ struct PanelGpuFrame {
   quint32 width = 0, height = 0;
   panel_ipc::FD fd;
   bool accepted = false;
+  bool skipped = false;
   ~PanelGpuFrame() {
     if (!owner) return;
-    if (!accepted) owner->disableGpu();
+    if (!accepted && !skipped) owner->disableGpu();
     if (owner->gpuDisabled) return;
     owner->gpuHeld[info.slot / 2] = false;
     emit owner->gpuReleased(info.slot, info.seq, false);

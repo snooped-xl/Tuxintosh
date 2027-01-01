@@ -7,6 +7,7 @@ import hashlib
 import os
 import plistlib
 from pathlib import Path
+import re
 import runpy
 import stat
 import sys
@@ -25,6 +26,9 @@ _CTK_DAEMON = "3287aeea495e41402728e86a1a60b5e1f4f8275316d6a26fecff6c0d16f30f3a"
 # Clean Intel 26.7.3 with Linux app sync, without the optional cloud jobs.
 # Only the user-agent overlay supports this cache. Never rewrite it.
 _DESKTOP_CACHE = "b88c2e57c5817569e8263360ae9fea7587fad99ce04cfc7cb84435de84be50f9"
+# The same cache reconciled by linux-apps for an existing Intel root (removes
+# the disabled audio/AirPlay/homed jobs while preserving kept and Spotlight jobs).
+_DESKTOP_CACHE_PRUNED = "84ac41e3abf5aacbe266426568d3375b23443a7a3e61e0069b963da3e291e242"
 _CTK_JOB = "LaunchDaemons/com.apple.ctkd.plist"
 _CTK_PATH = "/System/Library/" + _CTK_JOB
 _CTK_DAEMON_PINS = (_CTK_DAEMON, "0003b0c3dbbfad00395253308db175c0598c6faeb93fa5b426e6d16f4fac2535")
@@ -247,6 +251,28 @@ def _ctkd_mode():
     return data.decode("ascii").strip()
 
 
+def _ctkd_crashing(root):
+    """Whether recent launchd logs show repeated ctkd crashes."""
+    base = Path(root) / "private/var/log/com.apple.xpc.launchd/launchd.log"
+    pattern = re.compile(
+        r"(?m)^.*com\.apple\.ctkd.*service has crashed "
+        r"(?:[2-9]|[1-9][0-9]+) times")
+    # launchd rotates this log by size/boot; the crash evidence often lives in
+    # launchd.log.1 by the time the next boot inspects it.
+    for path in (base, base.with_name(base.name + ".1"),
+                 base.with_name(base.name + ".2")):
+        try:
+            with path.open("rb") as f:
+                size = f.seek(0, os.SEEK_END)
+                f.seek(max(0, size - (16 << 20)))
+                text = f.read().decode("utf-8", "ignore")
+        except OSError:
+            continue
+        if pattern.search(text):
+            return True
+    return False
+
+
 def _without_token_client(data, daemon):
     # A failed Secure Enclave request can leave system ctkd on a 20-minute
     # respawn delay. Do not advertise that endpoint to synchronous callers.
@@ -272,6 +298,11 @@ def _token_service(lib):
     # Finish any interrupted restore even if the user has since opted out.
     _restore(path, _CTK_PINS, None)
     mode = _ctkd_mode()
+    explicit = (os.environ.get("TUX_CTK_MODE") or "").strip().lower() == "normal"
+    if mode == "normal" and not explicit and _ctkd_crashing(lib.parent.parent):
+        print("Token service: per-user ctkd crash loop detected; trying the system "
+              "token service for this boot.", file=sys.stderr)
+        mode = "system"
     if mode == "normal":
         yield False
         return
@@ -279,7 +310,8 @@ def _token_service(lib):
         daemon = lib / _CTK_JOB
         _check(daemon.resolve(strict=True) == daemon, "unexpected service path")
         definition = _read(daemon, _CTK_DAEMON, original=mode == "system")[0]
-        accepted = (_PINS[_CACHE][0], _DESKTOP_CACHE) if mode == "system" else _PINS[_CACHE][0]
+        accepted = ((_PINS[_CACHE][0], _DESKTOP_CACHE, _DESKTOP_CACHE_PRUNED)
+                    if mode == "system" else _PINS[_CACHE][0])
         cache = plistlib.loads(_read(lib / _CACHE, accepted)[0])
         system = cache["LaunchDaemons"][_CTK_PATH]
         _check(system == plistlib.loads(definition) and not system.get("Disabled") and

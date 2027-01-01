@@ -188,16 +188,21 @@ def _drm_vram_mib(device, vendor_id=None):
         return total if 0 < total <= 1 << 42 else None
 
     if vendor_id == 0x8086:
+        # Without Resizable BAR, i915 exposes a small 256 MiB local-memory
+        # aperture in BAR2 rather than the card's total VRAM. Do not report
+        # that as discrete VRAM; omitting the override lets the caller use
+        # safe defaults instead of a bogus capacity.
+        minimum_discrete_bar = 512 << 20
         total = bar_size(lines[2]) if len(lines) > 2 else None
         if total:
-            return total >> 20
+            return total >> 20 if total >= minimum_discrete_bar else None
         # Some Intel sysfs layouts expose BAR2 through resource2 only. A
         # missing/zero BAR2 must not fall back to an unrelated small BAR0.
         try:
             total = (device / 'resource2').stat().st_size
         except OSError:
             total = 0
-        if 0 < total <= 1 << 42:
+        if minimum_discrete_bar <= total <= 1 << 42:
             return total >> 20
         return None
     bars = [total for line in lines if (total := bar_size(line))]

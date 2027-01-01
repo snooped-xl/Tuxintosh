@@ -1348,6 +1348,7 @@ bool poll_children() {
       observed = app_terminal(p);
       p.status = si.si_code == CLD_EXITED ? (si.si_status & 0xff) << 8 : linux_signal_to_darwin(si.si_status) & 0x7f;
       mark_exited(p);
+      __atomic_store_n(&self().child_exited, 1, __ATOMIC_RELEASE);  // Tuxintosh
       __atomic_fetch_add(&self().child_exits, 1, __ATOMIC_RELEASE);  // Tuxintosh
       task = take_task(p);
     }
@@ -1663,6 +1664,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::necp_reset(trap::NecpReset::Spawn);
     guest_tcp::after_fork(parent_slot);
   }
+  if (setexec) {
+    // POSIX_SPAWN_SETEXEC replaces this process's image. Stop peer threads before
+    // touching descriptors and tear down the same per-image state as execve.
+    stay_if_ending();
+    threads::kill_others();
+    threads::reset_after_fork(false);
+  }
   // File actions.
   bool keep[1025] = {};
   if (files.count) {
@@ -1769,8 +1777,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   // that thread writes to its stack, which the exec unmapped. xpcproxy has such a thread
   // after it asks xpcroleaccountd for the place of a service with a role account.
   if (setexec) {
-    threads::kill_others();
-    threads::reset_after_fork(false);
+    kevent::reset_after_fork(false);
+    gpu::reset_after_fork();
+    iosurface::reset_after_fork(false);
+    iokit::reset_after_fork();
+    trap::reset_sync_after_fork();
   }
   trap::necp_reset(trap::NecpReset::Exec);
   enter_image(gpath, std::move(argv), std::move(envp));
@@ -2519,11 +2530,27 @@ trap::Sys wait_for_event(trap::Ctx& c, const uint64_t* a) {
 
 // wait4(pid, status*, options, rusage*)
 trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
+  if (a[1] && !vm::range_in_guest(a[1], 4)) return trap::Sys::fail(d::EFAULT_);
+  if (a[3] && !vm::range_in_guest(a[3], 144)) return trap::Sys::fail(d::EFAULT_);
   const bool autoreap = guest_sigchld_autoreap();
   if (autoreap) reap_auto_reaped_children();
   int32_t gpid = static_cast<int32_t>(a[0]);
   pid_t hpid = -1;
-  if (gpid > 0 && !child_host_pid(gpid, hpid)) return trap::Sys::fail(d::ECHILD_);
+  if (gpid > 0) {
+    if (!child_host_pid(gpid, hpid)) return trap::Sys::fail(d::ECHILD_);
+  } else if (gpid == 0 || gpid < -1) {
+    const int32_t group = gpid == 0 ? self().pgid : -gpid;
+    bool found = false;
+    shm::Hold h(g->lock);
+    for (const auto& p : g->procs) {
+      if (p.used && p.ppid == self().pid && p.pgid == group && p.host_pgid > 0) {
+        hpid = -p.host_pgid;
+        found = true;
+        break;
+      }
+    }
+    if (!found) return trap::Sys::fail(d::ECHILD_);
+  }
   int options = static_cast<int>(a[2]) & (WNOHANG | WUNTRACED);
   for (;;) {
     int st = 0;
@@ -2538,8 +2565,10 @@ trap::Sys wait4(trap::Ctx& c, const uint64_t* a) {
     int32_t out_pid = collect_wait(r, st, "wait4");
     if (autoreap && (WIFEXITED(st) || WIFSIGNALED(st))) continue;
     int dst = wait_status_to_darwin(st);
-    if (a[1]) memcpy(reinterpret_cast<void*>(a[1]), &dst, 4);
-    if (a[3]) memset(reinterpret_cast<void*>(a[3]), 0, 144);
+    static const uint8_t zero_rusage[144] = {};
+    if ((a[1] && !trap::copy_out(a[1], &dst, 4)) ||
+        (a[3] && !trap::copy_out(a[3], zero_rusage, sizeof zero_rusage)))
+      return trap::Sys::fail(d::EFAULT_);
     return trap::Sys::ok(static_cast<uint64_t>(out_pid));
   }
 }
@@ -2707,10 +2736,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
           __atomic_store_n(&p.suspend_count, 0, __ATOMIC_RELEASE);
           shm::wake_all(&p.suspend_seq);
         }
-        if (p.pid == self().pid && sig != 0 && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-            !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&  // Tuxintosh: synchronous wait
-            !guest_signal_is_caught(static_cast<int>(a[1])))
-          continue;
         guest_targets[ntargets] = p.pid;
         slots[ntargets++] = static_cast<int>(&p - g->procs);
       }
@@ -2777,14 +2802,6 @@ trap::Sys kill(trap::Ctx& c, const uint64_t* a, int route) {
         child = {gpid, hpid, p->start_abstime, p->execs, p->self_kill, identity};
       }
     }
-  }
-  if (sig && gpid == self().pid && sig != SIGKILL && sig != SIGSTOP && sig != SIGCONT &&
-      // Tuxintosh: a blocked signal can be consumed synchronously with
-      // sigwait, without ever installing a handler.
-      !guest_signal_blocked(c.th, static_cast<int>(a[1])) &&
-      !guest_signal_is_caught(static_cast<int>(a[1]))) {
-    ILOG(kMissing, "kill(self, %d): guest signal has no handler", static_cast<int>(a[1]));
-    return trap::Sys::ok();
   }
   // Tuxintosh: a numeric PID can be reused after the table lookup.
   if (child.pid) {

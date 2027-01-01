@@ -61,6 +61,7 @@ class Providers(unittest.TestCase):
                                      login_bus=lambda _: self.login, activation=Mock()))
         self.procs = {}
         self.race = False
+        self.missing_spawn = set()
         self.enterContext(patch.object(subprocess, "Popen", side_effect=self.spawn))
         self.addCleanup(self.svc.close)
         self.assertTrue(self.svc.start())
@@ -75,6 +76,8 @@ class Providers(unittest.TestCase):
             name = portal["NOTIF"]
         else:
             name = next(k for k, v in portal["BINS"].items() if v == args[0])
+        if name in self.missing_spawn:
+            raise FileNotFoundError(args[0])
         if env[address] == self.login:
             self.assertNotIn("--replace", args)
         child = Mock(pid=100+len(self.procs), env=env.copy(), poll=Mock(return_value=None))
@@ -128,6 +131,35 @@ class Providers(unittest.TestCase):
         self.assertTrue(self.svc.ready)
         self.assertIn("XDG_DESKTOP_PORTAL_DIR", self.procs[front].env)
         self.assertEqual(self.procs[front].env[address], self.svc.host[address])
+
+    def test_dead_chooser_still_starts_portal_frontend(self):
+        self.svc.close()
+        self.procs.clear()
+        with patch.dict(portal, login_bus=lambda _: None), patch.dict(os.environ, {}, clear=False):
+            self.assertTrue(self.svc.start())
+        self.assertFalse(self.svc.shared_login)
+        self.procs[gtk].poll.return_value = 1
+        self.svc.tick()
+        self.assertIn(front, self.procs)
+        for _ in range(4):
+            self.svc.tick()
+        self.assertTrue(self.svc.ready)
+        self.assertIn("XDG_DESKTOP_PORTAL_DIR", self.procs[front].env)
+
+    def test_missing_capture_binary_does_not_block_session_portals(self):
+        self.svc.close()
+        self.procs.clear()
+        self.missing_spawn = {capture}
+        self.assertTrue(self.svc.start())
+        self.assertNotIn(capture, self.procs)
+        self.assertIn(portal["BINS"][capture], self.svc.missing[0][0])
+        for _ in range(6):
+            self.svc.tick()
+        self.assertTrue(self.svc.ready)
+        self.assertIn(front, self.procs)
+        self.assertIn("XDG_DESKTOP_PORTAL_DIR", self.procs[front].env)
+        registry = Path(self.procs[front].env["XDG_DESKTOP_PORTAL_DIR"])
+        self.assertIn("FileChooser=gtk", (registry/"hyprland-portals.conf").read_text())
 
 
 class Clients(unittest.TestCase):
