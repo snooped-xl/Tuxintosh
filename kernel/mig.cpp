@@ -1397,11 +1397,14 @@ uint64_t serve(trap::Ctx& c, Kobj kind, const Request& rq, uint8_t* out, uint32_
       return 0;
     }
     case gen::MIG_mach_port_extract_right: {
-      // (name, msgt_name) -> the right, taken from the caller's space as a message would
+      // (name, msgt_name) -> the right, taken from `task`'s space as a message would
       // (MOVE_RECEIVE, MAKE_SEND, COPY_SEND, ...) and handed back in the reply.
-      uint32_t name = arg<uint32_t>(rq, 0), disp = arg<uint32_t>(rq, 4);
-      if (static_cast<int>(rq.kobj_data) != ipc::current_task()) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
-      n = r.ports(&name, &disp, 1);
+      if (kind != Kobj::kTask) { n = r.simple(KERN_INVALID_ARGUMENT); return 0; }
+      uint32_t name = 0, type = 0;
+      int kr = ipc::port_extract_right(static_cast<int>(rq.kobj_data), arg<uint32_t>(rq, 0),
+                                       arg<uint32_t>(rq, 4), &name, &type);
+      if (kr) { n = r.simple(kr); return 0; }
+      n = r.ports(&name, &type, 1);
       return 0;
     }
     case gen::MIG_mach_vm_read: {

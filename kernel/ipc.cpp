@@ -439,8 +439,6 @@ void owner_unlink(uint32_t id) {
   p.owner_task = -1;
   if (tk.owned) tk.owned--;
 }
-uint32_t alloc_name(uint32_t want = 0) { return alloc_name_in(g_task, want); }
-
 bool port_alive(uint32_t id, uint32_t gen) {
   if (!id || id == kDead) return false;
   const Port& p = g->ports[id];
@@ -2448,38 +2446,63 @@ uint64_t eventlink_signal(uint32_t name) {
   return 0;
 }
 
-uint32_t port_allocate(uint32_t right) {
+int task_port_resolve(uint32_t name, int* task) {
   IpcHold h;
+  if (!task) return 4;
+  *task = -1;
+  if (!name || name == kDead) return 4;
+  Entry* e = entry(name);
+  if (!e || e->dead_urefs || e->port == kDead || !e->send_urefs) return 4;
+  if (!port_alive(e->port, e->port_gen)) return 4;
+  Port& p = g->ports[e->port];
+  if (p.kind != Kind::kKobj || p.kobj != mig::Kobj::kTask) return 4;
+  if (p.kobj_data >= static_cast<uint64_t>(kMaxTasks)) return 4;
+  int t = static_cast<int>(p.kobj_data);
+  if (!g->tasks[t].used || g->tasks[t].task_port != e->port) return 4;
+  *task = t;
+  return 0;
+}
+
+uint32_t port_allocate_in(int task, uint32_t right) {
+  if (task < 0 || task >= kMaxTasks) return 0;
+  IpcHold h;
+  if (!g->tasks[task].used) return 0;
   if (right == 1) {
     uint32_t id = alloc_port(Kind::kNormal);
-    return insert(id, R_RECEIVE);
+    return insert_in(task, id, R_RECEIVE);
   }
   if (right == 3) {
     uint32_t id = alloc_port(Kind::kSet);
-    uint32_t n = alloc_name();
-    entry(n)->port = id;
-    entry(n)->port_gen = g->ports[id].gen;
-    entry(n)->pset = true;
-    set_rev(g_task, id, index_of(n));
-    g->ports[id].recv_task = g_task;
+    uint32_t n = alloc_name_in(task);
+    Entry* e = entry_in(task, n);
+    e->port = id;
+    e->port_gen = g->ports[id].gen;
+    e->pset = true;
+    set_rev(task, id, index_of(n));
+    g->ports[id].recv_task = task;
     return n;
   }
   if (right == 4) {
-    uint32_t n = alloc_name();
-    entry(n)->dead_urefs = 1;
-    entry(n)->port = kDead;
+    uint32_t n = alloc_name_in(task);
+    Entry* e = entry_in(task, n);
+    e->dead_urefs = 1;
+    e->port = kDead;
     return n;
   }
   return 0;
 }
 
-uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
+uint32_t port_allocate(uint32_t right) { return port_allocate_in(g_task, right); }
+
+uint32_t port_construct_in(int task, uint64_t options_ptr, uint64_t context) {
   uint32_t flags = 0;
   if (options_ptr) memcpy(&flags, reinterpret_cast<void*>(options_ptr), 4);
+  if (task < 0 || task >= kMaxTasks) return 0;
   IpcHold h;
+  if (!g->tasks[task].used) return 0;
   uint32_t id = alloc_port(Kind::kNormal);
-  uint32_t n = insert(id, R_RECEIVE);
-  Entry* e = entry(n);
+  uint32_t n = insert_in(task, id, R_RECEIVE);
+  Entry* e = entry_in(task, n);
   g->ports[id].context = context;
   // Tuxintosh: MPO_CONTEXT_AS_GUARD and MPO_STRICT from the macOS SDK mach/port.h.
   if (flags & 0x01) e->guard_flags = static_cast<uint8_t>(flags & 0x21);
@@ -2491,9 +2514,15 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
   return n;
 }
 
-int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
+uint32_t port_construct(uint64_t options_ptr, uint64_t context) {
+  return port_construct_in(g_task, options_ptr, context);
+}
+
+int port_destruct_in(int task, uint32_t name, int32_t srdelta, uint64_t) {
+  if (task < 0 || task >= kMaxTasks) return 4;
   IpcHold h;
-  Entry* e = entry(name);
+  if (!g->tasks[task].used) return 4;
+  Entry* e = entry_in(task, name);
   if (!e || !e->recv) return 17;
   if (srdelta < 0) {
     uint32_t dlt = static_cast<uint32_t>(-srdelta);
@@ -2505,13 +2534,26 @@ int port_destruct(uint32_t name, int32_t srdelta, uint64_t) {
   uint32_t id = e->port;
   e->recv = false;
   kill_port(id);
-  if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
+  if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name_in(task, name);
   return 0;
+}
+
+int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard) {
+  return port_destruct_in(g_task, name, srdelta, guard);
 }
 
 bool fixed_kobj(const Port& p) {
   return p.kind == Kind::kKobj && p.kobj != mig::Kobj::kThread && p.kobj != mig::Kobj::kSemaphore &&
          !handle_object(p.kobj);
+}
+
+// Fixed names installed in a task's own space (its task, host, host_priv and clock
+// ports) keep their last send reference. A send right to another task's task port is
+// an ordinary capability held in this task's space and must be releasable.
+bool pinned_entry(int task, uint32_t name, const Port& p) {
+  if (p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask)
+    return name == kTaskName && task == static_cast<int>(p.kobj_data);
+  return fixed_kobj(p);
 }
 
 // Tuxintosh: mach_port_destroy removes the name itself, including any local
@@ -2554,22 +2596,24 @@ int port_destroy(uint32_t target, uint32_t name) {
   return 0;
 }
 
-int port_deallocate(uint32_t name) {
+int port_deallocate_in(int task, uint32_t name) {
   if (!name || name == kDead) return 0;
+  if (task < 0 || task >= kMaxTasks) return 4;
   IpcHold h;
-  if (!name || name == kDead) return 0;
-  Entry* e = entry(name);
+  if (!g->tasks[task].used) return 4;
+  Entry* e = entry_in(task, name);
   if (!e) return 15;
   if (e->dead_urefs) {
-    if (--e->dead_urefs == 0) free_name(name);
+    if (--e->dead_urefs == 0) free_name_in(task, name);
     return 0;
   }
   if (e->send_urefs) {
     uint32_t id = e->port;
-    if (fixed_kobj(g->ports[id]) && e->send_urefs == 1) return 0;  // keep the task's own ports
+    if (pinned_entry(task, name, g->ports[id]) && e->send_urefs == 1)
+      return 0;  // keep the task's own fixed names
     --e->send_urefs;
     drop_send(id);
-    if (!e->send_urefs && !e->recv && !e->sonce) free_name(name);
+    if (!e->send_urefs && !e->recv && !e->sonce) free_name_in(task, name);
     return 0;
   }
   if (e->sonce) {
@@ -2577,12 +2621,14 @@ int port_deallocate(uint32_t name) {
     // server answers a commit's sync request this way, by letting go of the right.
     uint32_t id = e->port;
     uint32_t gen = e->port_gen;
-    if (--e->sonce == 0 && !e->recv && !e->send_urefs) free_name(name);
+    if (--e->sonce == 0 && !e->recv && !e->send_urefs) free_name_in(task, name);
     if (port_alive(id, gen)) notify_send_once(id);
     return 0;
   }
   return 17;
 }
+
+int port_deallocate(uint32_t name) { return port_deallocate_in(g_task, name); }
 
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   IpcHold h;
@@ -2606,24 +2652,33 @@ int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs) {
   return 0;
 }
 
-int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
+int port_mod_refs_in(int task, uint32_t name, uint32_t right, int32_t delta) {
   if (right > 4) return 18;  // KERN_INVALID_VALUE
   if (!name || name == kDead) return (right == 0 || right == 2) ? 0 : 15;
+  if (task < 0 || task >= kMaxTasks) return 4;
   IpcHold h;
-  if (!name || (name == kDead && (right == 0 || right == 2))) return 0;
-  Entry* e = entry(name);
+  if (!g->tasks[task].used) return 4;
+  Entry* e = entry_in(task, name);
   if (!e) return 15;
   switch (right) {
     case 0:  // SEND
       if (e->dead_urefs) {
         e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
-        if (!e->dead_urefs) free_name(name);
+        if (!e->dead_urefs) free_name_in(task, name);
         return 0;
       }
       if (delta < 0 && static_cast<uint32_t>(-delta) > e->send_urefs) return 18;
-      if (fixed_kobj(g->ports[e->port])) {
-        int32_t v = static_cast<int32_t>(e->send_urefs) + delta;
-        e->send_urefs = v < 1 ? 1 : static_cast<uint32_t>(v);
+      if (pinned_entry(task, name, g->ports[e->port])) {
+        int32_t cur = static_cast<int32_t>(e->send_urefs);
+        int32_t want = cur + delta;
+        if (want < 1) want = 1;
+        int32_t change = want - cur;
+        e->send_urefs = static_cast<uint32_t>(want);
+        if (change > 0) {
+          g->ports[e->port].srights += change;
+        } else {
+          for (int32_t i = 0; i < -change; ++i) drop_send(e->port);
+        }
         return 0;
       }
       if (delta > 0) {
@@ -2635,14 +2690,14 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
           drop_send(e->port);
         }
       }
-      if (!e->send_urefs && !e->recv && !e->sonce && !e->pset) free_name(name);
+      if (!e->send_urefs && !e->recv && !e->sonce && !e->pset) free_name_in(task, name);
       return 0;
     case 1:  // RECEIVE
       if (delta < 0) {
         if (!e->recv) return 17;
         e->recv = false;
         kill_port(e->port);
-        if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name(name);
+        if (!e->send_urefs && !e->sonce && !e->dead_urefs) free_name_in(task, name);
       }
       return 0;
     case 2:  // SEND_ONCE
@@ -2650,20 +2705,20 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
         uint32_t id = e->port;
         uint32_t gen = e->port_gen;
         e->sonce--;
-        if (!e->sonce && !e->recv && !e->send_urefs) free_name(name);
+        if (!e->sonce && !e->recv && !e->send_urefs) free_name_in(task, name);
         if (port_alive(id, gen)) notify_send_once(id);
       }
       return 0;
     case 3:  // PORT_SET
       if (delta < 0 && e->pset) {
         destroy_set(e->port);
-        free_name(name);
+        free_name_in(task, name);
       }
       return 0;
     case 4:  // DEAD_NAME
       if (e->dead_urefs) {
         e->dead_urefs = static_cast<uint32_t>(static_cast<int32_t>(e->dead_urefs) + delta);
-        if (!e->dead_urefs) free_name(name);
+        if (!e->dead_urefs) free_name_in(task, name);
       }
       return 0;
     default:
@@ -2671,9 +2726,15 @@ int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
   }
 }
 
-int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition) {
+int port_mod_refs(uint32_t name, uint32_t right, int32_t delta) {
+  return port_mod_refs_in(g_task, name, right, delta);
+}
+
+int port_insert_right_in(int task, uint32_t name, uint32_t poly, uint32_t disposition) {
+  if (task < 0 || task >= kMaxTasks) return 4;
   IpcHold h;
-  Entry* e = entry(name);
+  if (!g->tasks[task].used) return 4;
+  Entry* e = entry_in(task, name);
   if (!e) return 15;
   if (disposition == 20 || disposition == 19 || disposition == 17) {
     if (name != poly) return 4;
@@ -2696,6 +2757,76 @@ int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition) {
     return 0;
   }
   return 4;
+}
+
+int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition) {
+  return port_insert_right_in(g_task, name, poly, disposition);
+}
+
+int port_extract_right(int task, uint32_t name, uint32_t msgt_name, uint32_t* out_name,
+                       uint32_t* out_type) {
+  IpcHold h;
+  if (out_name) *out_name = 0;
+  if (out_type) *out_type = 0;
+  if (task < 0 || task >= kMaxTasks || !g->tasks[task].used) return 4;
+  if (!name || name == kDead) return 15;
+  Entry* e = entry_in(task, name);
+  if (!e) return 15;
+  if (e->dead_urefs || e->port == kDead || !port_alive(e->port, e->port_gen)) return 17;
+  const uint32_t id = e->port;
+  Port& p = g->ports[id];
+  uint8_t right;
+  switch (msgt_name) {
+    case 16:  // MOVE_RECEIVE
+      if (!e->recv) return 17;
+      e->recv = false;
+      p.recv_task = -1;
+      if (!e->send_urefs && !e->sonce) free_name_in(task, name);
+      right = R_RECEIVE;
+      break;
+    case 17:  // MOVE_SEND
+      if (!e->send_urefs) return 17;
+      if (pinned_entry(task, name, p) && e->send_urefs == 1 &&
+          p.kind == Kind::kKobj && p.kobj == mig::Kobj::kTask) {
+        // The task's own port keeps its fixed name; the extracted right is a new one.
+        p.srights++;
+      } else {
+        --e->send_urefs;
+        if (!e->send_urefs && !e->recv && !e->sonce) free_name_in(task, name);
+      }
+      right = R_SEND;
+      break;
+    case 18:  // MOVE_SEND_ONCE
+      if (!e->sonce) return 17;
+      --e->sonce;
+      if (!e->sonce && !e->recv && !e->send_urefs) free_name_in(task, name);
+      right = R_SEND_ONCE;
+      break;
+    case 19:  // COPY_SEND
+      if (!e->send_urefs && p.kind != Kind::kKobj) return 17;
+      p.srights++;
+      right = R_SEND;
+      break;
+    case 20:  // MAKE_SEND
+      if (!e->recv && p.kind != Kind::kKobj) return 17;
+      p.srights++;
+      p.mscount++;
+      right = R_SEND;
+      break;
+    case 21:  // MAKE_SEND_ONCE
+      if (!e->recv && p.kind != Kind::kKobj) return 17;
+      right = R_SEND_ONCE;
+      break;
+    default:
+      return 4;
+  }
+  // The port is alive under this lock, so inserting into this task cannot fail; the
+  // source right has been moved out or copied above. allocate failure ends the kernel.
+  uint32_t n = insert_in(g_task, id, right);
+  if (!n || n == kDead) fatal("ipc: extract_right on a live port failed");
+  if (out_name) *out_name = n;
+  if (out_type) *out_type = right;
+  return 0;
 }
 
 // mach_port_insert_member: the port becomes a member of this set too (it stays in the

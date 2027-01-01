@@ -128,15 +128,27 @@ enum : uint32_t {
 };
 
 // --- name space -------------------------------------------------------------------
+// Resolve a send right to a task port in this task's space to its task slot.
+int task_port_resolve(uint32_t name, int* task);
 uint32_t port_allocate(uint32_t right);  // MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4
+uint32_t port_allocate_in(int task, uint32_t right);
 uint32_t port_construct(uint64_t options_ptr, uint64_t context);
+uint32_t port_construct_in(int task, uint64_t options_ptr, uint64_t context);
 int port_destruct(uint32_t name, int32_t srdelta, uint64_t guard);
+int port_destruct_in(int task, uint32_t name, int32_t srdelta, uint64_t guard);
 // Tuxintosh: destroy all rights at name in the caller's own task space.
 int port_destroy(uint32_t target, uint32_t name);
 int port_deallocate(uint32_t name);
+int port_deallocate_in(int task, uint32_t name);
 int port_mod_refs(uint32_t name, uint32_t right, int32_t delta);
+int port_mod_refs_in(int task, uint32_t name, uint32_t right, int32_t delta);
 int port_get_refs(int task, uint32_t name, uint32_t right, uint32_t* refs);
 int port_insert_right(uint32_t name, uint32_t poly, uint32_t disposition);
+int port_insert_right_in(int task, uint32_t name, uint32_t poly, uint32_t disposition);
+// mach_port_extract_right: convert the right `name` in `task`'s space according to
+// `msgt_name` and insert the resulting right into this task's space.
+int port_extract_right(int task, uint32_t name, uint32_t msgt_name, uint32_t* out_name,
+                       uint32_t* out_type);
 int port_move_member(uint32_t member, uint32_t after);   // after = 0: remove from its set
 int port_insert_member(uint32_t name, uint32_t pset);
 int port_extract_member(uint32_t name, uint32_t pset);
