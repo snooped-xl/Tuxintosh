@@ -184,9 +184,16 @@ std::string guest_of(const std::string& host, bool* on_data = nullptr) {
   if (!path::to_guest(host.c_str(), guest)) return host;
   // XNU records the canonical path without firmlinks. fseventsd registers
   // this same prefix via ATTR_CMNEXT_NOFIRMLINKPATH. Never walk it on Linux.
-  if (!path::in_share(host.c_str()) && macdata::joined(guest)) {
-    if (on_data) *on_data = true;
-    return std::string(macdata::kOn) + guest;
+  if (!path::in_share(host.c_str())) {
+    if (macdata::joined(guest)) {
+      if (on_data) *on_data = true;
+      return std::string(macdata::kOn) + guest;
+    }
+    constexpr size_t on_len = sizeof(macdata::kOn) - 1;
+    if (darwin::g_macos_ssv && !strncmp(guest, macdata::kOn, on_len) &&
+        (!guest[on_len] || guest[on_len] == '/')) {
+      if (on_data) *on_data = true;
+    }
   }
   return guest;
 }
@@ -393,6 +400,9 @@ void* watcher(void*) {
   const std::string root = path::root();
   watch(users(), 13, false);
   for (const char* top : {"/Applications", "/Volumes", "/private/tmp"}) watch(root + top, 0, false);
+  // Watch the Data volume Trash tree so Finder/Dock observe Trash updates on
+  // /System/Volumes/Data/.Trashes/<uid> alongside /Users/<user>/.Trash.
+  watch(root + "/System/Volumes/Data/.Trashes", 2, false);
   if (*path::linux_host()) {
     watch(path::linux_host(), 0, false);
     watch(std::string(path::linux_host()) + "/home", 2, false);
@@ -417,6 +427,7 @@ void* watcher(void*) {
         all_dropped();
         forget(users());
         watch(users(), 13, false);
+        watch(root + "/System/Volumes/Data/.Trashes", 2, false);
         continue;
       }
       if (e->mask & IN_IGNORED) {

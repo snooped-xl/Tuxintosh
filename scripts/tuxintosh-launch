@@ -16,6 +16,7 @@ import runpy
 import signal
 import select
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -569,6 +570,40 @@ def use_default_heap(selected):
     # custom heap settings.
     return os.getenv("TUX_DEFAULT_HEAP",
                      "1" if selected["TUX_GPU_VENDOR"] in ("amd", "intel") else "0") == "1"
+
+
+def ensure_user_trash(root):
+    """Ensure /Users/darwin/.Trash exists with 0700 and 501:20 guest ownership."""
+    home = root / "Users/darwin"
+    if not home.is_dir() or home.is_symlink():
+        return
+    trash = home / ".Trash"
+    owner = struct.pack("<II", 501, 20)
+    try:
+        if not trash.is_symlink():
+            trash.mkdir(mode=0o700, exist_ok=True)
+            os.chmod(trash, 0o700)
+            with contextlib.suppress(OSError):
+                os.setxattr(trash, "user.idroid.owner", owner)
+    except OSError:
+        pass
+    data_root = root / "System/Volumes/Data"
+    if data_root.is_dir() and not data_root.is_symlink():
+        try:
+            data_trashes = data_root / ".Trashes"
+            if not data_trashes.is_symlink():
+                data_trashes.mkdir(mode=0o711, exist_ok=True)
+                os.chmod(data_trashes, 0o1711)
+                with contextlib.suppress(OSError):
+                    os.setxattr(data_trashes, "user.idroid.mode", struct.pack("<H", 0o1333))
+                user_data_trash = data_trashes / "501"
+                if not user_data_trash.is_symlink():
+                    user_data_trash.mkdir(mode=0o700, exist_ok=True)
+                    os.chmod(user_data_trash, 0o700)
+                    with contextlib.suppress(OSError):
+                        os.setxattr(user_data_trash, "user.idroid.owner", owner)
+        except OSError:
+            pass
 
 
 def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None):
@@ -1215,6 +1250,7 @@ def run_desktop(args, monitor, lock, previous):
                     note(f"Vulkan selection: {selected}")
                 host = begin_gpu(addr, args.diagnostic, selected, portal_dir, lost=gpu_lost, vram_mb=vram_mb)
                 ensure_applegva_video(DEFAULT_ROOT)
+                ensure_user_trash(DEFAULT_ROOT)
             except (OSError, RuntimeError) as exc:
                 note(f"{exc}. Using the original display mode.")
             else:

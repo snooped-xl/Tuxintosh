@@ -414,6 +414,40 @@ int access_guest(const char* host_path, int mode, bool use_effective) {
   return 0;
 }
 
+// Tuxintosh: Darwin _DELETE_OK (KAUTH_VNODE_DELETE) checks write+search on the
+// parent directory (plus sticky-bit ownership), not write on the item itself.
+// Needed by Finder's Move to Trash preflight for /Applications bundles and
+// read-only files inside writable directories.
+int delete_access_guest(const char* host_path) {
+  if (d::is_macos_sealed_host_path(host_path)) return d::EROFS_;
+  if (!strcmp(host_path, path::root()) || path::is_share_top(host_path) ||
+      (*path::linux_host() && !strcmp(host_path, path::linux_host())))
+    return d::EACCES_;
+  struct stat item_st;
+  if (lstat(host_path, &item_st) != 0) return d::err(errno);
+  const char* slash = strrchr(host_path, '/');
+  if (!slash || slash == host_path) return d::EACCES_;
+  char parent[path::kMax];
+  const size_t plen = static_cast<size_t>(slash - host_path);
+  if (plen >= sizeof parent) return d::ENAMETOOLONG_;
+  memcpy(parent, host_path, plen);
+  parent[plen] = 0;
+  if (d::is_macos_sealed_host_path(parent)) return d::EROFS_;
+  if (int e = access_guest(parent, W_OK | X_OK, true)) return e;
+  struct stat parent_st;
+  if (stat(parent, &parent_st) != 0) return d::err(errno);
+  if (!path::is_linux_dev(parent_st.st_dev)) {
+    d::apply_guest_mode(parent_st, parent, -1, true);
+    if (parent_st.st_mode & S_ISVTX) {
+      d::apply_guest_mode(item_st, host_path, -1, false);
+      const uint32_t euid = proc::cred().euid;
+      if (euid != 0 && euid != parent_st.st_uid && euid != item_st.st_uid)
+        return d::EACCES_;
+    }
+  }
+  return 0;
+}
+
 // Tuxintosh: keep Darwin stat and getattrlist in agreement on mount roots.
 // Based on iDroid 0318f3a5ea842a37cb8cc779f2373659717581d6 (GPL-3.0-or-later).
 // Only the guest-facing result changes. Host locks and comparisons use raw inodes.
@@ -1893,9 +1927,16 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           int mode = 0;
           if (flags & ((1 << 9) | 4)) mode |= R_OK;
           if (flags & ((1 << 11) | 1)) mode |= X_OK;
-          if (flags & (0x1ff400 | 2) & ~(1 << 11)) mode |= W_OK;
+          // Map only mutating extended rights (_WRITE_OK, _APPEND_OK, _RMFILE_OK,
+          // _WATTR_OK, _WEXT_OK, _WPERM_OK) to W_OK on the target; read-metadata
+          // rights (_RATTR_OK, _REXT_OK, _RPERM_OK) only require existence, and
+          // _DELETE_OK (1 << 12) checks parent directory authorization.
+          constexpr int32_t kWriteRights =
+              2 | (1 << 10) | (1 << 13) | (1 << 14) | (1 << 16) | (1 << 18) | (1 << 20);
+          if (flags & kWriteRights) mode |= W_OK;
           if ((mode & W_OK) && d::is_macos_sealed_host_path(hp)) res = d::EROFS_;
           else res = access_guest(hp, mode, true);
+          if (!res && (flags & (1 << 12))) res = delete_access_guest(hp);
         }
         if (a[2]) memcpy(gp<uint8_t>(a[2]) + i * 4, &res, 4);
       }
