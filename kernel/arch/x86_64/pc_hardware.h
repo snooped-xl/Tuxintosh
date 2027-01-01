@@ -84,7 +84,13 @@ inline bool configure(const char* input) {
 }
 
 inline int physical(int logical) {
-  return cores && cores <= static_cast<unsigned>(logical) ? static_cast<int>(cores) : logical;
+  if (logical <= 0) return 1;
+  unsigned count = cores && cores <= static_cast<unsigned>(logical) ? cores : static_cast<unsigned>(logical);
+  // macOS user space expects the logical CPU count to be a multiple of the
+  // physical count. Hybrid x86 CPUs (SMT P-cores and non-SMT E-cores) do not
+  // satisfy that, so report the largest divisor the host can support.
+  while (count > 1 && logical % static_cast<int>(count) != 0) --count;
+  return static_cast<int>(count);
 }
 inline uint64_t memory(uint64_t total) { return installed >= total ? installed : total; }
 }  // namespace tuxintosh::pc
