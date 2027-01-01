@@ -781,24 +781,28 @@ fn declines_4_2_0(configs: &[ConfigCapabilities], codec: u32, stream: &Stream) -
     )
 }
 
+/// The tighter of two optional limits, or the one given where only one is.
+fn least(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The sizes `config`'s decoder takes, of `surfaces`: from the least its surfaces list (0 where
 /// they list none) up to the least of the largest the config and its surfaces list, either of
 /// which refuses a picture past it (iHD's H.264 config lists 8192x8192, and its surfaces 4096x4096:
 /// `docs/video/vaapi.md`, "The H.264 decoder").
 fn sizes_of(config: &ConfigCapabilities, surfaces: Option<&SurfaceCapabilities>) -> DecodeSizes {
     let listed = |of: fn(&SurfaceCapabilities) -> Option<u32>| surfaces.and_then(of);
-    let least = |a: Option<u32>, b: Option<u32>| match (a, b) {
-        (Some(a), Some(b)) => a.min(b),
-        (a, b) => a.or(b).unwrap_or(u32::MAX),
-    };
     DecodeSizes {
         min: (
             listed(|s| s.min_width).unwrap_or(0),
             listed(|s| s.min_height).unwrap_or(0),
         ),
         max: (
-            least(config.max_width, listed(|s| s.max_width)),
-            least(config.max_height, listed(|s| s.max_height)),
+            least(config.max_width, listed(|s| s.max_width)).unwrap_or(u32::MAX),
+            least(config.max_height, listed(|s| s.max_height)).unwrap_or(u32::MAX),
         ),
         max_macroblocks: None,
     }
@@ -946,8 +950,8 @@ fn decode_caps(codec: u32, configs: &[&ConfigCapabilities]) -> Option<RgfxVideoC
     let mut sized = false;
     for config in configs {
         let surfaces = config.surfaces.as_ref().ok();
-        let max_width = config.max_width.or(surfaces.and_then(|s| s.max_width));
-        let max_height = config.max_height.or(surfaces.and_then(|s| s.max_height));
+        let max_width = least(config.max_width, surfaces.and_then(|s| s.max_width));
+        let max_height = least(config.max_height, surfaces.and_then(|s| s.max_height));
         if let (Some(width), Some(height)) = (max_width, max_height) {
             caps.max_size = [caps.max_size[0].min(width), caps.max_size[1].min(height)];
             sized = true;

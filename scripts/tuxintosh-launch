@@ -309,9 +309,11 @@ def preferred_gpu_vendor(display_driver, vendors, ac_power=None):
     vendors = {v for v in vendors if v in ("amd", "intel", "nvidia")}
     if not vendors:
         return None
-    if "nvidia" not in vendors:
-        return "amd" if "amd" in vendors else "intel"
     display_vendor = {"amdgpu": "amd", "i915": "intel", "xe": "intel"}.get(display_driver)
+    if "nvidia" not in vendors:
+        if display_vendor in vendors:
+            return display_vendor
+        return "amd" if "amd" in vendors else "intel"
     if display_vendor in vendors and display_vendor in ("amd", "intel"):
         powered = on_ac_power() if ac_power is None else bool(ac_power)
         if not powered:
@@ -323,7 +325,12 @@ def select_vulkan_icd(gpu_pref=None, nvidia_icd=NVIDIA_ICD, amd_icd=AMD_ICD,
                       drm_drv=None, ac_power=None, intel_icd=INTEL_ICD):
     """Compatibility helper returning (ICD path, display name)."""
     pref = (gpu_pref if gpu_pref is not None else os.environ.get("TUX_GPU", "")).strip().lower()
-    if pref in ("amd", "radv", "igpu", "integrated"):
+    if pref in ("amd", "radv"):
+        return amd_icd, "AMD Radeon Vulkan (RADV)"
+    if pref in ("igpu", "integrated"):
+        display_vendor = {"amdgpu": "amd", "i915": "intel", "xe": "intel"}.get(drm_drv)
+        if display_vendor == "intel" and Path(intel_icd).is_file():
+            return intel_icd, "Intel Vulkan (ANV)"
         return amd_icd, "AMD Radeon Vulkan (RADV)"
     if pref in ("intel", "anv"):
         return intel_icd, "Intel Vulkan (ANV)"
@@ -506,8 +513,12 @@ def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
                 manifests[vendor] = str(match)
                 break
     preference = (preference or "auto").strip().lower()
+    display_vendor = {"amdgpu": "amd", "i915": "intel", "xe": "intel"}.get(display_driver)
     if preference in ("igpu", "integrated"):
-        preference = "amd" if "amd" in manifests else ("intel" if "intel" in manifests else "amd")
+        if display_vendor in manifests:
+            preference = display_vendor
+        else:
+            preference = "amd" if "amd" in manifests else ("intel" if "intel" in manifests else "amd")
     elif preference == "anv":
         preference = "intel"
     elif preference == "radv":
@@ -516,9 +527,10 @@ def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
         preference = "nvidia"
     requested = Path(requested_node).resolve() if requested_node else None
     wanted = preferred_gpu_vendor(display_driver, manifests, ac_power)
-    display_vendor = {"amdgpu": "amd", "i915": "intel", "xe": "intel"}.get(display_driver)
     hybrid = (preference == "auto" and display_vendor in ("amd", "intel") and
               display_vendor in manifests and "nvidia" in manifests)
+    display_match = (preference == "auto" and display_vendor in ("amd", "intel") and
+                     wanted == display_vendor)
     choices = []
     for render in sorted(drm.glob("renderD[0-9]*")):
         node = dev / render.name
@@ -537,6 +549,8 @@ def select_gpu(preference, requested_node=None, *, drm=Path("/sys/class/drm"),
         except (OSError, ValueError):
             continue
         if hybrid:
+            choices.append((vendor != wanted, not preferred, str(node), vendor, pci))
+        elif display_match:
             choices.append((vendor != wanted, not preferred, str(node), vendor, pci))
         else:
             choices.append((not preferred, vendor != "nvidia", str(node), vendor, pci))

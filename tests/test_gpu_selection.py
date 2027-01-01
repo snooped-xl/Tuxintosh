@@ -133,6 +133,20 @@ class Graphics(unittest.TestCase):
         self.assertEqual(self.select("anv")["TUX_GPU_VENDOR"], "intel")
         self.assertEqual(self.select("igpu")["TUX_GPU_VENDOR"], "intel")
 
+    def test_display_vendor_preferred_without_nvidia(self):
+        self.add_gpu("0x8086", "0000:08:00.0", True, 128)
+        self.add_gpu("0x1002", "0000:0a:00.0", False, 129)
+        (self.icd / "intel_icd.json").touch()
+        (self.icd / "radeon_icd.json").touch()
+        self.assertEqual(self.select(display_driver="i915", ac_power=True)["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(self.select("igpu", display_driver="i915")["TUX_GPU_VENDOR"], "intel")
+        self.assertEqual(self.select(display_driver="amdgpu", ac_power=True)["TUX_GPU_VENDOR"], "amd")
+        self.assertEqual(self.select("igpu", display_driver="amdgpu")["TUX_GPU_VENDOR"], "amd")
+        prefer = self.api["preferred_gpu_vendor"]
+        self.assertEqual(prefer("i915", {"amd", "intel"}, ac_power=True), "intel")
+        self.assertEqual(prefer("amdgpu", {"amd", "intel"}, ac_power=True), "amd")
+        self.assertEqual(prefer(None, {"amd", "intel"}, ac_power=True), "amd")
+
     def test_intel_only_igpu_alias(self):
         self.add_gpu("0x8086")
         (self.icd / "intel_icd.json").touch()

@@ -178,7 +178,7 @@ pub(crate) const Y_TILE_WIDTH: u64 = 128;
 /// A Y tile's rows.
 pub(crate) const Y_TILE_ROWS: u64 = 32;
 /// A Y tile's bytes.
-const Y_TILE_BYTES: u64 = Y_TILE_WIDTH * Y_TILE_ROWS;
+pub const Y_TILE_BYTES: u64 = Y_TILE_WIDTH * Y_TILE_ROWS;
 /// The bytes of a column of a Y tile's rows.
 const Y_COLUMN_WIDTH: u64 = 16;
 

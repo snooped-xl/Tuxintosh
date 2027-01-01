@@ -266,10 +266,7 @@ fn learn_format(display: &Display, format: SurfaceFormat) -> Result<ImportWrite,
             Ok(Some(wrong)) => refusals.push(format!(
                 "at {alignment} bytes, the run answered success and {wrong}"
             )),
-            Err(why) => {
-                refusals.push(format!("at {alignment} bytes, {why}"));
-                continue;
-            }
+            Err(why) => refusals.push(format!("at {alignment} bytes, {why}")),
         }
         let whole = picture.whole(alignment);
         let whole_rows = ImportWrite {

@@ -1044,7 +1044,8 @@ int main(int argc, char** argv) {
   int ui = open("/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer", 0);
   int protected_ui = ui >= 0 && protected_intel_text(ui);
   if (ui >= 0) close(ui);
-  if (protected_ui) dprintf(2, "tuxintosh-session: skipping protected SystemUIServer at login\n");
+  if (ui < 0) dprintf(2, "tuxintosh-session: skipping SystemUIServer: executable not found\n");
+  else if (protected_ui) dprintf(2, "tuxintosh-session: skipping protected SystemUIServer at login\n");
   else kickstart(uid, "com.apple.SystemUIServer.agent");
   // Tuxintosh: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();

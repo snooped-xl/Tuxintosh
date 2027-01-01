@@ -582,7 +582,7 @@ void add_virtual_services() {
       n.props.dict.emplace_back("IOGLBundleName", str("AppleMetalOpenGLRenderer"));
     n.props.dict.emplace_back("CFBundleIdentifier", str("ai.aneesiqbal.ReimsGraphics"));
     if (gpu::native_h264()) tuxintosh::h264::publish(n.props, str);
-    if (vc.decodes_video && tuxintosh::h264::requested(std::getenv("TUX_NATIVE_H264"))) {
+    if (vc.decodes_video && gpu::native_video_driver()) {
       // Match reims-vgpu's RgfxAccelerator::publishVideoCodecs() so AppleGVA /
       // VideoToolbox loads /Library/GPUBundles/reims-graphics.bundle's
       // AVD_CreateAVDAccelerator for hardware H.264/HEVC decode & encode.
@@ -623,7 +623,7 @@ void add_virtual_services() {
   }
   const int rgfx_index = static_cast<int>(g_nodes.size());
   publish(std::move(n));
-  if (intel && vc.decodes_video && vc.hevc_encode_max_level > 0) {
+  if (intel && vc.decodes_video && vc.hevc_encode_max_level > 0 && gpu::native_video_driver()) {
     // Match RgfxAccelerator::publishHevcEncoder(): plain IOService child nub
     // named IntelAccelerator for AppleGVAHEVCEncoder without affecting Metal.
     Node hevc_nub;
@@ -1571,8 +1571,9 @@ struct PanelExports {
         lay.bytes_per_row >= lay.width * 4 && lay.bytes_per_row <= lay.alloc_size / lay.height;
     iosurface::unhold(id);  // the pipe holds the surface for the entire transaction
     if (!matches) return false;
+    const unsigned first = next;
     for (unsigned i = 0; i < 2; ++i) {
-      const unsigned index = (next + i) % 2;
+      const unsigned index = (first + i) % 2;
       if (busy[index].exchange(true)) continue;
       out.slot = index * 2;
       out.width = lay.width;
@@ -1580,7 +1581,8 @@ struct PanelExports {
       if (!gpu::scanout_copy(id, out)) {
         busy[index].store(false);
         ++misses;
-        return false;
+        next = 1 - index;
+        continue;
       }
       next = 1 - index;
       misses = 0;

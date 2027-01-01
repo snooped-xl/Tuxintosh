@@ -88,7 +88,9 @@ pub use libva::LoadError;
 pub use readback::{ReadbackTimes, ReadbackWay, read_back_by};
 #[cfg(windows)]
 pub use removed::removed_reasons;
-pub use target::{Target, TargetFor, TargetFormat, TargetPlane, TargetShape, TargetTiling};
+pub use target::{
+    Target, TargetFor, TargetFormat, TargetPlane, TargetShape, TargetTiling, Y_TILE_BYTES,
+};
 pub use target_check::{ALIGNMENT as TARGET_ALIGNMENT, TargetChecks, TargetCodec};
 pub use vp9::{Vp9Decoder, vp9_decoder};
 pub use zero_copy::PackedTarget;

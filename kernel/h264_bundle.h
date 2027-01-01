@@ -103,12 +103,14 @@ inline bool prepared(const char* root) {
       ok = false;
     }
     int hevc = leaf(vendor, "AppleIntelSKLGraphicsVADriver.bundle");
-    if (ok && hevc >= 0) {
-      int fd = leaf(hevc, "Contents/MacOS/AppleIntelSKLGraphicsVADriver");
-      if (!matches(fd, files[1])) ok = false;
-      if (fd >= 0) ::close(fd);
+    if (hevc >= 0) {
+      if (ok) {
+        int fd = leaf(hevc, "Contents/MacOS/AppleIntelSKLGraphicsVADriver");
+        if (!matches(fd, files[1])) ok = false;
+        if (fd >= 0) ::close(fd);
+      }
       ::close(hevc);
-    } else if (hevc < 0 && errno != ENOENT) {
+    } else if (errno != ENOENT) {
       ok = false;
     }
     ::close(vendor);

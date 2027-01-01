@@ -80,7 +80,7 @@ use std::time::Duration;
 use reims_vgpu_video::core::runtime::Runtime;
 use reims_vgpu_video::vaapi::{
     InputLayout, TARGET_ALIGNMENT, Target, TargetFormat, TargetPlane, TargetShape, TargetTiling,
-    VideoEncoder,
+    VideoEncoder, Y_TILE_BYTES,
 };
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -794,7 +794,7 @@ struct DeviceFiller<P: Platform> {
     arguments: Option<P::Buffer>,
     /// The layout the encoder gives its inputs of a shape, asked once a shape: it makes a surface
     /// of the driver's to read it.
-    layout: Option<(TargetShape, InputLayout)>,
+    layout: Option<(TargetShape, Result<InputLayout, String>)>,
     inputs: Vec<Input<P>>,
     /// Why no input or pipeline is made, once one was refused: the session's later frames are
     /// declined with it, and no make is tried again.
@@ -829,7 +829,10 @@ impl<P: Platform> GpuFiller<P> for DeviceFiller<P> {
         let shape = encoder.input_shape();
         let settings = encoder.settings();
         let size = (settings.width, settings.height);
-        let layout = self.layout_for(encoder, shape);
+        let layout = match self.layout_for(encoder, shape) {
+            Ok(layout) => layout,
+            Err(why) => return Ok(Filled::Declined(self.refused.insert(why).clone())),
+        };
         // An encode's source read from its plane images is read from them, by the texture
         // kernels: its cache's buffer lacks the guest's writes (module doc).
         let images = match (&luma.image, &chroma.image) {
@@ -919,11 +922,19 @@ impl<P: Platform> GpuFiller<P> for DeviceFiller<P> {
 impl<P: Platform> DeviceFiller<P> {
     /// The layout `encoder` gives its inputs of `shape` (module doc), asked where the session has
     /// not asked it of this shape.
-    fn layout_for(&mut self, encoder: &VideoEncoder, shape: TargetShape) -> InputLayout {
-        match self.layout {
-            Some((of, layout)) if of == shape => layout,
-            _ => self.layout.insert((shape, encoder.input_layout())).1,
+    fn layout_for(
+        &mut self,
+        encoder: &VideoEncoder,
+        shape: TargetShape,
+    ) -> Result<InputLayout, String> {
+        if let Some((of, layout)) = &self.layout {
+            if *of == shape {
+                return layout.clone();
+            }
         }
+        let layout = encoder.input_layout();
+        self.layout = Some((shape, layout.clone()));
+        layout
     }
 
     /// The index of the session's input of `shape` that `encoder` no longer holds, made where
@@ -972,9 +983,14 @@ impl<P: Platform> DeviceFiller<P> {
             Err(raise) => return Err(format!("a buffer of a dma-buf's make: {raise}")),
         };
         let exported = buffer.export_dma_buf()?;
-        if exported.offset % TARGET_ALIGNMENT != 0 {
+        let alignment = if tiling == TargetTiling::IntelY {
+            Y_TILE_BYTES
+        } else {
+            TARGET_ALIGNMENT as u64
+        };
+        if exported.offset % alignment != 0 {
             return Err(format!(
-                "an input at byte {} of its dma-buf, not on {TARGET_ALIGNMENT}",
+                "an input at byte {} of its dma-buf, not on {alignment}",
                 exported.offset
             ));
         }

@@ -216,9 +216,16 @@ fn read(file: &Path, key: &str) -> Option<TargetChecks> {
         return None;
     }
     let mut answers = Vec::new();
+    let mut seen = [false; KINDS.len()];
     for line in lines {
         let (name, answer) = line.split_once(' ')?;
-        let &(codec, format, _) = KINDS.iter().find(|(_, _, n)| *n == name)?;
+        let (index, &(codec, format, _)) = KINDS
+            .iter()
+            .enumerate()
+            .find(|(_, (_, _, n))| *n == name)?;
+        if std::mem::replace(&mut seen[index], true) {
+            return None;
+        }
         let answer = match answer.strip_prefix("failed ") {
             Some(why) => Err(why.to_owned()),
             None if answer == "passed" => Ok(()),
@@ -226,7 +233,9 @@ fn read(file: &Path, key: &str) -> Option<TargetChecks> {
         };
         answers.push((codec, format, answer));
     }
-    (answers.len() == KINDS.len()).then_some(TargetChecks { answers })
+    seen.iter()
+        .all(|&seen| seen)
+        .then_some(TargetChecks { answers })
 }
 
 /// Keeps `checks` in `file` under `key`, through a file beside it renamed over it.

@@ -42,7 +42,7 @@
 //! render targets, and no profile 1 or 3 decoder (potluck job m3-max-77604).
 
 use super::buffer::{Buffer, render_decode};
-use super::caps::{Context, Entrypoint, Fourcc, Profile};
+use super::caps::{Context, Entrypoint, Fourcc, Profile, least};
 use super::display::{Display, Error};
 use super::ffi;
 use super::ffi::vp9::{
@@ -280,11 +280,13 @@ fn select_profile(display: &Display, format: &Format) -> Result<Profile, Error> 
         )));
     }
     let (width, height) = (format.width, format.height);
-    if limits[1].is_some_and(|max| width > max) || limits[2].is_some_and(|max| height > max) {
+    let max_width = least(limits[1], listed.max_width);
+    let max_height = least(limits[2], listed.max_height);
+    if max_width.is_some_and(|max| width > max) || max_height.is_some_and(|max| height > max) {
         return Err(Error::Unsupported(format!(
             "{name} at {width}x{height}: the driver's maximum is {}x{}",
-            limits[1].unwrap_or(0),
-            limits[2].unwrap_or(0)
+            max_width.unwrap_or(0),
+            max_height.unwrap_or(0)
         )));
     }
     Ok(profile)

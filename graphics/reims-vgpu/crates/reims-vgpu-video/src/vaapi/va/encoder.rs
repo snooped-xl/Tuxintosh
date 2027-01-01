@@ -63,7 +63,7 @@ use std::sync::Arc;
 pub use caps::{EncoderCapabilities, Feature, HevcBlockSizes, HevcFeatures};
 pub use surfaces::UploadMethod;
 
-use super::caps::{Entrypoint, Profile};
+use super::caps::{Entrypoint, Profile, least};
 use super::display::{Display, Error};
 use super::export::SurfaceExport;
 use super::ffi::{self, encode as enc};
@@ -161,8 +161,19 @@ pub fn encoder_support(display: &Display) -> Vec<EncoderSupport> {
     .into_iter()
     .filter_map(|profile| {
         let capabilities = find(display, profile).ok()??;
-        let max_width = capabilities.max_width.unwrap_or(0);
-        let max_height = capabilities.max_height.unwrap_or(0);
+        let surfaces = display
+            .surface_capabilities(capabilities.profile, capabilities.entrypoint)
+            .ok();
+        let max_width = least(
+            capabilities.max_width,
+            surfaces.as_ref().and_then(|s| s.max_width),
+        )
+        .unwrap_or(0);
+        let max_height = least(
+            capabilities.max_height,
+            surfaces.as_ref().and_then(|s| s.max_height),
+        )
+        .unwrap_or(0);
         Some(EncoderSupport {
             profile,
             capabilities,
@@ -236,8 +247,8 @@ fn limits(
         max_l1,
         min_width: surfaces.min_width.unwrap_or(1),
         min_height: surfaces.min_height.unwrap_or(1),
-        max_width: caps.max_width.or(surfaces.max_width).unwrap_or(u32::MAX),
-        max_height: caps.max_height.or(surfaces.max_height).unwrap_or(u32::MAX),
+        max_width: least(caps.max_width, surfaces.max_width).unwrap_or(u32::MAX),
+        max_height: least(caps.max_height, surfaces.max_height).unwrap_or(u32::MAX),
         // va.h's add-on requirement on the surface size. radeonsi's UVD
         // encoder codes the size rounded up to it and keeps the SPS's
         // window, so the window must already cover the rounding.
@@ -456,13 +467,17 @@ impl VideoEncoder {
     /// docs, "Imported inputs"): as the driver lays out its own input surfaces, where it lays them
     /// out in Intel's Y tiles; linear otherwise, at a pitch of the coded row's bytes rounded up to
     /// [`TARGET_ALIGNMENT`], the chroma plane right after the luma plane's coded rows. The driver's
-    /// is read from a surface made as the encoder's are, exported and let go.
+    /// is read from a surface made as the encoder's are, exported and let go. `Err` says why an
+    /// imported input cannot be laid out: the driver tiles its own input surfaces in a layout this
+    /// encoder does not write (for example Intel's Tile4), so frames must be uploaded instead.
     #[cfg(unix)]
-    pub fn input_layout(&self) -> InputLayout {
+    pub fn input_layout(&self) -> Result<InputLayout, String> {
         let shape = self.input_shape();
         let display = self.inner.accelerator().display();
-        driver_layout(display, self.settings().input_format(), shape)
-            .unwrap_or_else(|| InputLayout::linear(shape))
+        match driver_layout(display, self.settings().input_format(), shape)? {
+            Some(layout) => Ok(layout),
+            None => Ok(InputLayout::linear(shape)),
+        }
     }
 
     /// [`Self::encode`] of the frame written into `input`, an import of the encoder's display of
@@ -569,17 +584,37 @@ fn driver_layout(
     display: &Display,
     format: InputFormat,
     shape: TargetShape,
-) -> Option<InputLayout> {
+) -> Result<Option<InputLayout>, String> {
     use super::target::{Y_TILE_ROWS, Y_TILE_WIDTH};
     let (width, height) = shape.coded;
-    let pool = surfaces::Pool::new(display, format, width, height, 1).ok()?;
-    let id = *pool.ids().first()?;
+    let Some(pool) = surfaces::Pool::new(display, format, width, height, 1).ok() else {
+        return Ok(None);
+    };
+    let Some(&id) = pool.ids().first() else {
+        return Ok(None);
+    };
     let planes = shape.format.planes();
-    let export = super::export::export_for_write(display, id, shape.coded, planes).ok()?;
+    let Ok(export) = super::export::export_for_write(display, id, shape.coded, planes) else {
+        return Ok(None);
+    };
     let (luma, chroma) = (export.plane(0), export.plane(1));
     drop(export);
     drop(pool);
     let pitch = luma.pitch;
+    // Intel's modifier vendor nibble is 1; a tiled modifier other than the Y
+    // tiles that import_as supports (Tile4 and its relatives) would silently
+    // mean a linear import with the wrong layout if treated as "not tiled".
+    let unsupported_intel_tiling =
+        |modifier: u64| (modifier >> 56) == 0x01 && modifier != ffi::I915_FORMAT_MOD_Y_TILED;
+    if unsupported_intel_tiling(luma.modifier)
+        || (planes > 1 && unsupported_intel_tiling(chroma.modifier))
+    {
+        return Err(format!(
+            "the encoder's driver lays its input surfaces out with an unsupported Intel tiling \
+             modifier ({:#x}, {:#x})",
+            luma.modifier, chroma.modifier
+        ));
+    }
     if planes == 1 {
         let end = pitch * u64::from(height).next_multiple_of(Y_TILE_ROWS);
         let tiled = TargetTiling::of_modifier(luma.modifier) == Some(TargetTiling::IntelY)
@@ -587,14 +622,16 @@ fn driver_layout(
             && pitch.is_multiple_of(Y_TILE_WIDTH)
             && pitch >= u64::from(width) * shape.format.bytes_per_pixel()
             && luma.object_size >= end;
-        return tiled.then_some(InputLayout {
+        return Ok(tiled.then_some(InputLayout {
             tiling: TargetTiling::IntelY,
             pitch,
             chroma_at: end,
             length: luma.object_size,
-        });
+        }));
     }
-    let rows = chroma.offset.checked_div(pitch)?;
+    let Some(rows) = chroma.offset.checked_div(pitch) else {
+        return Ok(None);
+    };
     let chroma_end = chroma.offset + pitch * (rows / 2).next_multiple_of(Y_TILE_ROWS);
     let tiled = TargetTiling::of_modifier(luma.modifier) == Some(TargetTiling::IntelY)
         && chroma.modifier == luma.modifier
@@ -606,12 +643,12 @@ fn driver_layout(
         && chroma.offset.is_multiple_of(pitch * Y_TILE_ROWS)
         && rows >= u64::from(height)
         && luma.object_size >= chroma_end;
-    tiled.then_some(InputLayout {
+    Ok(tiled.then_some(InputLayout {
         tiling: TargetTiling::IntelY,
         pitch,
         chroma_at: chroma.offset,
         length: luma.object_size,
-    })
+    }))
 }
 
 /// An input surface of an encoder's, lent for another device to write a frame into
@@ -870,7 +907,7 @@ mod tests {
                 "{profile:?}: a coded size of {:?} leaves no margin",
                 shape.coded
             );
-            let layout = by_import.input_layout();
+            let layout = by_import.input_layout().unwrap();
             eprintln!("{profile:?}: the input laid out as {layout:?}");
             let chroma_at = layout.chroma_at as usize;
             let mut memory = HostMemory::new(layout.length as usize)
@@ -1013,7 +1050,7 @@ mod tests {
         assert_eq!(encoder.input_shape().format, TargetFormat::Y210);
         let (coded_width, coded_height) = encoder.coded_size();
         let (coded_width, coded_height) = (coded_width as usize, coded_height as usize);
-        let layout = encoder.input_layout();
+        let layout = encoder.input_layout().unwrap();
         eprintln!("the Y210 input laid out as {layout:?}");
         let mut memory =
             HostMemory::new(layout.length as usize).unwrap_or_else(|e| panic!("host memory: {e}"));

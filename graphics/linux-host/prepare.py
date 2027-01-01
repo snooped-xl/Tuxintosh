@@ -384,6 +384,9 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
     } else if (written && result == kIOReturnSuccess) {""",
     (3407, 3407): """      if (panel) {
         if (now.cpu_gen != cpu_generation) result = kIOReturnUnsupported;
+        // The waited writers are done with once the GPU copy succeeded; keep
+        // the dirty bit for later CPU captures and fallback.
+        if (result == kIOReturnSuccess) surface_writes_.downloaded(now.writes, writes);
       } else if (result == kIOReturnSuccess) {""",
     (3415, 3415): """    } else if (panel) result = kIOReturnUnsupported;""",
     (3399, 3401): """      // Tuxintosh: preserve the dirty bit so the next frame retries the download.

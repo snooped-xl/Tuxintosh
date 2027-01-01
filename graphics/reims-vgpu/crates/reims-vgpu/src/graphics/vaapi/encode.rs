@@ -175,8 +175,8 @@ pub(super) fn encode_caps_of(
         let surfaces =
             (caps.find(va.profile, va.entrypoint)).and_then(|c| c.surfaces.as_ref().ok());
         let (max_width, max_height) = (
-            va.max_width.or(surfaces.and_then(|s| s.max_width)),
-            va.max_height.or(surfaces.and_then(|s| s.max_height)),
+            super::least(va.max_width, surfaces.and_then(|s| s.max_width)),
+            super::least(va.max_height, surfaces.and_then(|s| s.max_height)),
         );
         if let (Some(width), Some(height)) = (max_width, max_height) {
             entry.max_size = [entry.max_size[0].min(width), entry.max_size[1].min(height)];

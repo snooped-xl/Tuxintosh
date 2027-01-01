@@ -127,6 +127,9 @@ XWAYLAND0 connected primary 1536x864+0+0
         with patch.object(launcher.Path, "is_file", lambda p: p.name == "intel_icd.json"):
             self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="i915", ac_power=False)[0],
                              launcher.INTEL_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("igpu", drm_drv="i915")[0],
+                             launcher.INTEL_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("igpu", drm_drv="amdgpu")[0], launcher.AMD_ICD)
 
     def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
         with patch.object(launcher.Path, "is_file", return_value=False):

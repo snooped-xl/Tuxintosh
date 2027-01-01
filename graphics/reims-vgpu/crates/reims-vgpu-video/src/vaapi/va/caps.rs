@@ -258,6 +258,14 @@ pub struct ConfigCapabilities {
     pub proc_filters: Option<Result<Vec<i32>, String>>,
 }
 
+/// The tighter of two optional limits, or the one given where only one is.
+pub(super) fn least(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// `vaQuerySurfaceAttributes` of one config.
 #[derive(Clone, Debug, Default)]
 pub struct SurfaceCapabilities {
