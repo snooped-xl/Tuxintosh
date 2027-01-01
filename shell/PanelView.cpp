@@ -250,7 +250,6 @@ PanelView::PanelView(PanelLink* link, bool unpaced, QWidget* parent, PanelView* 
     else requestCapture();
   });
   setFocusPolicy(Qt::StrongFocus);
-  setAttribute(Qt::WA_InputMethodEnabled, false);
   setMouseTracking(true);
   setMinimumSize(320, 200);
   sampleTimer_.setTimerType(Qt::PreciseTimer);
@@ -628,7 +627,6 @@ void PanelView::pointer(QMouseEvent* e) {
 
 void PanelView::mousePressEvent(QMouseEvent* e) {
   setFocus();
-  if (!capture_.active() && link_->captureWanted()) requestCapture();
   pointer(e);
 }
 
@@ -778,10 +776,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
     e->accept();
     return;
   }
-  // Always prefer physical evdev scancodes on XCB even if the grab is
-  // momentarily inactive, so shifted punctuation and key-up tracking never desync.
-  quint32 usage = capturedUsage(e);
-  if (!usage) usage = hidUsage(key);
+  quint32 usage = capture_.active() ? capturedUsage(e) : hidUsage(key);
   const auto mods = down ? screenshotModifiers(e, keysDown_) : Qt::NoModifier;
   if (mods || screenshotKeys_ || (!down && !usage)) {
     if (const quint32 digit = screenshotDigit(e)) {
@@ -807,11 +802,7 @@ void PanelView::key(QKeyEvent* e, bool down) {
   if (down && (!usage || !keysDown_.contains(usage))) superCandidate_ = 0;
   if (!usage) return;
   if (down) {
-    if (keysDown_.contains(usage)) {
-      // A prior key-up was lost (e.g. XWayland focus transition). Release the
-      // stale state and still deliver this fresh press instead of dropping it.
-      link_->sendKey(7, usage, false);
-    }
+    if (keysDown_.contains(usage)) return;
     if (capture_.active() && (usage == 0xe3 || usage == 0xe7) &&
         keysDown_.isEmpty() && !pointerButtons_ && !f5Down_ && !f6Down_) {
       superCandidate_ = usage;

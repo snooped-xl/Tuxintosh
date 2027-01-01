@@ -33,6 +33,26 @@ static Float64 gHostTicksPerFrame;
 static int gSpeaker = -1;          // /dev/idroid-audio
 static _Atomic(float) gVolume = 0.75f;  // Tuxintosh: read without a lock in WriteMix
 static _Atomic(bool) gMuted = false;
+// When standalone Tuxintosh DE syncs the host PipeWire hardware sink 1:1 with
+// CoreAudio volume/mute, pass unity-gain PCM here to avoid double attenuation.
+static _Atomic(bool) gHostMixer = false;
+static void refresh_host_mixer(void) {
+  // coreaudiod runs as guest _coreaudiod (UID 202), which cannot traverse the
+  // user's 0700 TuxBridge cache directory. Prefer the world-readable marker in
+  // /Library/Application Support/Apfelkern (same directory as mic-list.bin).
+  int fd = open("/Library/Application Support/Apfelkern/host-mixer",
+                O_CLOEXEC | 0x100 /* O_NOFOLLOW */ | 4 /* O_NONBLOCK */);
+  if (fd < 0) {
+    fd = open("/Users/darwin/Library/Caches/Apfelkern/TuxBridge/host-mixer",
+              O_CLOEXEC | 0x100 /* O_NOFOLLOW */ | 4 /* O_NONBLOCK */);
+  }
+  if (fd >= 0) {
+    close(fd);
+    gHostMixer = true;
+  } else {
+    gHostMixer = false;
+  }
+}
 static UInt32 gBufferFrames[kDeviceCount] = {kDefaultBufferFrames, kDefaultBufferFrames};  // guarded by gLock
 
 // Tuxintosh: keep the original float mix all the way to PulseAudio. Converting
@@ -532,6 +552,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
       if (inDataSize != sizeof(Float32)) return kAudioHardwareBadPropertySizeError;
       Float32 raw = *(const Float32*)inData;
       float v = address->mSelector == kAudioLevelControlPropertyScalarValue ? clamp_scalar(raw) : db_to_scalar(raw);
+      refresh_host_mixer();
       pthread_mutex_lock(&gLock);
       gVolume = v;
       pthread_mutex_unlock(&gLock);
@@ -540,6 +561,7 @@ static OSStatus SetPropertyData(AudioServerPlugInDriverRef driver, AudioObjectID
     }
     case kAudioBooleanControlPropertyValue: {
       if (inDataSize != sizeof(UInt32)) return kAudioHardwareBadPropertySizeError;
+      refresh_host_mixer();
       bool muted = *(const UInt32*)inData != 0;
       bool prev = __c11_atomic_exchange(&gMuted, muted, __ATOMIC_SEQ_CST);
       if (prev != muted) notify_mute_changed();
@@ -576,6 +598,7 @@ static ULONG Release(void* driver) {
 static OSStatus Initialize(AudioServerPlugInDriverRef driver, AudioServerPlugInHostRef host) {
   gHost = host;
   inventory();
+  refresh_host_mixer();
   mach_timebase_info_data_t tb;
   mach_timebase_info(&tb);
   gHostTicksPerFrame = (1e9 / kSampleRate) * tb.denom / tb.numer;
@@ -619,6 +642,7 @@ static OSStatus AbortDeviceConfigurationChange(AudioServerPlugInDriverRef driver
 static OSStatus StartIO(AudioServerPlugInDriverRef driver, AudioObjectID device, UInt32 client) {
   const int i = device_index(device);
   if (i < 0) return kAudioHardwareBadObjectError;
+  if (i == kSpeaker) refresh_host_mixer();
   pthread_mutex_lock(&gLock);
   if (gIOClients[i]++ == 0) {
 #ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
@@ -719,14 +743,14 @@ static OSStatus DoIOOperation(AudioServerPlugInDriverRef driver, AudioObjectID d
   if (operation != kAudioServerPlugInIOOperationWriteMix) return kAudioHardwareNoError;
   if (stream != kObjStream) return kAudioHardwareNoError;
   if (gSpeaker < 0) return kAudioHardwareNoError;
-  if (gMuted || !mainBuffer || frames == 0) return kAudioHardwareNoError;
+  if ((!gHostMixer && gMuted) || !mainBuffer || frames == 0) return kAudioHardwareNoError;
 #ifdef TUXINTOSH_AUDIO_DIAGNOSTICS
   if (cycle && (cycle->now.flags & cycle->output.flags & 1))
     mark_stage(cycle->now.sample > cycle->output.sample + frames ? kLate : kOnTime);
 #endif
-  // Tuxintosh: adjust this stream only. Leave the host mixer untouched.
+  // Tuxintosh: adjust this stream only unless standalone host-mixer sync is active.
   float volume = gVolume;
-  float gain = volume * volume;
+  float gain = gHostMixer ? 1.0f : (volume * volume);
   const Float32* src = (const Float32*)mainBuffer;
   Float32 pcm[1024 * kChannels];
   UInt32 done = 0;

@@ -247,6 +247,7 @@ static BOOL publishPending(int d,NSPasteboard *board,NSInteger expected,uint64_t
 #include "Sound.inc"
 #include "Playback.inc"
 #include "Tray.inc"
+#include "Hud.inc"
 int main(int argc,char **argv) {
     @autoreleasepool {
         BOOL menu=argc==3 && !strcmp(argv[2],"--menu");
@@ -256,6 +257,7 @@ int main(int argc,char **argv) {
         if(menu){
             txWatchOutput(d);
             txStartPlayback(d);
+            txStartHud(d);
             return trayMain(d);
         }
         txEnsureMenu(d);

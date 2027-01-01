@@ -280,11 +280,12 @@ def parse_nmcli_wifi_list(output):
     return sorted(by_ssid.values(), key=lambda n: (not n["in_use"], -n["signal"], n["ssid"].lower()))
 
 
-def parse_wpctl_sinks(output):
-    """Parse PipeWire Audio Sinks from `wpctl status` output."""
-    sinks = []
+def _parse_wpctl_section(output, section_name):
+    """Parse a PipeWire Audio section ('Sinks:' or 'Sources:') from `wpctl status`."""
+    entries = []
     in_audio = False
-    in_sinks = False
+    in_section = False
+    markers = ("Sinks:", "Sources:", "Filters:", "Streams:", "Devices:")
     line_re = re.compile(
         r"^[\s│├└─]*(\*)?\s*(\d+)\.\s+(.+?)\s+\[vol:\s*([0-9.]+)(\s+MUTED)?\]\s*$"
     )
@@ -292,39 +293,49 @@ def parse_wpctl_sinks(output):
         stripped = raw.strip()
         if stripped == "Audio":
             in_audio = True
-            in_sinks = False
+            in_section = False
             continue
         if in_audio and stripped in ("Video", "Settings"):
             break
         if not in_audio:
             continue
-        if "Sinks:" in raw:
-            in_sinks = True
+        if section_name in raw:
+            in_section = True
             continue
-        if in_sinks and any(marker in raw for marker in ("Sources:", "Filters:", "Streams:", "Devices:")):
-            in_sinks = False
+        if in_section and any(marker in raw for marker in markers):
+            in_section = False
             continue
-        if not in_sinks:
+        if not in_section:
             continue
         m = line_re.match(raw)
         if not m:
             continue
         default = bool(m.group(1))
-        sink_id = int(m.group(2))
+        dev_id = int(m.group(2))
         name = m.group(3).strip()
         try:
             vol_pct = max(0, min(150, round(float(m.group(4)) * 100)))
         except ValueError:
             vol_pct = 100
         muted = bool(m.group(5))
-        sinks.append({
-            "id": sink_id,
+        entries.append({
+            "id": dev_id,
             "name": name,
             "default": default,
             "volume": vol_pct,
             "muted": muted,
         })
-    return sinks
+    return entries
+
+
+def parse_wpctl_sinks(output):
+    """Parse PipeWire Audio Sinks from `wpctl status` output."""
+    return _parse_wpctl_section(output, "Sinks:")
+
+
+def parse_wpctl_sources(output):
+    """Parse PipeWire Audio Sources (microphones/inputs) from `wpctl status` output."""
+    return _parse_wpctl_section(output, "Sources:")
 
 
 # ---- Backlight helpers (systemd-logind, no sudo) ----
@@ -337,13 +348,36 @@ def read_asus_auto_brightness():
         return False
 
 
-def read_backlight(root=BACKLIGHT_DIR):
+def _brightness_state_path(gui_env=None):
+    rt = (gui_env or {}).get("XDG_RUNTIME_DIR") or os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    return Path(rt) / "tuxintosh-brightness.state"
+
+
+def _read_hyprsunset_gamma(gui_env=None):
+    if not shutil.which("hyprsunset") or not shutil.which("hyprctl"):
+        return None
+    env = dict(os.environ)
+    env.update(gui_env or {})
+    if not env.get("HYPRLAND_INSTANCE_SIGNATURE"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["/usr/bin/hyprctl", "hyprsunset", "gamma"],
+            env=env, text=True, stderr=subprocess.DEVNULL, timeout=1.0,
+        ).strip()
+        if out:
+            return max(15, min(100, round(float(out.split()[0]))))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def read_backlight(root=BACKLIGHT_DIR, gui_env=None):
+    devs = []
     try:
         devs = sorted(p for p in Path(root).iterdir() if p.is_dir())
     except OSError:
-        return None
-    if not devs:
-        return None
+        devs = []
     order = {"raw": 0, "platform": 1, "firmware": 2}
 
     def rank(entry):
@@ -353,20 +387,54 @@ def read_backlight(root=BACKLIGHT_DIR):
             kind = ""
         return (order.get(kind, 3), entry.name)
 
-    dev = min(devs, key=rank)
-    try:
-        max_val = int((dev / "max_brightness").read_text().strip())
-        cur_val = int((dev / "brightness").read_text().strip())
-    except (OSError, ValueError):
+    dev = min(devs, key=rank) if devs else None
+    kind = ""
+    max_val = 0
+    cur_val = 0
+    if dev is not None:
+        try:
+            kind = (dev / "type").read_text().strip()
+        except OSError:
+            kind = ""
+        try:
+            max_val = int((dev / "max_brightness").read_text().strip())
+            cur_val = int((dev / "brightness").read_text().strip())
+        except (OSError, ValueError):
+            max_val = 0
+    use_gamma = (dev is None or kind != "raw") and bool(shutil.which("hyprsunset"))
+    if use_gamma:
+        pct = None
+        state_file = _brightness_state_path(gui_env)
+        try:
+            if state_file.is_file():
+                pct = max(15, min(100, int(state_file.read_text().strip())))
+        except (OSError, ValueError):
+            pct = None
+        if pct is None:
+            pct = _read_hyprsunset_gamma(gui_env)
+        if pct is None and max_val > 0:
+            pct = max(15, min(100, round(max(0, min(max_val, cur_val)) * 100 / max_val)))
+        if pct is None:
+            pct = 100
+        return {
+            "device": dev.name if dev is not None else "hyprsunset",
+            "type": kind or "gamma",
+            "cur": pct,
+            "max": max_val if max_val > 0 else 100,
+            "percent": pct,
+            "gamma": True,
+        }
+    if dev is None or max_val <= 0:
         return None
-    if max_val <= 0:
-        return None
-    try:
-        kind = (dev / "type").read_text().strip()
-    except OSError:
-        kind = ""
     cur_val = max(0, min(max_val, cur_val))
-    return {"device": dev.name, "type": kind, "cur": cur_val, "max": max_val, "percent": round(cur_val * 100 / max_val)}
+    return {
+        "device": dev.name,
+        "type": kind,
+        "cur": cur_val,
+        "max": max_val,
+        "percent": round(cur_val * 100 / max_val),
+        "gamma": False,
+    }
 
 
 def _apply_hyprsunset_gamma(pct, gui_env=None):
@@ -384,9 +452,14 @@ def _apply_hyprsunset_gamma(pct, gui_env=None):
             stderr=subprocess.DEVNULL, timeout=1.5,
         )
         if r.returncode == 0:
+            subprocess.run(
+                ["/usr/bin/hyprctl", "hyprsunset", "identity"],
+                env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, timeout=1.5,
+            )
             return True
         subprocess.Popen(
-            ["/usr/bin/hyprsunset"], env=env,
+            ["/usr/bin/hyprsunset", "--identity"], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
@@ -398,6 +471,11 @@ def _apply_hyprsunset_gamma(pct, gui_env=None):
                 stderr=subprocess.DEVNULL, timeout=1.5,
             )
             if r.returncode == 0:
+                subprocess.run(
+                    ["/usr/bin/hyprctl", "hyprsunset", "identity"],
+                    env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL, timeout=1.5,
+                )
                 return True
     except (OSError, subprocess.SubprocessError):
         return False
@@ -407,25 +485,31 @@ def _apply_hyprsunset_gamma(pct, gui_env=None):
 def set_backlight_percent(device, max_val, pct, dev_type="", gui_env=None):
     use_gamma = (dev_type != "raw") and bool(shutil.which("hyprsunset"))
     clamped = max(15 if use_gamma else 2, min(100, int(round(pct))))
-    raw = max(1 if max_val >= 20 else 0, min(max_val, round(clamped * max_val / 100)))
+    raw = max(1 if max_val >= 20 else 0, min(max_val, round(clamped * max_val / 100))) if max_val > 0 else 0
     hw_ok = False
-    try:
-        res = subprocess.run(
-            [
-                "/usr/bin/busctl", "call",
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1/session/auto",
-                "org.freedesktop.login1.Session",
-                "SetBrightness", "ssu",
-                "backlight", str(device), str(raw),
-            ],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        hw_ok = res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        hw_ok = False
+    if device and device != "hyprsunset" and max_val > 0 and shutil.which("busctl"):
+        try:
+            res = subprocess.run(
+                [
+                    "/usr/bin/busctl", "call",
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1/session/auto",
+                    "org.freedesktop.login1.Session",
+                    "SetBrightness", "ssu",
+                    "backlight", str(device), str(raw),
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            hw_ok = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            hw_ok = False
     gamma_ok = _apply_hyprsunset_gamma(clamped, gui_env=gui_env) if use_gamma else False
+    if hw_ok or gamma_ok:
+        try:
+            _brightness_state_path(gui_env).write_text(f"{clamped}\n")
+        except OSError:
+            pass
     return hw_ok or gamma_ok
 
 
@@ -576,6 +660,7 @@ class SystemControls:
         self._lock = threading.Lock()
         self._nmcli = shutil.which("nmcli")
         self._wpctl = shutil.which("wpctl")
+        self._pactl = shutil.which("pactl")
         self._busctl = shutil.which("busctl")
 
         self._wifi_enabled = True
@@ -591,8 +676,13 @@ class SystemControls:
 
         self._brightness = None
         self._sinks = []
+        self._sources = []
 
         self._refresh_all_async()
+        if self._pactl and self._wpctl and os.environ.get("TUX_AUDIO_SUBSCRIBE", "1") != "0":
+            self._run_bg(self._watch_audio_events)
+        if os.environ.get("TUX_BRIGHTNESS_WATCH", "1") != "0":
+            self._run_bg(self._watch_brightness_events)
         if self._timeout_add is not None:
             self._timeout_add(12000, self._periodic_tick)
 
@@ -627,14 +717,80 @@ class SystemControls:
             self._notify_change()
 
     def _refresh_brightness(self):
-        if not self._busctl:
+        if not self._busctl and not shutil.which("hyprsunset"):
             return False
-        info = read_backlight()
+        info = read_backlight(gui_env=self._gui_env)
         with self._lock:
             if info != self._brightness:
                 self._brightness = info
                 return True
         return False
+
+    def _watch_brightness_events(self):
+        """Watch brightness state file and sysfs backlight for instant hotkey -> bar sync."""
+        state_file = _brightness_state_path(self._gui_env)
+
+        def snapshot():
+            sig = []
+            try:
+                st = state_file.stat()
+                sig.append(("state", st.st_mtime_ns, st.st_size))
+            except OSError:
+                sig.append(("state", 0, 0))
+            try:
+                for entry in sorted(BACKLIGHT_DIR.iterdir()):
+                    b = entry / "brightness"
+                    try:
+                        sig.append((entry.name, b.read_text().strip()))
+                    except OSError:
+                        pass
+            except OSError:
+                pass
+            return tuple(sig)
+
+        prev = snapshot()
+        while True:
+            time.sleep(0.15)
+            cur = snapshot()
+            if cur != prev:
+                prev = cur
+                if self._refresh_brightness():
+                    self._notify_change()
+
+    def _watch_audio_events(self):
+        """Subscribe to PipeWire/Pulse sink/source/server events for instant menu bar sync."""
+        last_refresh = 0.0
+        while True:
+            proc = None
+            try:
+                proc = subprocess.Popen(
+                    [self._pactl, "subscribe"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                    bufsize=1,
+                )
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if not (" on sink " in line or " on source " in line or " on server " in line):
+                        continue
+                    now = time.monotonic()
+                    if now - last_refresh < 0.05:
+                        continue
+                    last_refresh = now
+                    if self._refresh_audio():
+                        self._notify_change()
+            except (OSError, subprocess.SubprocessError):
+                pass
+            finally:
+                if proc is not None:
+                    try:
+                        proc.terminate()
+                        proc.wait(timeout=1)
+                    except (OSError, subprocess.SubprocessError):
+                        pass
+            time.sleep(2.0)
 
     def _refresh_audio(self):
         if not self._wpctl:
@@ -644,11 +800,13 @@ class SystemControls:
                 [self._wpctl, "status"], text=True, stderr=subprocess.DEVNULL, timeout=2
             )
             sinks = parse_wpctl_sinks(out)
+            sources = parse_wpctl_sources(out)
         except (OSError, subprocess.SubprocessError):
             return False
         with self._lock:
-            if sinks != self._sinks:
+            if sinks != self._sinks or sources != self._sources:
                 self._sinks = sinks
+                self._sources = sources
                 return True
         return False
 
@@ -867,9 +1025,27 @@ class SystemControls:
                 "toggle": "radio",
                 "state": 1 if (not muted and preset == nearest) else 0,
             })
+        if self._sources:
+            cur_in = next((s for s in self._sources if s["default"]), self._sources[0])
+            mic_muted = cur_in["muted"]
+            menu.append({"separator": True})
+            menu.append({"id": 3006, "label": "Input Device", "enabled": False})
+            for idx, src in enumerate(self._sources[:12]):
+                menu.append({
+                    "id": 3300 + idx,
+                    "label": src["name"],
+                    "enabled": True,
+                    "toggle": "radio",
+                    "state": 1 if src["default"] else 0,
+                })
+            menu.append({
+                "id": 3007,
+                "label": "Unmute Microphone" if mic_muted else "Mute Microphone",
+                "enabled": True,
+            })
         return {
             "id": AUDIO_ID,
-            "title": "Audio Output",
+            "title": "Sound",
             "tooltip": f"{cur['name']} — {'Muted' if muted else f'{vol}%'} (scroll to adjust)",
             "icon": make_audio_icon(waves=waves, muted=muted),
             "menuOnly": True,
@@ -1083,6 +1259,8 @@ class SystemControls:
                 cmd = [self._wpctl, "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", "10%+"]
             elif item == 3005:
                 cmd = [self._wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", "10%-"]
+            elif item == 3007:
+                cmd = [self._wpctl, "set-mute", "@DEFAULT_AUDIO_SOURCE@", "toggle"]
             elif isinstance(item, int) and 3100 <= item < 3112:
                 idx = item - 3100
                 with self._lock:
@@ -1092,24 +1270,63 @@ class SystemControls:
             elif isinstance(item, int) and 3200 <= item < 3200 + len(VOLUME_PRESETS):
                 pct = VOLUME_PRESETS[item - 3200]
                 cmd = [self._wpctl, "set-volume", "@DEFAULT_AUDIO_SINK@", f"{pct}%"]
+            elif isinstance(item, int) and 3300 <= item < 3312:
+                idx = item - 3300
+                with self._lock:
+                    src = self._sources[idx] if idx < len(self._sources) else None
+                if src:
+                    cmd = [self._wpctl, "set-default", str(src["id"])]
         if cmd is None:
             return
 
+        def _persist_mic_muted(muted):
+            base = Path(os.environ.get("XDG_STATE_HOME", "") or (Path.home() / ".local/state"))
+            if not base.is_absolute():
+                base = Path.home() / ".local/state"
+            path = base / "tuxintosh-session" / "device-state.json"
+            try:
+                raw = json.loads(path.read_text(encoding="utf-8"))
+                state = raw if isinstance(raw, dict) else {}
+            except (OSError, ValueError):
+                state = {}
+            state["mic_muted"] = bool(muted)
+            try:
+                path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                tmp = path.with_name(f".device-state-{os.getpid()}.tmp")
+                tmp.write_text(json.dumps(state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+                os.chmod(tmp, 0o600)
+                os.replace(tmp, path)
+            except OSError:
+                pass
+
         def worker():
+            clicked_item = msg.get("item") if action == "click" else None
             try:
                 subprocess.run(
                     cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                     timeout=3,
                 )
-                if item_was_preset := (action == "click" and isinstance(msg.get("item"), int) and msg["item"] >= 3200):
+                if isinstance(clicked_item, int) and 3200 <= clicked_item < 3200 + len(VOLUME_PRESETS):
                     subprocess.run(
                         [self._wpctl, "set-mute", "@DEFAULT_AUDIO_SINK@", "0"],
                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                         timeout=3,
                     )
+                elif isinstance(clicked_item, int) and 3300 <= clicked_item < 3312:
+                    subprocess.run(
+                        [self._wpctl, "set-mute", "@DEFAULT_AUDIO_SOURCE@", "0"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                        timeout=3,
+                    )
+                    _persist_mic_muted(False)
             except (OSError, subprocess.SubprocessError):
                 pass
             if self._refresh_audio():
+                if clicked_item == 3007:
+                    with self._lock:
+                        cur_in = next((s for s in self._sources if s["default"]), self._sources[0] if self._sources else None)
+                    if cur_in is not None:
+                        _persist_mic_muted(bool(cur_in["muted"]))
                 self._notify_change()
 
         self._run_bg(worker)

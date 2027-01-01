@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Persist and restore hardware hotkey toggle states (mic mute, touchpad) across restarts."""
 import json
+import math
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -27,6 +29,9 @@ def load_state(path=None):
         for key in ("mic_muted", "speaker_muted", "touchpad_disabled"):
             if isinstance(raw.get(key), bool):
                 out[key] = raw[key]
+        vol = raw.get("speaker_volume")
+        if type(vol) in (int, float) and math.isfinite(vol) and 0.0 <= float(vol) <= 1.0:
+            out["speaker_volume"] = round(float(vol), 4)
         return out
     except (OSError, ValueError):
         return {}
@@ -38,6 +43,9 @@ def save_state(state, path=None):
     for key in ("mic_muted", "speaker_muted", "touchpad_disabled"):
         if isinstance(state.get(key), bool):
             clean[key] = state[key]
+    vol = state.get("speaker_volume")
+    if type(vol) in (int, float) and math.isfinite(vol) and 0.0 <= float(vol) <= 1.0:
+        clean["speaker_volume"] = round(float(vol), 4)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".device-state-", dir=path.parent)
     tmp = Path(tmp)
@@ -135,6 +143,32 @@ def adjust_volume(delta, env=None):
     return rc == 0
 
 
+def read_speaker_volume(env=None):
+    rc, out = _run(["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"], env=env)
+    if rc != 0 or not out.strip():
+        return None
+    match = re.search(r"Volume:\s*([0-9]+(?:\.[0-9]+)?)", out)
+    if not match:
+        return None
+    return max(0.0, min(1.0, float(match.group(1))))
+
+
+def apply_speaker_volume(volume, env=None):
+    vol = max(0.0, min(1.0, float(volume)))
+    rc, _ = _run(["wpctl", "set-volume", "-l", "1.0", "@DEFAULT_AUDIO_SINK@", f"{vol:.4f}"], env=env)
+    return rc == 0
+
+
+def save_speaker_volume(volume, muted=None, path=None):
+    state = load_state(path)
+    vol = max(0.0, min(1.0, float(volume)))
+    state["speaker_volume"] = round(vol, 4)
+    if muted is not None:
+        state["speaker_muted"] = bool(muted)
+    save_state(state, path)
+    return state["speaker_volume"]
+
+
 def adjust_brightness(delta, env=None):
     step = f"{abs(int(delta))}%{'+' if delta >= 0 else '-'}"
     rc, _ = _run(["brightnessctl", "set", step], env=env)
@@ -210,21 +244,24 @@ def toggle_touchpad(path=None, env=None):
 
 
 def restore_state(path=None, env=None, retries=5, delay=0.5):
-    """Restore persisted hardware toggle states on session login/ready."""
+    """Restore persisted hardware toggle and volume states on session login/ready."""
     state = load_state(path)
     if not state:
         return state
     need_mic = "mic_muted" in state
+    need_vol = "speaker_volume" in state
     need_spk = "speaker_muted" in state
     need_tp = "touchpad_disabled" in state
     for attempt in range(max(1, retries)):
         if need_mic and apply_mic_muted(state["mic_muted"], env=env):
             need_mic = False
+        if need_vol and apply_speaker_volume(state["speaker_volume"], env=env):
+            need_vol = False
         if need_spk and apply_speaker_muted(state["speaker_muted"], env=env):
             need_spk = False
         if need_tp and apply_touchpad_disabled(state["touchpad_disabled"], env=env):
             need_tp = False
-        if not need_mic and not need_spk and not need_tp:
+        if not need_mic and not need_vol and not need_spk and not need_tp:
             break
         if attempt + 1 < retries:
             time.sleep(delay)

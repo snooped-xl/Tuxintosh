@@ -15,13 +15,13 @@ from pathlib import Path
 import re
 import runpy
 import secrets
-
-HERE = Path(__file__).resolve().parent
 import signal
 import stat
 import struct
 import time
 import unicodedata
+
+HERE = Path(__file__).resolve().parent
 
 import dbus
 import dbus.service
@@ -684,7 +684,7 @@ def main():
         return 1
     # Run without a display or any autolaunch mechanism. The launch manager
     # explicitly selects the same local bus used by its apps. Keep a copy of
-    # display variables only for user-initiated system control dialogs (e.g. Wi-Fi password).
+    # display variables only for user-initiated system control dialogs.
     gui_env = {
         key: os.environ[key]
         for key in ("DISPLAY", "WAYLAND_DISPLAY", "XAUTHORITY", "XDG_RUNTIME_DIR", "HYPRLAND_INSTANCE_SIGNATURE")

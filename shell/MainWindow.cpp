@@ -2,6 +2,8 @@
 
 #include "MainWindow.h"
 
+#include <cerrno>
+#include <cstring>
 #include <filesystem>
 #include <memory>
 #include <system_error>
@@ -23,10 +25,14 @@
 #include <QMap>
 #include <QPlainTextEdit>
 #include <QStatusBar>
+#include <QSocketNotifier>
 #include <QTimer>
 #include <QToolBar>
 
 #include <signal.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 #include <thread>
@@ -238,10 +244,20 @@ MainWindow::MainWindow(const Options& options) : options_(options) {
     updateState();
   });
   updateState();
+  startHotkeys();
   view_->setFocus();
 }
 
 MainWindow::~MainWindow() {
+  if (hotkeyNotifier_) hotkeyNotifier_->setEnabled(false);
+  if (hotkeyFd_ >= 0) {
+    ::close(hotkeyFd_);
+    hotkeyFd_ = -1;
+  }
+  if (!hotkeyPath_.isEmpty()) {
+    ::unlink(QFile::encodeName(hotkeyPath_).constData());
+    hotkeyPath_.clear();
+  }
   // An install that runs ends here. Its signals must not reach a window that is gone.
   for (QProcess* tool : findChildren<QProcess*>()) {
     if (tool == &process_) continue;
@@ -252,9 +268,67 @@ MainWindow::~MainWindow() {
   stopKernel();
 }
 
-void MainWindow::log(const QString& line) {
-  if (!options_.fullscreen) log_->appendPlainText(line);
+void MainWindow::startHotkeys() {
+  if (hotkeyFd_ >= 0) return;
+  QString path = qEnvironmentVariable("TUX_HOTKEY_SOCKET");
+  if (path.isEmpty() || !path.startsWith('/'))
+    path = QDir::homePath() + QStringLiteral("/.local/state/tuxintosh-session/hotkey.sock");
+  const QByteArray encoded = QFile::encodeName(path);
+  if (encoded.size() >= 108) return;
+  const QString folder = QFileInfo(path).absolutePath();
+  QDir().mkpath(folder);
+  ::chmod(QFile::encodeName(folder).constData(), 0700);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  memcpy(address.sun_path, encoded.constData(), size_t(encoded.size()));
+  const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
+  if (fd < 0) return;
+  ::unlink(encoded.constData());
+  if (::bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof address) != 0) {
+    ::close(fd);
+    return;
+  }
+  ::chmod(encoded.constData(), 0600);
+  hotkeyFd_ = fd;
+  hotkeyPath_ = path;
+  hotkeyNotifier_ = new QSocketNotifier(fd, QSocketNotifier::Read, this);
+  connect(hotkeyNotifier_, &QSocketNotifier::activated, this, &MainWindow::hotkeyReady);
+  log(tr("shell: hardware hotkey bridge ready"));
 }
+
+void MainWindow::hotkeyReady() {
+  if (hotkeyFd_ < 0) return;
+  for (;;) {
+    char buffer[128];
+    const ssize_t n = ::recv(hotkeyFd_, buffer, sizeof buffer - 1, 0);
+    if (n < 0) {
+      if (errno == EINTR) continue;
+      break;
+    }
+    if (n <= 0) break;
+    buffer[n] = '\0';
+    if (n < 3 || buffer[0] != 'K' || buffer[1] != ' ') continue;
+    QString token = QString::fromLatin1(buffer + 2).trimmed();
+    bool ok = false;
+    const quint32 usage = token.startsWith(QStringLiteral("0x"), Qt::CaseInsensitive)
+                              ? token.mid(2).toUInt(&ok, 16)
+                              : token.toUInt(&ok, 16);
+    if (!ok || usage == 0 || usage > 0xffff) continue;
+    if (!hotkeyTimers_.contains(usage)) {
+      link_->sendKey(0x0c, usage, true);
+      auto* timer = new QTimer(this);
+      timer->setSingleShot(true);
+      connect(timer, &QTimer::timeout, this, [this, usage] {
+        link_->sendKey(0x0c, usage, false);
+        if (QTimer* done = hotkeyTimers_.take(usage)) done->deleteLater();
+      });
+      hotkeyTimers_.insert(usage, timer);
+    }
+    hotkeyTimers_.value(usage)->start(55);
+  }
+}
+
+void MainWindow::log(const QString& line) { log_->appendPlainText(line); }
 
 void MainWindow::kernelFailure(const QString& reason, int exitCode) {
   const QString message = tr("Tuxintosh kernel failure: %1").arg(reason);

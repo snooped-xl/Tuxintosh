@@ -11,6 +11,7 @@ import re
 import runpy
 import signal
 import socket
+import stat
 import struct
 import subprocess
 import sys
@@ -26,8 +27,321 @@ READY_KEYS = ('WAYLAND_DISPLAY', 'DISPLAY', 'XAUTHORITY', 'HYPRLAND_INSTANCE_SIG
 EVENTS = ('session', 'emergency', 'ready', 'outputs',
           'mic-mute', 'volume-mute', 'volume-up', 'volume-down',
           'brightness-up', 'brightness-down',
-          'touchpad-toggle', 'touchpad-off', 'touchpad-on')
+          'touchpad-toggle', 'touchpad-off', 'touchpad-on',
+          'kbd-up', 'kbd-down', 'asus-aura', 'asus-profile', 'asus-rog')
 STABLE = 120
+HOTKEY_SOCKET = STATE / 'hotkey.sock'
+CONSUMER_KEYS = {'volume-up': 0xe9, 'volume-down': 0xea, 'volume-mute': 0xe2}
+
+
+def _guest_bridge_box():
+    """Return the running TuxBridge directory, or None when macOS is inactive."""
+    box = mac_installation_root() / 'Users/darwin/Library/Caches/Apfelkern/TuxBridge'
+    try:
+        info = box.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        return None
+    try:
+        active = (box / 'active').lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(active.st_mode):
+        return None
+    return box
+
+
+def _write_guest_control(box, name, payload):
+    """Write an atomic guest control file with the guest owner attribute."""
+    temp = f'.{name}-{os.getpid()}-{time.monotonic_ns()}'
+    fd = -1
+    try:
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=box)
+        with contextlib.suppress(OSError):
+            os.setxattr(fd, 'user.idroid.owner', struct.pack('<II', 501, 20))
+        os.write(fd, payload)
+        os.close(fd)
+        fd = -1
+        os.replace(temp, name, src_dir_fd=box, dst_dir_fd=box)
+        return True
+    except OSError:
+        if fd >= 0:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        with contextlib.suppress(OSError):
+            os.unlink(temp, dir_fd=box)
+        return False
+
+
+def _guest_hud(payload):
+    """Display a native macOS HUD inside Tuxintosh when the guest is active."""
+    box_path = _guest_bridge_box()
+    if box_path is None:
+        return False
+    try:
+        box = os.open(str(box_path), os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        data = json.dumps(payload, separators=(',', ':'), ensure_ascii=True).encode('ascii')
+        if len(data) > 1024:
+            return False
+        return _write_guest_control(box, 'host-hud.json', data + b'\n')
+    finally:
+        os.close(box)
+
+
+def _hotkey_socket(env=None):
+    source = os.environ if env is None else env
+    override = source.get('TUX_HOTKEY_SOCKET')
+    if isinstance(override, str) and override.startswith('/'):
+        return Path(override)
+    return HOTKEY_SOCKET
+
+
+def _send_guest_consumer(usage, env=None):
+    """Inject one HID Consumer Control key into the running macOS guest."""
+    path = _hotkey_socket(env)
+    try:
+        info = path.lstat()
+    except OSError:
+        return False
+    if (not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid()
+            or info.st_mode & 0o077):
+        return False
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sock:
+            sock.settimeout(0.25)
+            sock.sendto(f'K {int(usage):x}\n'.encode('ascii'), str(path))
+        return True
+    except OSError:
+        return False
+
+
+def _guest_audio_hotkey(event, env=None):
+    """Route a volume key to macOS so the native HUD and CoreAudio handle it."""
+    usage = CONSUMER_KEYS.get(event)
+    if usage is None:
+        return False
+    box = _guest_bridge_box()
+    if box is None or not (box / 'host-mixer').is_file() or not (box / 'sound.json').is_file():
+        return False
+    return _send_guest_consumer(usage, env)
+
+
+def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=False, note='', env=None):
+    target_env = dict(os.environ if env is None else env)
+    if not target_env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return
+    if not target_env.get('XDG_RUNTIME_DIR'):
+        target_env['XDG_RUNTIME_DIR'] = f'/run/user/{os.getuid()}'
+    payload = {'icon': icon, 'title': title, 'subtitle': subtitle, 'accent': accent, 'muted': muted}
+    if level is not None:
+        payload['level'] = max(0.0, min(1.0, float(level)))
+    if note:
+        payload['note'] = note
+    if _guest_hud(payload):
+        return
+    hud_script = HERE / 'hud.py'
+    if hud_script.is_file():
+        with contextlib.suppress(Exception):
+            mod = runpy.run_path(str(hud_script))
+            if mod['send_hud'](payload, env=target_env):
+                return
+    msg = f'{title}: {subtitle}' if subtitle else title
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        subprocess.run(['/usr/bin/hyprctl', 'dismissnotify'], env=target_env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+        subprocess.run(['/usr/bin/hyprctl', 'notify', '-1', '1400', 'rgb(2a84ff)', msg],
+                       env=target_env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=0.5)
+
+
+def _wpctl_read_volume(target, env=None):
+    try:
+        out = subprocess.check_output(['/usr/bin/wpctl', 'get-volume', target], env=env,
+                                      text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
+    except (OSError, subprocess.SubprocessError):
+        return None, False
+    m = re.search(r'([0-9]+(?:\.[0-9]+)?)', out)
+    pct = round(float(m.group(1)) * 100) if m else 0
+    return pct, ('MUTED' in out)
+
+
+def _hyprsunset_set_gamma(pct, env):
+    if not os.access('/usr/bin/hyprsunset', os.X_OK) or not env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        return False
+    clamped = max(15, min(100, int(round(pct))))
+    r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=1.5)
+    if r.returncode == 0:
+        subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'identity'], env=env,
+                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=1.5)
+        return True
+    with contextlib.suppress(OSError):
+        subprocess.Popen(['/usr/bin/hyprsunset', '--identity'], env=env,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    for _ in range(15):
+        time.sleep(0.05)
+        r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=1.5)
+        if r.returncode == 0:
+            subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'identity'], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=1.5)
+            return True
+    return False
+
+
+def _step_brightness(delta, env):
+    bl_root = Path('/sys/class/backlight')
+    devs = []
+    with contextlib.suppress(OSError):
+        devs = sorted(p for p in bl_root.iterdir() if p.is_dir())
+    order = {'raw': 0, 'platform': 1, 'firmware': 2}
+    def dev_type(entry):
+        try:
+            return (entry / 'type').read_text().strip()
+        except OSError:
+            return ''
+    dev = min(devs, key=lambda e: (order.get(dev_type(e), 3), e.name)) if devs else None
+    kind = dev_type(dev) if dev else ''
+    use_gamma = (dev is None) or (kind != 'raw' and os.access('/usr/bin/hyprsunset', os.X_OK))
+    rt = env.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+    state_file = Path(rt) / 'tuxintosh-brightness.state'
+    cur_pct, max_val = 100, 0
+    if use_gamma and state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            cur_pct = max(15, min(100, int(state_file.read_text().strip())))
+    elif use_gamma and env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            out = subprocess.check_output(['/usr/bin/hyprctl', 'hyprsunset', 'gamma'], env=env,
+                                          text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+            if out:
+                cur_pct = max(15, min(100, round(float(out.split()[0]))))
+    if dev is not None:
+        try:
+            max_val = int((dev / 'max_brightness').read_text().strip())
+            cur_val = int((dev / 'brightness').read_text().strip())
+            if max_val > 0 and not use_gamma:
+                cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
+        except (OSError, ValueError):
+            max_val = 0
+    elif not use_gamma and state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            cur_pct = int(state_file.read_text().strip())
+    min_pct = 15 if use_gamma else 2
+    target_pct = max(min_pct, min(100, cur_pct + delta))
+    hw_ok = False
+    if dev is not None and max_val > 0:
+        raw = max(1 if max_val >= 20 else 0, min(max_val, round(target_pct * max_val / 100)))
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            res = subprocess.run(
+                ['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                 '/org/freedesktop/login1/session/auto', 'org.freedesktop.login1.Session',
+                 'SetBrightness', 'ssu', 'backlight', dev.name, str(raw)],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=2)
+            if res.returncode == 0:
+                hw_ok = True
+                target_pct = round(raw * 100 / max_val)
+    gamma_ok = _hyprsunset_set_gamma(target_pct, env) if use_gamma else False
+    if not use_gamma and kind == 'raw' and os.access('/usr/bin/hyprsunset', os.X_OK):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', '100'], env=env,
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=0.5)
+    if not hw_ok and not gamma_ok:
+        return
+    with contextlib.suppress(OSError):
+        state_file.write_text(f'{target_pct}\n')
+    _hud('Brightness', f'{target_pct}%', icon='brightness', level=target_pct / 100.0,
+         accent='amber', note='GPU LUT' if gamma_ok else '', env=env)
+
+
+def _resolve_control_center_app():
+    """Resolve the installed ROG Control Center bundle inside the Mac guest."""
+    root = mac_installation_root()
+    candidates = []
+    override = os.environ.get('TUX_CONTROL_CENTER_APP')
+    if override:
+        candidates.append(override)
+    candidates.append('/Applications/ROG Control Center.app')
+    with contextlib.suppress(OSError, ValueError, TypeError):
+        manifest = json.loads((root / 'Library/Application Support/Apfelkern/LinuxApps/manifest.json').read_text())
+        rows = manifest.get('apps') if isinstance(manifest, dict) else None
+        if isinstance(rows, dict):
+            for row in rows.values():
+                if (isinstance(row, dict)
+                        and row.get('desktop_id') == 'org.opengamingcollective.rog-control-center'
+                        and isinstance(row.get('bundle'), str) and row['bundle'].endswith('.app')
+                        and '/' not in row['bundle'] and '..' not in row['bundle']):
+                    candidates.append('/Applications/' + row['bundle'])
+    for app in candidates:
+        if (isinstance(app, str) and app.startswith('/Applications/') and app.endswith('.app')
+                and '..' not in app and (root / app.lstrip('/')).is_dir()):
+            return app
+    return ''
+
+
+def _handle_extra_hardware(kind, env):
+    if kind in ('kbd-up', 'kbd-down'):
+        up = (kind == 'kbd-up')
+        if os.access('/usr/bin/asusctl', os.X_OK):
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                r = subprocess.run(['/usr/bin/asusctl', 'leds', 'next' if up else 'prev'],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=2)
+                if r.returncode == 0:
+                    _hud('Keyboard Light', 'Brighter' if up else 'Dimmer', icon='kbd', accent='cyan', env=env)
+                    return
+        for led in sorted(Path('/sys/class/leds').glob('*kbd_backlight*')):
+            with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                mx = int((led / 'max_brightness').read_text().strip())
+                cur = int((led / 'brightness').read_text().strip())
+                nxt = max(0, min(mx, cur + (1 if up else -1)))
+                r = subprocess.run(['/usr/bin/busctl', 'call', 'org.freedesktop.login1',
+                                    '/org/freedesktop/login1/session/auto',
+                                    'org.freedesktop.login1.Session', 'SetBrightness', 'ssu',
+                                    'leds', led.name, str(nxt)],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                   stderr=subprocess.DEVNULL, timeout=2)
+                if r.returncode == 0:
+                    _hud('Keyboard Light', f'{nxt}/{mx}', icon='kbd',
+                         level=(nxt / mx) if mx > 0 else 0.0, accent='cyan', env=env)
+                    return
+    elif kind == 'asus-aura' and os.access('/usr/bin/asusctl', os.X_OK):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            r = subprocess.run(['/usr/bin/asusctl', 'aura', 'effect', '--next-mode'],
+                               stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.DEVNULL, timeout=2)
+            if r.returncode == 0:
+                _hud('Keyboard Aura', 'Next Effect', icon='aura', accent='purple',
+                     note='RGB lighting updated', env=env)
+    elif kind == 'asus-profile' and os.access('/usr/bin/asusctl', os.X_OK):
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            subprocess.run(['/usr/bin/asusctl', 'profile', 'next'],
+                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=2)
+            out = subprocess.check_output(['/usr/bin/asusctl', 'profile', 'get'],
+                                          text=True, stderr=subprocess.DEVNULL, timeout=2)
+            first = out.strip().splitlines()[0] if out.strip() else 'Switched'
+            prof = first.split(':')[-1].replace('Active profile is', '').strip() or 'Switched'
+            lvl = {'quiet': 0.22, 'balanced': 0.56, 'performance': 1.0}.get(prof.lower(), 0.56)
+            col = {'quiet': 'cyan', 'balanced': 'blue', 'performance': 'orange'}.get(prof.lower(), 'blue')
+            _hud('Performance', prof, icon='profile', level=lvl, accent=col, env=env)
+    elif kind == 'asus-rog':
+        app_path = _resolve_control_center_app()
+        if app_path:
+            toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red')
+        # Never launch the host Linux window over Tuxintosh. The user asked for
+        # the guest ROG Control Center only.
 
 
 def normalize_priority():
@@ -530,7 +844,7 @@ def guest_app_launch_state(app_path):
     if app_bundle.is_dir():
         with contextlib.suppress(OSError, ValueError):
             info = plistlib.loads((app_bundle / 'Contents/Info.plist').read_bytes())
-            cid = info.get('ApfelkernClientIndex')
+            cid = info.get('TuxintoshClientIndex') or info.get('ApfelkernClientIndex')
             if isinstance(cid, int) and cid > 0:
                 portal_id = str(cid)
         if portal_id:
@@ -562,71 +876,12 @@ def _hypr_env():
     return env
 
 
-def _hud(title, subtitle='', icon='volume', level=None, accent='blue', muted=False, note=''):
-    if not os.environ.get('HYPRLAND_INSTANCE_SIGNATURE'):
-        return
-    env = _hypr_env()
-    payload = {
-        'icon': icon,
-        'title': title,
-        'subtitle': subtitle,
-        'accent': accent,
-        'muted': muted,
-    }
-    if level is not None:
-        payload['level'] = max(0.0, min(1.0, float(level)))
-    if note:
-        payload['note'] = note
-    hud_script = HERE / 'hud.py'
-    if hud_script.is_file():
-        try:
-            mod = runpy.run_path(str(hud_script))
-            if mod['send_hud'](payload, env=env):
-                return
-        except Exception:
-            pass
-    # Fallback only if GTK/layer-shell HUD is unavailable
-    msg = f'{title}: {subtitle}' if subtitle else title
-    with contextlib.suppress(OSError, subprocess.SubprocessError):
-        subprocess.run(['/usr/bin/hyprctl', 'dismissnotify'], env=env,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=0.5)
-        subprocess.run(['/usr/bin/hyprctl', 'notify', '-1', '1400', 'rgb(2a84ff)', msg],
-                       env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=0.5)
-
-
 def is_asus_auto_brightness():
     path = Path('/sys/class/firmware-attributes/asus-armoury/attributes/screen_auto_brightness/current_value')
     try:
         return path.read_text().strip() == '1'
     except OSError:
         return False
-
-
-def _hyprsunset_set_gamma(pct, env):
-    """Apply hardware CRTC LUT brightness via hyprsunset when firmware backlight is a no-op."""
-    if not os.access('/usr/bin/hyprsunset', os.X_OK) or not env.get('HYPRLAND_INSTANCE_SIGNATURE'):
-        return False
-    clamped = max(15, min(100, int(round(pct))))
-    r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=1.5)
-    if r.returncode == 0:
-        return True
-    # Lazy-start hyprsunset inside this Hyprland session if not yet running.
-    with contextlib.suppress(OSError):
-        subprocess.Popen(['/usr/bin/hyprsunset'], env=env,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, start_new_session=True)
-    for _ in range(15):
-        time.sleep(0.05)
-        r = subprocess.run(['/usr/bin/hyprctl', 'hyprsunset', 'gamma', str(clamped)], env=env,
-                           stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=1.5)
-        if r.returncode == 0:
-            return True
-    return False
 
 
 def adjust_brightness(delta_text):
@@ -653,15 +908,24 @@ def adjust_brightness(delta_text):
 
     cur_pct = 100
     max_val = 0
+    if use_gamma and state_file.is_file():
+        with contextlib.suppress(OSError, ValueError):
+            cur_pct = max(15, min(100, int(state_file.read_text().strip())))
+    elif use_gamma and env.get('HYPRLAND_INSTANCE_SIGNATURE'):
+        with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+            out = subprocess.check_output(['/usr/bin/hyprctl', 'hyprsunset', 'gamma'], env=env,
+                                          text=True, stderr=subprocess.DEVNULL, timeout=1.0).strip()
+            if out:
+                cur_pct = max(15, min(100, round(float(out.split()[0]))))
     if dev is not None:
         try:
             max_val = int((dev / 'max_brightness').read_text().strip())
             cur_val = int((dev / 'brightness').read_text().strip())
-            if max_val > 0:
+            if max_val > 0 and not use_gamma:
                 cur_pct = round(max(0, min(max_val, cur_val)) * 100 / max_val)
         except (OSError, ValueError):
             max_val = 0
-    elif state_file.is_file():
+    elif not use_gamma and state_file.is_file():
         with contextlib.suppress(OSError, ValueError):
             cur_pct = int(state_file.read_text().strip())
 
@@ -700,19 +964,10 @@ def adjust_brightness(delta_text):
     return 0
 
 
-def _wpctl_read_volume(target):
-    try:
-        out = subprocess.check_output(['/usr/bin/wpctl', 'get-volume', target],
-                                      text=True, stderr=subprocess.DEVNULL, timeout=1.5).strip()
-    except (OSError, subprocess.SubprocessError):
-        return None, False
-    m = re.search(r'([0-9]+(?:\.[0-9]+)?)', out)
-    pct = round(float(m.group(1)) * 100) if m else 0
-    return pct, ('MUTED' in out)
-
-
 def handle_volume(action):
     """Handle hardware Volume +/-/Mute and Mic Mute keys via PipeWire wpctl."""
+    if action in ('up', 'down', 'mute') and _guest_audio_hotkey('volume-' + action):
+        return 0
     wpctl = '/usr/bin/wpctl'
     if not os.access(wpctl, os.X_OK):
         return 1
@@ -899,8 +1154,8 @@ def handle_asus(action):
             pass
         return 1
     if action == 'rog-center':
-        app_path = os.environ.get('TUX_CONTROL_CENTER_APP', '/Applications/ROG Control Center.app')
-        return toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red')
+        app_path = _resolve_control_center_app()
+        return toggle_guest_app(app_path, 'ROG Control', icon='rog', accent='red') if app_path else 1
     return 64
 
 
@@ -930,12 +1185,6 @@ def main():
         return notify(sys.argv[1])
     if sys.argv[1] not in ('login', 'private-login'):
         return 64
-    # Display managers (e.g. plasmalogin-helper under ananicy-cpp's "Launcher" rule)
-    # can start the login session at nice +16. Reset to normal priority (0) before
-    # launching the compositor and guest so GPU/audio/WindowServer aren't starved.
-    with contextlib.suppress(OSError, TypeError):
-        if os.getpriority(os.PRIO_PROCESS, 0) > 0:
-            os.setpriority(os.PRIO_PROCESS, 0, 0)
     # This is only a display-manager entry. Never nest a compositor on an
     # active desktop, or turn a terminal in GNOME into a session switcher.
     if any(os.getenv(k) for k in ('DISPLAY', 'WAYLAND_DISPLAY', 'WAYLAND_SOCKET', 'HYPRLAND_INSTANCE_SIGNATURE')):
@@ -977,6 +1226,7 @@ def main():
             chan.bind(control)
             chan.settimeout(.35)
             env = dict(os.environ, TUX_CONTROL=control, TUX_CONTROLLER=str(HERE / 'session.py'),
+                       TUX_HOTKEY_SOCKET=str(HOTKEY_SOCKET),
                        HYPRLAND_NO_SD_VARS='1', HYPRLAND_NO_SD_TARGET='1', HYPRLAND_NO_SD_NOTIFY='1',
                        XDG_SESSION_TYPE='wayland', XDG_SESSION_DESKTOP='Tuxintosh',
                        XDG_CURRENT_DESKTOP='Hyprland', XDG_CONFIG_HOME=run + '/config',
@@ -1016,11 +1266,24 @@ def main():
                                 args=(STATE / 'device-state.json', guest),
                                 daemon=True,
                             ).start()
+                        # Re-apply saved LUT brightness so screen matches the top-right UI.
+                        rt = guest.get('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}'
+                        bfile = Path(rt) / 'tuxintosh-brightness.state'
+                        if bfile.is_file():
+                            with contextlib.suppress(OSError, ValueError):
+                                saved_pct = max(15, min(100, int(bfile.read_text().strip())))
+                                if saved_pct < 100:
+                                    threading.Thread(
+                                        target=_hyprsunset_set_gamma,
+                                        args=(saved_pct, guest),
+                                        daemon=True,
+                                    ).start()
                     elif mgr and k == 'outputs':
                         layout.restore()
                     elif mgr and k in ('mic-mute', 'volume-mute', 'volume-up', 'volume-down',
                                        'brightness-up', 'brightness-down',
-                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on'):
+                                       'touchpad-toggle', 'touchpad-off', 'touchpad-on',
+                                       'kbd-up', 'kbd-down', 'asus-aura', 'asus-profile', 'asus-rog'):
                         dev_mod = HERE / 'device_state.py'
                         if dev_mod.is_file():
                             dev_api = runpy.run_path(str(dev_mod))
@@ -1028,26 +1291,55 @@ def main():
                             if k == 'mic-mute':
                                 muted = dev_api['toggle_mic_mute'](sp, mgr.env)
                                 record('Mic ' + ('muted' if muted else 'unmuted'))
+                                _hud('Microphone', 'Muted' if muted else 'Active', icon='mic',
+                                     accent='red' if muted else 'green', muted=muted,
+                                     note='Saved across reboots', env=mgr.env)
                             elif k == 'volume-mute':
                                 muted = dev_api['toggle_speaker_mute'](sp, mgr.env)
                                 record('Speaker ' + ('muted' if muted else 'unmuted'))
+                                pct, _ = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                _hud('Volume', 'Muted' if muted else f'{pct or 0}%', icon='volume',
+                                     level=(pct or 0) / 100.0, accent='red' if muted else 'blue',
+                                     muted=muted, env=mgr.env)
                             elif k == 'volume-up':
+                                dev_api['apply_speaker_muted'](False, mgr.env)
                                 dev_api['adjust_volume'](5, mgr.env)
+                                pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                if pct is not None:
+                                    dev_api['save_speaker_volume'](pct / 100.0, muted=muted, path=sp)
+                                    _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                                         level=pct / 100.0, accent='red' if muted else 'blue',
+                                         muted=muted, env=mgr.env)
                             elif k == 'volume-down':
                                 dev_api['adjust_volume'](-5, mgr.env)
+                                pct, muted = _wpctl_read_volume('@DEFAULT_AUDIO_SINK@', mgr.env)
+                                if pct is not None:
+                                    dev_api['save_speaker_volume'](pct / 100.0, muted=muted, path=sp)
+                                    _hud('Volume', 'Muted' if muted else f'{pct}%', icon='volume',
+                                         level=pct / 100.0, accent='red' if muted else 'blue',
+                                         muted=muted, env=mgr.env)
                             elif k == 'brightness-up':
-                                dev_api['adjust_brightness'](5, mgr.env)
+                                _step_brightness(5, mgr.env)
                             elif k == 'brightness-down':
-                                dev_api['adjust_brightness'](-5, mgr.env)
+                                _step_brightness(-5, mgr.env)
                             elif k == 'touchpad-toggle':
                                 off = dev_api['toggle_touchpad'](sp, mgr.env)
                                 record('Touchpad ' + ('disabled' if off else 'enabled'))
+                                _hud('Touchpad', 'Disabled' if off else 'Enabled', icon='touchpad',
+                                     accent='orange' if off else 'green', muted=off,
+                                     note='Saved across reboots', env=mgr.env)
                             elif k == 'touchpad-off':
                                 dev_api['set_touchpad_disabled'](True, sp, mgr.env)
                                 record('Touchpad disabled')
+                                _hud('Touchpad', 'Disabled', icon='touchpad', accent='orange',
+                                     muted=True, note='Saved across reboots', env=mgr.env)
                             elif k == 'touchpad-on':
                                 dev_api['set_touchpad_disabled'](False, sp, mgr.env)
                                 record('Touchpad enabled')
+                                _hud('Touchpad', 'Enabled', icon='touchpad', accent='green',
+                                     muted=False, note='Saved across reboots', env=mgr.env)
+                            else:
+                                _handle_extra_hardware(k, mgr.env)
                     elif mgr and k:
                         mgr.on_command(k)
                     if mgr:
@@ -1076,3 +1368,10 @@ def main():
 
 if __name__ == '__main__':
     sys.exit(main())
+
+# Compatibility aliases for device scripts and earlier hotkey handlers.
+_adjust_brightness = adjust_brightness
+_adjust_kbd_backlight = handle_kbd_backlight
+_handle_asus = handle_asus
+
+

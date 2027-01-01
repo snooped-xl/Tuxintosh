@@ -224,18 +224,23 @@ class Services:
         if self.resident(inst):self.tray.send({'raise':inst.service_token})
 
     def tick(self,now,starting=False):
+        keep_tray = os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0'
+        keep_volume = (os.environ.get('TUX_HOST_MIXER_SYNC')=='1' or
+                       (os.environ.get('TUX_HOST_MIXER_SYNC')!='0' and
+                        os.environ.get('TUX_PRIVATE_BUS')=='1' and
+                        os.environ.get('XDG_SESSION_DESKTOP')=='Tuxintosh'))
         if self.env is None:
-            if (self.enabled() and os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0' and
+            if ((keep_tray or keep_volume) and self.enabled() and
                     os.environ.get('DBUS_SESSION_BUS_ADDRESS','').startswith(('unix:path=','unix:abstract='))):
                 self.env=os.environ.copy()
             else:
                 return
-        keep_tray = os.environ.get('TUX_SYSTEM_CONTROLS','1')!='0'
         if not self.apps and not starting:
             if not self.idle:self.idle=now+8
             if now>=self.idle:
-                if keep_tray:
-                    self.volume.close()
+                if keep_tray or keep_volume:
+                    if not keep_volume:self.volume.close()
+                    if not keep_tray:self.tray.close()
                     self.playback.close()
                 else:
                     self.close()
@@ -260,12 +265,13 @@ class Services:
                 self.sync(set())
                 self.expire=0
             return
-        self.playback.tick(self.env)
+        if self.apps or starting:
+            self.playback.tick(self.env)
         for key,(inst,attempt,due) in list(self.pending.items()):
             if now>=due:self._reassign(inst,self.routes[key],now,attempt)
         for route in self.routes.values():route.tick(self.env)
         for w in self.workers:
-            allow_idle = (w is self.tray and keep_tray)
+            allow_idle = (w is self.tray and keep_tray) or (w is self.volume and keep_volume)
             if w.process is None and (now<w.retry or (not starting and not self.apps and not allow_idle)):continue
             try:
                 if not w.process:

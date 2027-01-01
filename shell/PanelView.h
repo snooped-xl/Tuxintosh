@@ -125,7 +125,7 @@ class PanelView : public QWidget, private QAbstractNativeEventFilter {
   PanelLink* link_;
   QImage image_;
   QSet<quint32> keysDown_;  // the usages of the keys that the guest holds as pressed
-  QSet<quint32> consumerKeysDown_;  // held USB HID Consumer Control (page 0x0c) usages
+  QSet<quint32> consumerKeysDown_;  // USB HID Consumer Control usages (0x0c) held pressed
   bool on_ = true;
   bool inside_ = false;  // the last pointer position was on the picture
 };

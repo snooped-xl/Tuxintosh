@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 BATTERY = runpy.run_path(str(ROOT / "scripts/host-battery.py"))
+VOLUME = runpy.run_path(str(ROOT / "desktop/volume.py"))
 BRIGHTNESS = runpy.run_path(str(ROOT / "scripts/host-brightness.py"))
 CONTROLS = runpy.run_path(str(ROOT / "desktop/system_controls.py"))
 SESSION = runpy.run_path(str(ROOT / "session/session.py"))
@@ -72,6 +73,39 @@ class TestHostBattery(unittest.TestCase):
             self.assertIsNone(BATTERY["read_battery_report"](Path(tmp)))
 
 
+class TestVolumeHostSync(unittest.TestCase):
+    def test_host_mixer_sync_detection_and_sound_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            (p / "sound.json").write_text('{"v":1,"volume":0.5,"mute":false}\n')
+            fd = __import__("os").open(str(p), __import__("os").O_RDONLY | __import__("os").O_DIRECTORY)
+            try:
+                self.assertEqual(VOLUME["read_sound_state"](fd), (0.5, False))
+                self.assertAlmostEqual(VOLUME["read_sound"](fd), 0.25)
+            finally:
+                __import__("os").close(fd)
+
+    def test_hal_support_dir_and_world_readable_host_mixer_marker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            hal = root / "Library/Application Support/Apfelkern"
+            box = root / "Users/darwin/Library/Caches/Apfelkern/TuxBridge"
+            hal.mkdir(parents=True)
+            box.mkdir(parents=True)
+            self.assertEqual(VOLUME["_hal_support_dir"](box), hal)
+            fd = os.open(str(hal), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                old_umask = os.umask(0o077)
+                try:
+                    self.assertTrue(VOLUME["_write_guest_file"](fd, "host-mixer", b"1\n", mode=0o644, owner=None))
+                finally:
+                    os.umask(old_umask)
+            finally:
+                os.close(fd)
+            mode = (hal / "host-mixer").stat().st_mode & 0o777
+            self.assertEqual(mode, 0o644)
+
+
 class TestHostBrightness(unittest.TestCase):
     def test_prefers_raw_backlight_and_clamps(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -92,6 +126,9 @@ class TestHostBrightness(unittest.TestCase):
             self.assertEqual(info, ("nvidia_wmi_ec_backlight", 150, 200, 75))
             self.assertEqual(BRIGHTNESS["clamp_raw_for_percent"](0, 200, min_percent=2), 4)
             self.assertEqual(BRIGHTNESS["clamp_raw_for_percent"](150, 200, min_percent=2), 200)
+            control = CONTROLS["read_backlight"](bl)
+            self.assertEqual(control["device"], "nvidia_wmi_ec_backlight")
+            self.assertEqual(control["percent"], 75)
 
 
 class TestSystemControlsParsers(unittest.TestCase):
@@ -152,6 +189,15 @@ Video
             "volume": 70,
             "muted": True,
         })
+        sources = CONTROLS["parse_wpctl_sources"](sample)
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(sources[0], {
+            "id": 61,
+            "name": "Built-in Audio Analog Stereo",
+            "default": True,
+            "volume": 100,
+            "muted": False,
+        })
 
     def test_png_icons_valid_for_tray_inc(self):
         for encoded in (
@@ -197,6 +243,11 @@ class TestSessionHotkeys(unittest.TestCase):
             "handle_kbd_backlight",
             "handle_asus",
             "is_asus_auto_brightness",
+            "_adjust_brightness",
+            "_adjust_kbd_backlight",
+            "_handle_asus",
+            "_wpctl_read_volume",
+            "_hud",
         ):
             self.assertIn(fn, mod)
 
@@ -210,6 +261,7 @@ class TestSessionHotkeys(unittest.TestCase):
             binary = Path(tmp) / "bin"
             binary.mkdir()
             log = Path(tmp) / "editor.log"
+            (binary / "sh").symlink_to("/bin/sh")
             for name in ("antigravity", "code", "codium", "zed", "xdg-open", "fake-editor"):
                 tool = binary / name
                 tool.write_text(f'#!/bin/sh\necho {name} "$@" >> "$EDITOR_LOG"\n')
@@ -217,7 +269,7 @@ class TestSessionHotkeys(unittest.TestCase):
 
             def run(extra):
                 log.unlink(missing_ok=True)
-                env = {"PATH": f"{binary}:/usr/bin:/bin", "EDITOR_LOG": str(log), **extra}
+                env = {"PATH": str(binary), "EDITOR_LOG": str(log), **extra}
                 subprocess.run(["/bin/sh", "-c", command], cwd=tmp, env=env, check=True)
                 return log.read_text().split()[0]
 
@@ -316,6 +368,28 @@ class TestGenericAppLaunch(unittest.TestCase):
                 capture_output=True, text=True)
             self.assertEqual(built.returncode, 0, built.stderr)
             subprocess.run([str(binary)], check=True)
+
+    def test_bridge_cleans_stale_hud_and_audio_files(self):
+        files = set(BRIDGE["FILES"])
+        for name in ("host-hud.json", ".hud-stage", "host-sound.json", "host-mixer"):
+            self.assertIn(name, files)
+
+    def test_device_state_persists_speaker_volume(self):
+        dev = runpy.run_path(str(ROOT / "session/device_state.py"))
+        with tempfile.TemporaryDirectory() as tmp:
+            sp = Path(tmp) / "device-state.json"
+            dev["save_state"]({"mic_muted": True, "touchpad_disabled": True}, sp)
+            dev["save_speaker_volume"](0.72, muted=False, path=sp)
+            loaded = dev["load_state"](sp)
+            self.assertEqual(loaded["speaker_volume"], 0.72)
+            self.assertFalse(loaded["speaker_muted"])
+            self.assertTrue(loaded["mic_muted"])
+            self.assertTrue(loaded["touchpad_disabled"])
+            # Reject invalid volume values without dropping valid booleans
+            dev["save_state"]({"speaker_volume": float("nan"), "mic_muted": False}, sp)
+            loaded = dev["load_state"](sp)
+            self.assertNotIn("speaker_volume", loaded)
+            self.assertFalse(loaded["mic_muted"])
 
 
 if __name__ == "__main__":

@@ -2,7 +2,7 @@
 """Private one-login mailbox and the Apple screenshot shortcut pipe."""
 import contextlib,hashlib,os,runpy,stat,struct,tempfile
 from pathlib import Path
-FILES=('active','capture','playback','playback-ready','.playback-stage','tray-events','tray.json','.tray-stage','sound.json','.sound-stage','share','to-guest','to-host','.write-host','.read-host','.read-guest')
+FILES=('active','capture','playback','playback-ready','.playback-stage','tray-events','tray.json','.tray-stage','sound.json','.sound-stage','host-sound.json','host-mixer','host-hud.json','.hud-stage','share','to-guest','to-host','.write-host','.read-host','.read-guest')
 def trusted(p):
     return p.is_dir() and p==p.resolve() and p.stat().st_uid==os.getuid()
 
