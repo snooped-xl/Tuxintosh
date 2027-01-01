@@ -201,8 +201,13 @@ static NSImage *txTrayIcon(id encoded,NSString *title) {
             NSString *title=txTrayText(row[@"title"],512);
             if (!title.length) title=@"Linux app";
             NSString *tooltip=txTrayText(row[@"tooltip"],2048);
-            icon.button.toolTip=tooltip.length?tooltip:title;
-            [icon.button setAccessibilityLabel:title];
+            // Never attach AppKit NSToolTip windows to background accessory
+            // NSStatusBarButtons: macOS NSToolTipManager can miss mouseExited
+            // across apps and leave a floating tooltip following the cursor
+            // globally across the desktop. Native macOS menu bar items expose
+            // labels via accessibility and their menu instead.
+            icon.button.toolTip=nil;
+            [icon.button setAccessibilityLabel:tooltip.length?tooltip:title];
             if (!old || ![old[@"icon"] isEqual:row[@"icon"]] || ![old[@"title"] isEqual:row[@"title"]]) {
                 NSImage *im=txTrayIcon(row[@"icon"],title);
                 icon.button.image=im;

@@ -32,10 +32,20 @@ class Playback:
         if 'target.object' in env.get('PIPEWIRE_PROPS','') or 'node.target' in env.get('PIPEWIRE_PROPS',''):return
         default=Path('/usr/share/pipewire/client.conf')
         if not default.is_file() or not env.get('HOME'):return
+        def has_override(path):
+            if not path.exists():
+                return False
+            if path.is_dir():
+                try:
+                    with os.scandir(path) as entries:
+                        return any(entry.name.endswith('.conf') for entry in entries)
+                except OSError:
+                    return True
+            return True
         home=Path(env.get('XDG_CONFIG_HOME') or (Path(env['HOME'])/'.config'))
         for folder in (home/'pipewire',Path('/etc/pipewire')):
-            if (folder/'client.conf').exists() or (folder/'client.conf.d').exists():return
-        if default.with_suffix('.conf.d').exists():return
+            if has_override(folder/'client.conf') or has_override(folder/'client.conf.d'):return
+        if has_override(default.with_suffix('.conf.d')):return
         if not self.config:
             rt=Path(host['XDG_RUNTIME_DIR'])
             st=rt.lstat()
@@ -230,7 +240,7 @@ class WindowPlayback(Playback):
     def acquire(self,env,host,native):
         # SurfaceHost starts during compositor setup. Give a late reader a
         # bounded grace period without waiting on older or broken endpoints.
-        until=time.monotonic()+.15
+        until=time.monotonic()+.45
         while True:
             self.due=0
             self.tick(host)

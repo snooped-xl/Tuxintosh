@@ -1056,7 +1056,7 @@ struct Portal : QObject {
             obj["subsurface"]=true;obj["x"]=w.position.x();obj["y"]=w.position.y();
             obj["sibling"]=w.sibling;obj["above"]=w.above;obj["stack_revision"]=w.stackRevision;
         }
-        if(w.container || w.popup)
+        if(w.container || w.popup || passThrough)
             obj["pass_through"]=passThrough;
         if(w.top){
             obj["min_width"]=w.top->minSize().width();obj["min_height"]=w.top->minSize().height();

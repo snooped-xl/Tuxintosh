@@ -319,7 +319,9 @@ static void update(void* timer, void* context) {
   }
   set(button, "setImage:", image);
   set(button, "setTitle:", str(live ? title : "Linux ?"));
-  set(button, "setToolTip:", str(live ? tip : "Linux connection status unavailable"));
+  // Omit AppKit toolTip on accessory NSStatusBarButton so NSToolTipManager
+  // cannot leave a floating tooltip stuck to the pointer across apps.
+  set(button, "setAccessibilityLabel:", str(live ? tip : "Linux connection status unavailable"));
   set(wireless, "setTitle:", str(live ? wlan : "Wi-Fi    Status unavailable"));
   set(bluetooth, "setTitle:", str(live ? bt : "Bluetooth    Status unavailable"));
   set(route, "setTitle:", str(live ? primary : "IPv4 route    Status unavailable"));

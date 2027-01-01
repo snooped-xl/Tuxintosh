@@ -313,11 +313,28 @@ static NSSize logicalSize(NSDictionary *d){
     return NSMakeSize(w,h);
 }
 @interface PortalWindow : NSWindow
-@property(nonatomic) BOOL popup;
+@property(nonatomic) BOOL popup, nonActivating;
 @end
 @implementation PortalWindow
-- (BOOL)canBecomeKeyWindow {return !self.popup;}
-- (BOOL)canBecomeMainWindow {return !self.popup;}
+- (BOOL)canBecomeKeyWindow {return !self.popup && !self.nonActivating;}
+- (BOOL)canBecomeMainWindow {return !self.popup && !self.nonActivating;}
+- (NSRect)constrainFrameRect:(NSRect)frameRect toScreen:(NSScreen *)screen {
+    NSRect constrained=[super constrainFrameRect:frameRect toScreen:screen];
+    // AppKit does not constrain borderless CSD windows below the menu bar.
+    // Clamp non-fullscreen toplevels so they can never cover top-bar icons.
+    if(!self.popup && !(self.styleMask & NSWindowStyleMaskFullScreen)){
+        NSScreen *scr=screen ?: self.screen ?: NSScreen.mainScreen;
+        if(scr && NSHeight(scr.visibleFrame)>0){
+            CGFloat maxTop=NSMaxY(scr.visibleFrame);
+            if(NSMaxY(constrained)>maxTop){
+                if(NSHeight(constrained)>NSHeight(scr.visibleFrame))
+                    constrained.size.height=NSHeight(scr.visibleFrame);
+                constrained.origin.y=maxTop-NSHeight(constrained);
+            }
+        }
+    }
+    return constrained;
+}
 @end
 @interface Surface : NSView <NSWindowDelegate> {
     BOOL mods[128];
@@ -355,13 +372,13 @@ static NSSize logicalSize(NSDictionary *d){
 @property(nonatomic) unsigned key, session;
 @property(nonatomic,strong) NSCursor *pointerShape;
 @property(nonatomic) long long sequence, pending, newest;
-@property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed;
+@property(nonatomic) BOOL popup,clientFrame,subsurface,awaitingParent,grabbed,nonActivating;
 @property(nonatomic,strong) NSData *lastMetadata;
 @property(nonatomic,strong) NSDictionary *lastApplied;
 @property(nonatomic) BOOL metadataPresented;
 -(void)apply:(NSDictionary *)d parent:(Surface *)owner;
 @property(nonatomic,strong) NSWindow *shell;
-- (void)open:(NSSize)size index:(int)index;
+- (void)open:(NSSize)size index:(int)index canActivate:(BOOL)canActivate;
 - (BOOL)present:(NSData *)pixels size:(NSSize)size dmaSequence:(uint32_t)token;
 @end
 // The pointer image of the Linux client under the mouse, nil for the arrow.
@@ -378,6 +395,7 @@ static NSCursor *cursorShape(NSDictionary *d) {
     image.size=NSMakeSize(w,h);
     return [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(fmin(w-1,fmax(0,x)),fmin(h-1,fmax(0,y)))];
 }
+static unsigned lastPointerKey=0;
 @implementation Surface
 // Physical left/right information is present for ordinary hardware events.
 // Synthesized events sometimes provide only the aggregate AppKit flag.
@@ -481,12 +499,56 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
     return result;
 }
+- (NSPoint)screenPointForEvent:(NSEvent *)e {
+    if(!e)return NSEvent.mouseLocation;
+    return e.window ? [e.window convertPointToScreen:e.locationInWindow] : e.locationInWindow;
+}
 - (NSPoint)point:(NSEvent *)e {
-    return [self bufferPoint:e.locationInWindow];
+    if(!e)return [self bufferPoint:self.window ? self.window.mouseLocationOutsideOfEventStream : NSEvent.mouseLocation];
+    if(e.window && e.window==self.window)return [self bufferPoint:e.locationInWindow];
+    NSPoint screenPt=[self screenPointForEvent:e];
+    NSPoint winPt=self.window ? [self.window convertPointFromScreen:screenPt] : screenPt;
+    return [self bufferPoint:winPt];
+}
++ (Surface *)topmostSurfaceAtScreenPoint:(NSPoint)screenPt {
+    NSInteger below=0;
+    for(int depth=0;depth<16;++depth){
+        NSInteger wn=[NSWindow windowNumberAtPoint:screenPt belowWindowWithWindowNumber:below];
+        if(wn<=0)return nil;
+        NSWindow *w=[NSApp windowWithWindowNumber:wn];
+        if(!w)return nil;
+        if(!w.visible || w.ignoresMouseEvents){
+            below=wn;
+            continue;
+        }
+        NSView *content=w.contentView;
+        if(!content)return nil;
+        NSPoint winPt=[w convertPointFromScreen:screenPt];
+        NSPoint superPt=content.superview ? [content.superview convertPoint:winPt fromView:nil] : winPt;
+        NSView *hit=[content hitTest:superPt];
+        while(hit && ![hit isKindOfClass:Surface.class])hit=hit.superview;
+        return (Surface *)hit;
+    }
+    return nil;
+}
+- (void)emitMoveAtPoint:(NSPoint)p {
+    int mx=(int)p.x,my=(int)p.y;
+    if(lastPointerKey==_key && hasLastMove && mx==lastMoveX && my==lastMoveY)return;
+    lastPointerKey=_key;lastMoveX=mx;lastMoveY=my;hasLastMove=YES;
+    input(_key,"move %d %d",mx,my);
+}
+- (void)routeMoveAtScreenPoint:(NSPoint)screenPt fallbackToSelf:(BOOL)fallback event:(NSEvent *)e {
+    Surface *target=[Surface topmostSurfaceAtScreenPoint:screenPt];
+    if(target){
+        NSPoint winPt=target.window ? [target.window convertPointFromScreen:screenPt] : screenPt;
+        [target emitMoveAtPoint:[target bufferPoint:winPt]];
+        return;
+    }
+    if(fallback)[self emitMoveAtPoint:[self point:e]];
 }
 - (void)button:(NSEvent *)e down:(int)d {
     if(d){
-        if(!_popup && !_subsurface && _shell && (!NSApp.isActive || !_shell.isKeyWindow)){
+        if(!_popup && !_subsurface && !_nonActivating && _shell && (!NSApp.isActive || !_shell.isKeyWindow)){
             [NSApp activateIgnoringOtherApps:YES];
             [_shell makeKeyAndOrderFront:nil];
             input(_key,"focus 1");
@@ -511,7 +573,21 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 }
 - (void)cursorUpdate:(NSEvent *)e {(void)e;[(self.pointerShape ?: NSCursor.arrowCursor) set];}
 - (void)mouseEntered:(NSEvent *)e {hasLastMove=NO;[self mouseMoved:e];}
-- (void)mouseExited:(NSEvent *)e {(void)e;hasLastMove=NO;input(_key,"leave");}
+- (void)mouseExited:(NSEvent *)e {
+    hasLastMove=NO;
+    if(!self.grabbed){
+        NSPoint screenPt=[self screenPointForEvent:e];
+        Surface *target=[Surface topmostSurfaceAtScreenPoint:screenPt];
+        if(target && target!=self){
+            NSPoint winPt=target.window ? [target.window convertPointFromScreen:screenPt] : screenPt;
+            [target emitMoveAtPoint:[target bufferPoint:winPt]];
+            return;
+        }
+        if(target==self)return;
+    }
+    if(lastPointerKey==_key)lastPointerKey=0;
+    input(_key,"leave");
+}
 - (void)rightMouseDown:(NSEvent *)e {
     if(!self.grabbed && !_popup && !_subsurface && NSApp.active && _shell.keyWindow)
         beginCopy(_key,YES);
@@ -521,15 +597,16 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
 - (void)otherMouseDown:(NSEvent *)e {[self button:e down:1];}
 - (void)otherMouseUp:(NSEvent *)e {[self button:e down:0];}
 - (void)mouseMoved:(NSEvent *)e {
-    NSPoint p=[self point:e];
-    int mx=(int)p.x,my=(int)p.y;
-    if(hasLastMove && mx==lastMoveX && my==lastMoveY)return;
-    lastMoveX=mx;lastMoveY=my;hasLastMove=YES;
-    input(_key,"move %d %d",mx,my);
+    if(self.grabbed){[self emitMoveAtPoint:[self point:e]];return;}
+    [self routeMoveAtScreenPoint:[self screenPointForEvent:e] fallbackToSelf:NO event:e];
 }
 - (void)mouseDragged:(NSEvent *)e {
     if(resizeEdges && !(NSEvent.pressedMouseButtons&1)){resizeEdges=0;downEvent=nil;}
-    if(!resizeEdges){[self mouseMoved:e];return;}
+    if(!resizeEdges){
+        if(self.grabbed)[self emitMoveAtPoint:[self point:e]];
+        else [self routeMoveAtScreenPoint:[self screenPointForEvent:e] fallbackToSelf:YES event:e];
+        return;
+    }
     NSRect f=initialFrame;
     NSPoint p=NSEvent.mouseLocation;CGFloat dx=p.x-initialPointer.x,dy=p.y-initialPointer.y;
     // Qt::TopEdge=1, Left=2, Right=4, Bottom=8. Keep the opposite edge fixed.
@@ -541,32 +618,45 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     f.size.height=MIN(_shell.maxSize.height,MAX(_shell.minSize.height,f.size.height));
     if(resizeEdges&2)f.origin.x=NSMaxX(initialFrame)-f.size.width;
     if(resizeEdges&8)f.origin.y=NSMaxY(initialFrame)-f.size.height;
+    if(!(_shell.styleMask & NSWindowStyleMaskFullScreen)){
+        NSScreen *scr=_shell.screen ?: NSScreen.mainScreen;
+        if(scr && NSHeight(scr.visibleFrame)>0 && NSMaxY(f)>NSMaxY(scr.visibleFrame))
+            f.size.height=MAX(_shell.minSize.height,NSMaxY(scr.visibleFrame)-f.origin.y);
+    }
     [_shell setFrame:f display:YES];
 }
-- (void)rightMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
-- (void)otherMouseDragged:(NSEvent *)e {[self mouseMoved:e];}
+- (void)rightMouseDragged:(NSEvent *)e {
+    if(self.grabbed)[self emitMoveAtPoint:[self point:e]];
+    else [self routeMoveAtScreenPoint:[self screenPointForEvent:e] fallbackToSelf:YES event:e];
+}
+- (void)otherMouseDragged:(NSEvent *)e {
+    if(self.grabbed)[self emitMoveAtPoint:[self point:e]];
+    else [self routeMoveAtScreenPoint:[self screenPointForEvent:e] fallbackToSelf:YES event:e];
+}
 - (void)scrollWheel:(NSEvent *)e {
     [self syncModifiers:e.modifierFlags edge:0];
-    if(!(NSEvent.pressedMouseButtons&31))input(_key,"buttons-up");
-    forwardScroll(_key,e,[self point:e],extent,scrollCarry,self.grabbed);
+    Surface *target=self.grabbed ? self : ([Surface topmostSurfaceAtScreenPoint:[self screenPointForEvent:e]] ?: self);
+    if(!(NSEvent.pressedMouseButtons&31))input(target.key,"buttons-up");
+    forwardScroll(target.key,e,[target point:e],target->extent,target->scrollCarry,target.grabbed);
 }
 - (void)windowDidBecomeKey:(NSNotification *)n {
     (void)n;input(_key,"focus 1");
     // A picker or Cmd-Tab can return keyboard focus to a stationary pointer.
     // The seat cleared the old pointer focus on resign. Restore the actual
-    // hit view without moving the system cursor or activating another window.
+    // topmost hit view without moving the system cursor or activating another window.
     if(!_shell || _popup || _subsurface || !_shell.keyWindow)return;
     [self syncModifiers:NSEvent.modifierFlags edge:0];
-    NSPoint p=_shell.mouseLocationOutsideOfEventStream;
-    NSView *hit=[self hitTest:[self.superview convertPoint:p fromView:nil]];
-    if([hit isKindOfClass:Surface.class]){
-        Surface *surface=(Surface *)hit;
-        NSPoint q=[surface bufferPoint:p];
-        input(surface.key,"move %d %d",(int)q.x,(int)q.y);
+    NSPoint screenPt=NSEvent.mouseLocation;
+    Surface *surface=[Surface topmostSurfaceAtScreenPoint:screenPt];
+    if(surface && (surface.window==_shell || surface.window.parentWindow==_shell)){
+        NSPoint winPt=[surface.window convertPointFromScreen:screenPt];
+        surface->hasLastMove=NO;
+        [surface emitMoveAtPoint:[surface bufferPoint:winPt]];
     }
 }
 - (void)windowDidResignKey:(NSNotification *)n {
     resignCopy(_key);
+    if(lastPointerKey==_key)lastPointerKey=0;
     (void)n;memset(mods,0,sizeof mods);downEvent=nil;resizeEdges=0;hasLastMove=NO;input(_key,"focus 0");
 }
 - (void)publishMode:(const char *)kind value:(BOOL)value {
@@ -634,6 +724,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             [_shell miniaturize:nil];
             break;
         case TXRaise:
+            if(_nonActivating)break;
             [NSApp unhideWithoutActivation];
             if(_shell.miniaturized){
                 [self begin:op native:NO];
@@ -646,6 +737,18 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         case TXZoom:
             adjusting=YES;
             [_shell zoom:nil];
+            if(!(_shell.styleMask & NSWindowStyleMaskFullScreen)){
+                NSScreen *scr=_shell.screen ?: NSScreen.mainScreen;
+                if(scr && NSHeight(scr.visibleFrame)>0){
+                    NSRect zf=_shell.frame;
+                    if(NSMaxY(zf)>NSMaxY(scr.visibleFrame)){
+                        if(NSHeight(zf)>NSHeight(scr.visibleFrame))
+                            zf.size.height=NSHeight(scr.visibleFrame);
+                        zf.origin.y=NSMaxY(scr.visibleFrame)-NSHeight(zf);
+                        [_shell setFrame:zf display:YES];
+                    }
+                }
+            }
             adjusting=NO;
             [self resized];
             if(mode.zoom!=_shell.zoomed){
@@ -695,7 +798,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     (void)n;
     if(mode.busy!=TXEnter && mode.busy!=TXLeave)[self resized];
 }
-- (void)open:(NSSize)size index:(int)index {
+- (void)open:(NSSize)size index:(int)index canActivate:(BOOL)canActivate {
     extent=size;lastLogical=size;
     opaqueBundle=[bridgeField(NSBundle.mainBundle, @"OpaqueSurface") boolValue];
     dispatch_queue_attr_t attr=dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,QOS_CLASS_USER_INTERACTIVE,0);
@@ -710,19 +813,24 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     self.layer=metal;self.wantsLayer=YES;
     if(_subsurface){self.autoresizingMask=NSViewMinYMargin;return;}
     NSRect f=NSMakeRect(0,0,size.width,size.height);
-    NSWindowStyleMask style=(_popup || _clientFrame) ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled;
+    NSWindowStyleMask style=(_popup || _clientFrame || _nonActivating) ? NSWindowStyleMaskBorderless : NSWindowStyleMaskTitled;
     // Client-decorated top levels still need the AppKit capabilities.
-    if(!_popup)style|=NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
+    if(!_popup && !_nonActivating)style|=NSWindowStyleMaskClosable|NSWindowStyleMaskMiniaturizable|NSWindowStyleMaskResizable;
     PortalWindow *window=[[PortalWindow alloc] initWithContentRect:f styleMask:style backing:NSBackingStoreBuffered defer:NO];
     window.popup=_popup;
+    window.nonActivating=_nonActivating;
+    if(_nonActivating){
+        passThrough=YES;
+        window.ignoresMouseEvents=YES;
+    }
     _shell=window;
-    if(_popup)window.collectionBehavior=NSWindowCollectionBehaviorFullScreenAuxiliary;
+    if(_popup || _nonActivating)window.collectionBehavior=NSWindowCollectionBehaviorFullScreenAuxiliary;
     else window.collectionBehavior=NSWindowCollectionBehaviorFullScreenPrimary;
     if([bridgeField(NSBundle.mainBundle, @"Dark") boolValue])
         _shell.appearance=[NSAppearance appearanceNamed:NSAppearanceNameDarkAqua];
-    _shell.opaque=(blur==0 && !_popup && !_clientFrame);
+    _shell.opaque=(blur==0 && !_popup && !_clientFrame && !_nonActivating);
     _shell.backgroundColor=(blur>0?[NSColor colorWithCalibratedWhite:0.12 alpha:0.08]:NSColor.windowBackgroundColor);
-    if(_popup || _clientFrame){
+    if(_popup || _clientFrame || _nonActivating){
         _shell.backgroundColor=NSColor.clearColor;_shell.hasShadow=NO;
     }else _shell.titlebarSeparatorStyle=NSTitlebarSeparatorStyleNone;
     _shell.releasedWhenClosed=NO; _shell.title=fixedTitle ?: name; _shell.acceptsMouseMovedEvents=YES;
@@ -733,15 +841,24 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     NSRect screen=display.visibleFrame, desktop=display.frame, outer=_shell.frame;
     // Explicit coordinates apply to the outer frame. Preserve centering on
     // unspecified axes and the existing cascade for additional top levels.
+    // Clamp non-explicit top edges to visibleFrame so full-height borderless
+    // toplevels never overlap the macOS menu bar.
     CGFloat x=left ? NSMinX(desktop)+left.integerValue : round(NSMidX(screen)-NSWidth(outer)*.5);
     CGFloat y=top ? NSMaxY(desktop)-top.integerValue-NSHeight(outer) : round(NSMidY(screen)-NSHeight(outer)*.5);
-    [_shell setFrameOrigin:NSMakePoint(x+index*18,y-index*18)];
-    [_shell makeFirstResponder:self];
+    NSPoint origin=NSMakePoint(x+index*18,y-index*18);
+    if(!top && NSHeight(screen)>0 && origin.y+NSHeight(outer)>NSMaxY(screen))
+        origin.y=NSMaxY(screen)-NSHeight(outer);
+    [_shell setFrameOrigin:origin];
+    if(!_nonActivating)[_shell makeFirstResponder:self];
     if(_popup)return;
-    if(foreground && (sessionWindows || index==0 || NSApp.active)) {
+    if(_nonActivating){
+        if(NSApp.active)[_shell orderFront:nil];
+        return;
+    }
+    if(foreground && (sessionWindows || canActivate)) {
         [_shell makeKeyAndOrderFront:nil];[NSApp activateIgnoringOtherApps:YES];
     } else {
-        [_shell orderFront:nil];
+        [_shell orderBack:nil];
     }
     fprintf(stderr,"outer id=%u left=%.0f top=%.0f width=%.0f height=%.0f foreground=%d\n",_key,
             NSMinX(_shell.frame)-NSMinX(desktop),NSMaxY(desktop)-NSMaxY(_shell.frame),
@@ -799,16 +916,37 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             frame.origin.x=MAX(NSMinX(bounds),MIN(frame.origin.x,NSMaxX(bounds)-size.width));
             frame.origin.y=MAX(NSMinY(bounds),MIN(frame.origin.y,NSMaxY(bounds)-size.height));
         }
-        if(!NSEqualRects(frame,_shell.frame))[_shell setFrame:frame display:YES];
-        if(!_shell.visible)[_shell orderFront:nil];
+        BOOL moved=!NSEqualRects(frame,_shell.frame);
+        BOOL mappedNow=!_shell.visible && NSApp.active;
+        if(moved)[_shell setFrame:frame display:YES];
+        if(mappedNow)[_shell orderFront:nil];
+        if((moved || mappedNow) && !passThrough && NSApp.active){
+            hasLastMove=NO;
+            NSPoint screenPt=NSEvent.mouseLocation;
+            if([Surface topmostSurfaceAtScreenPoint:screenPt]==self){
+                NSPoint winPt=[_shell convertPointFromScreen:screenPt];
+                [self emitMoveAtPoint:[self bufferPoint:winPt]];
+            }
+        }
         return;
+    }
+    BOOL pt=[d[@"pass_through"] boolValue];
+    if(pt!=_nonActivating){
+        _nonActivating=pt;
+        passThrough=pt;
+        _shell.ignoresMouseEvents=pt;
+        if([_shell isKindOfClass:PortalWindow.class])((PortalWindow *)_shell).nonActivating=pt;
     }
     if(!NSEqualSizes(lastLogical,size) && !self.inLiveResize && !resizeEdges && !mode.busy && !mode.full && !mode.zoom &&
        ![d[@"fullscreen"] boolValue] && ![d[@"maximized"] boolValue] && !NSEqualSizes(size,self.bounds.size)){
         adjusting=YES;
         NSRect old=_shell.frame;
         [_shell setContentSize:size];
-        [_shell setFrameTopLeftPoint:NSMakePoint(NSMinX(old),NSMaxY(old))];
+        CGFloat topY=NSMaxY(old);
+        NSScreen *scr=_shell.screen ?: NSScreen.mainScreen;
+        if(!top && scr && NSHeight(scr.visibleFrame)>0 && topY>NSMaxY(scr.visibleFrame))
+            topY=NSMaxY(scr.visibleFrame);
+        [_shell setFrameTopLeftPoint:NSMakePoint(NSMinX(old),topY)];
         adjusting=NO;
     }
     lastLogical=size;
@@ -840,6 +978,7 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
     }
 }
 - (void)invalidate {
+    if(lastPointerKey==_key)lastPointerKey=0;
     @synchronized(self) {
         invalidated=YES;
         hasPending=NO;
@@ -1404,11 +1543,14 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
                 windows[identifier]=view; view.key=key;view.session=session;
                 view.popup=[d[@"popup"] boolValue];view.clientFrame=[d[@"client_frame"] boolValue];
                 view.subsurface=[d[@"subsurface"] boolValue];
+                view.nonActivating=!view.popup && !view.subsurface && [d[@"pass_through"] boolValue];
                 if(timer && windows.count==1)
                     timer.fireDate=[NSDate dateWithTimeIntervalSinceNow:1./displayRefreshRate()];
-                [view open:logicalSize(d) index:(int)windows.count-1];
+                BOOL canActivate=!mapped || NSApp.active;
+                [view open:logicalSize(d) index:(int)windows.count-1 canActivate:canActivate];
                 [view apply:d parent:parent];view.lastApplied=d;view.lastMetadata=json;
-                mapped=YES;emptySince=0;
+                if(!view.nonActivating)mapped=YES;
+                emptySince=0;
             }
             if([view present:pixels size:size dmaSequence:dma?(uint32_t)seq:0]){
                 view.sequence=seq;
@@ -1562,12 +1704,24 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
     [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
 }
 - (void)applicationDidBecomeActive:(NSNotification *)note {
+    if(!sessionWindows){
+        BOOL anyFull=NO;
+        for(Surface *v in windows.allValues)
+            if(v.shell && (v.shell.styleMask & NSWindowStyleMaskFullScreen)){anyFull=YES;break;}
+        if(!anyFull){
+            if(NSApp.presentationOptions!=NSApplicationPresentationDefault)
+                NSApp.presentationOptions=NSApplicationPresentationDefault;
+            if(![NSMenu menuBarVisible])[NSMenu setMenuBarVisible:YES];
+        }
+        [NSApp.mainMenu update];
+    }
     // Key-window and application notifications may be delivered in either
     // order. Reconcile a stationary cursor when the key window never changed.
     for(Surface *v in windows.allValues)
         if(v.shell.isKeyWindow && !v.popup)[v windowDidBecomeKey:note];
 }
 - (void)applicationDidResignActive:(NSNotification *)note {
+    lastPointerKey=0;
     [self releasePointer];
     resignCopy(0);
     for(NSNumber *k in [[windows.allKeys sortedArrayUsingSelector:@selector(compare:)] reverseObjectEnumerator]){

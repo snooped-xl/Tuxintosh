@@ -392,10 +392,12 @@ static int psn_inspect(const u32 psn[2], int* out_pid) {
 }
 
 // Check whether a frontmost UI-element / agent process owns ANY visible
-// ordered-in window at normal or elevated level (e.g. SecurityAgent password
-// dialogs, CoreServicesUIAgent alerts, Spotlight, screencaptureui, or
-// Tuxintosh Screenshot). Only negative (desktop/wallpaper) levels are ignored
-// so focus recovery never steals clicks away from password prompts or overlays.
+// ordered-in interactive window at normal or elevated level (e.g. SecurityAgent
+// password dialogs, CoreServicesUIAgent alerts, Spotlight, screencaptureui, or
+// Tuxintosh Screenshot). Negative (desktop/wallpaper) levels and top-bar status
+// strip items (NSStatusWindowLevel >= 24 within the menu bar band) are ignored
+// so menu-less status-bar agents (ControlCenter, SystemUIServer, TuxBridge, etc.)
+// can never hold SLPSGetFrontProcess and blank out the top-left menu bar.
 static int pid_has_visible_agent_window(int cid, int target_pid) {
   int list[128], n = 0;
   if (SLSGetWindowList(cid, 0, 128, list, &n)) return 0;
@@ -409,6 +411,7 @@ static int pid_has_visible_agent_window(int cid, int target_pid) {
     if (SLSGetWindowLevel(cid, list[i], &level) || level < 0) continue;
     if (SLSGetWindowAlpha(cid, list[i], &alpha) || alpha <= 0.01f) continue;
     if (SLSGetScreenRectForWindow(cid, list[i], r) || r[2] < 32.0 || r[3] < 32.0) continue;
+    if (level >= 24 && r[1] <= 4.0 && r[3] <= 44.0) continue;
     return 1;
   }
   return 0;
@@ -424,6 +427,7 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
   static u32 last_front[2] = {0, 0};
   static int last_state = kPsnRegular;
   static int last_pid = 0;
+  static int last_regular_had_conn = 0;
   static u64 last_recover_ms = 0;
   int cid = SLSMainConnectionID();
   u32 front[2] = {0, 0};
@@ -438,6 +442,7 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
     last_front[0] = last_front[1] = 0;
     last_state = kPsnRegular;
     last_pid = 0;
+    last_regular_had_conn = 0;
     finder_to_front();
     return;
   }
@@ -445,16 +450,17 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
     last_front[0] = front[0];
     last_front[1] = front[1];
     last_state = psn_inspect(front, &last_pid);
+    last_regular_had_conn = 0;
   }
   if (ignore_pid > 0 && last_pid == ignore_pid) {
     dprintf(g_log_fd, "tuxintosh-session: focus recovery (ignore_pid=%d front=%#x-%#x)\n", last_pid, front[0], front[1]);
     last_front[0] = last_front[1] = 0;
     last_state = kPsnRegular;
     last_pid = 0;
+    last_regular_had_conn = 0;
     finder_to_front();
     return;
   }
-  if (last_state == kPsnRegular) return;
   int front_owner = 0, front_pid = last_pid;
   int has_conn = !SLSGetConnectionIDForPSN(cid, front, &front_owner) &&
                  !SLSConnectionGetPID(front_owner, &front_pid) && front_pid > 0;
@@ -463,7 +469,24 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
     last_front[0] = last_front[1] = 0;
     last_state = kPsnRegular;
     last_pid = 0;
+    last_regular_had_conn = 0;
     finder_to_front();
+    return;
+  }
+  if (last_state == kPsnRegular) {
+    if (has_conn) {
+      last_regular_had_conn = 1;
+      return;
+    }
+    if (last_regular_had_conn) {
+      dprintf(g_log_fd, "tuxintosh-session: focus recovery (regular lost conn pid=%d front=%#x-%#x)\n",
+              last_pid, front[0], front[1]);
+      last_front[0] = last_front[1] = 0;
+      last_state = kPsnRegular;
+      last_pid = 0;
+      last_regular_had_conn = 0;
+      finder_to_front();
+    }
     return;
   }
   if (last_state == kPsnDead) {
@@ -472,6 +495,7 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
       last_front[0] = last_front[1] = 0;
       last_state = kPsnRegular;
       last_pid = 0;
+      last_regular_had_conn = 0;
       finder_to_front();
     }
     return;
@@ -481,6 +505,7 @@ void ensure_front_application(const u32 self_psn[2], int ignore_pid) {
     last_front[0] = last_front[1] = 0;
     last_state = kPsnRegular;
     last_pid = 0;
+    last_regular_had_conn = 0;
     finder_to_front();
   }
 }

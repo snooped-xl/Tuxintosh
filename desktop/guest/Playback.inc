@@ -117,7 +117,7 @@ static void txPlayStream(int box,int fd,const struct stat *pipe,
         if(running){
             unsigned next=atomic_load(&txPlayer.ticks);
             if(next!=ticks){ticks=next;health=now;}
-            if(now-health>=600)break;
+            if(now-health>=2500)break;
             if(now-lastWrite>=250 && !txPendingPCM(&txPlayer)){
                 if(AudioDeviceStop(device,proc)!=noErr)break;
                 running=false;
@@ -150,7 +150,7 @@ static bool txPlaybackRun(int box,const TXPlaybackScope *scope){
         if(!scope)sleep(2);
         else {
             if(!txOwnedPlayback(box,&pipe,scope))break;
-            for(unsigned n=0;n<20 && !txStopped(scope);n++)usleep(100000);
+            for(unsigned n=0;n<5 && !txStopped(scope);n++)usleep(100000);
         }
     }
     return true;

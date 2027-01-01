@@ -53,6 +53,7 @@ static void source_info(void *data,const struct pw_node_info *info){
     struct route *r=data;
     if(!(info->change_mask&PW_NODE_CHANGE_MASK_PROPS))return;
     const char *target=field(info->props,PW_KEY_TARGET_OBJECT);
+    if(!target)target=field(info->props,"node.target");
     const char *type=field(info->props,PW_KEY_MEDIA_CLASS);
     if(!type || strcmp(type,"Stream/Output/Audio") || !target || strcmp(target,r->sink->name)){
         unexpected(r->sink);
