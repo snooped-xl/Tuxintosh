@@ -18,6 +18,33 @@ func skipDiskMetadata(name string) bool {
 		first == "Icon\r" || strings.HasPrefix(first, "\x00")
 }
 
+// Some disk images (e.g. Mozilla/Gecko browsers) name the top-level
+// /Applications drag-and-drop shortcut with a space or localized label to hide
+// its caption under background artwork. Drop any top-level symlink targeting
+// /Applications so disk-images.py can replace it with its safe relative link.
+func dropExtractedApplicationsLinks(dest string) error {
+	entries, err := os.ReadDir(dest)
+	if err != nil {
+		return err
+	}
+	for _, entry := range entries {
+		if entry.Type()&os.ModeSymlink == 0 {
+			continue
+		}
+		full := filepath.Join(dest, entry.Name())
+		target, err := os.Readlink(full)
+		if err != nil {
+			return err
+		}
+		if strings.TrimSuffix(target, "/") == "/Applications" {
+			if err := os.Remove(full); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func openDiskCmd(args []string) error {
 	if len(args) != 2 {
 		return errors.New("expected IMAGE.dmg NEW-DIRECTORY")
@@ -43,7 +70,10 @@ func openDiskCmd(args []string) error {
 		return err
 	}
 	if v.apfs != nil {
-		return extract(v.apfs, "", dest, skipDiskMetadata, nil)
+		if err = extract(v.apfs, "", dest, skipDiskMetadata, nil); err != nil {
+			return err
+		}
+		return dropExtractedApplicationsLinks(dest)
 	}
 	for _, e := range v.hfs.children[hfsRootFolder] {
 		if skipDiskMetadata(e.name) {
@@ -57,5 +87,5 @@ func openDiskCmd(args []string) error {
 			return err
 		}
 	}
-	return nil
+	return dropExtractedApplicationsLinks(dest)
 }
