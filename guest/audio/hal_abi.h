@@ -143,6 +143,7 @@ enum {
   kAudioDevicePropertyTransportType = 'tran',
   kAudioDevicePropertyZeroTimeStampPeriod = 'ring',
   kAudioDeviceTransportTypeBuiltIn = 'bltn',
+  kAudioDeviceTransportTypeVirtual = 'virt',
   kAudioDeviceUnsupportedFormatError = '!dat',
   kAudioFormatFlagIsFloat = 1,
   kAudioFormatFlagIsPacked = 8,

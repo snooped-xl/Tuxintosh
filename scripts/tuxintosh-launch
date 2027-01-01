@@ -938,6 +938,21 @@ def mac_heap_defaults(selected):
             for arg in ("--kernel-arg=--system-env", "--kernel-arg=" + value)]
 
 
+def resolved_mic_source(env=None):
+    """Return the PipeWire microphone source, defaulting to @DEFAULT_SOURCE@.
+
+    Setting TUX_MIC_SOURCE to an empty string or 0/off/none/false disables
+    microphone forwarding explicitly.
+    """
+    source = (os.environ if env is None else env).get("TUX_MIC_SOURCE")
+    if source is None:
+        return "@DEFAULT_SOURCE@"
+    value = source.strip()
+    if not value or value.lower() in {"0", "off", "none", "false"}:
+        return None
+    return value
+
+
 def main():
     normalize_priority()
     parser = argparse.ArgumentParser(description=__doc__)
@@ -1343,13 +1358,17 @@ def run_desktop(args, monitor, lock, previous):
             except (OSError, KeyError, RuntimeError) as exc:
                 note(f"Battery reporting unavailable: {exc}")
         bridge = HERE / "bin/microphone.py"
-        if bridge.is_file() and host is not None and os.environ.get("TUX_MIC_SOURCE"):
+        mic_source = resolved_mic_source()
+        if bridge.is_file() and host is not None and mic_source:
             try:
                 catalog = DEFAULT_ROOT / "Library/Application Support/Apfelkern/mic-list.bin"
                 previous_list = catalog.stat().st_ino if catalog.is_file() else None
+                mic_env = os.environ.copy()
+                mic_env["TUX_MIC_SOURCE"] = mic_source
                 mic = subprocess.Popen(["/usr/bin/python3", "-I", bridge, "--root", DEFAULT_ROOT,
                                         "--kernel-name", kernel.name,
-                                        "--watch-pid", str(os.getpid())], stdin=subprocess.DEVNULL)
+                                        "--watch-pid", str(os.getpid())],
+                                       env=mic_env, stdin=subprocess.DEVNULL)
                 # Publish the input list before the guest audio driver enumerates devices.
                 deadline = time.monotonic() + 1.9
                 while mic.poll() is None and time.monotonic() < deadline:
@@ -1359,6 +1378,10 @@ def run_desktop(args, monitor, lock, previous):
                     time.sleep(0.015)
             except OSError as exc:
                 note(f"Microphone input unavailable: {exc}")
+        elif not mic_source:
+            for stale in ("mic-list.bin", "mic.sock"):
+                with contextlib.suppress(OSError):
+                    (DEFAULT_ROOT / "Library/Application Support/Apfelkern" / stale).unlink()
         links = HERE / "bin/host-connectivity.py"
         if links.is_file() and host is not None:
             try:

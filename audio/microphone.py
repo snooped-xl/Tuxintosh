@@ -114,14 +114,30 @@ def forward(conn, owner, peer, named=None):
     # PipeWire cycle plus one HAL period without dropping the final packet.
     conn.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 16384)
     proc = None
-    until = retry = 0
+    active_serial = None
+    until = retry = check_default = 0
     tail = b""
     try:
         while True:
             now = time.monotonic()
             if proc and now >= until:
                 stop(proc)
-                proc, tail = None, b""
+                proc, tail, active_serial = None, b"", None
+            # When forwarding @DEFAULT_SOURCE@, follow runtime PipeWire default
+            # input changes (e.g. switching between headset and built-in mic)
+            # without forcing the guest app to stop and restart recording.
+            if proc and key == b"R" and SOURCE == MULTI and now >= check_default:
+                check_default = now + 1.0
+                current = None
+                with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                    current = source_serial()
+                if current and active_serial and current != active_serial:
+                    stop(proc)
+                    proc, tail, active_serial = None, b"", None
+                    with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
+                        proc = capture()
+                        if proc:
+                            active_serial = current
             inputs = [conn, owner, peer]
             if proc:
                 inputs.append(proc.stdout)
@@ -139,12 +155,20 @@ def forward(conn, owner, peer, named=None):
                 if not proc and now >= retry:
                     retry = now + 1
                     with contextlib.suppress(OSError, ValueError, subprocess.SubprocessError):
-                        proc = capture() if key==b"R" else capture(named[key])
+                        if key == b"R":
+                            if SOURCE == MULTI:
+                                active_serial = source_serial()
+                                check_default = now + 1.0
+                            proc = capture()
+                            if not proc:
+                                active_serial = None
+                        else:
+                            proc = capture(named[key])
             if proc and proc.stdout in ready:
                 chunk = os.read(proc.stdout.fileno(), 1920 - len(tail))
                 if not chunk:
                     stop(proc)
-                    proc, tail = None, b""
+                    proc, tail, active_serial = None, b"", None
                     continue
                 data = tail + chunk
                 end = len(data) & ~3

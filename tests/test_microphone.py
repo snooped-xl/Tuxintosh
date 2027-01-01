@@ -122,6 +122,45 @@ class Microphone(unittest.TestCase):
             self.assertFalse(thread.is_alive())
             self.assertIsNotNone(procs[1].poll())
 
+    def test_default_source_hot_switch(self):
+        procs = []
+        serials = iter(["42", "42", "99", "99"])
+
+        def synthetic():
+            tag = b"aaaa" if not procs else b"bbbb"
+            p = subprocess.Popen([sys.executable, "-c",
+                f'import os,time;os.write(1,{tag!r}*256);time.sleep(5)'],
+                stdout=subprocess.PIPE, bufsize=0)
+            procs.append(p)
+            return p
+
+        owner = os.pidfd_open(os.getpid())
+        a, b = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        with a, b, patch.object(mic, "SOURCE", mic.MULTI), \
+                patch.object(mic, "capture", synthetic), \
+                patch.object(mic, "source_serial", side_effect=lambda: next(serials, "99")):
+            thread = threading.Thread(target=mic.forward, args=(a, owner, owner), daemon=True)
+            thread.start()
+            try:
+                b.settimeout(1.5)
+                b.send(b"R")
+                first = b.recv(1920)
+                self.assertTrue(first.startswith(b"aaaa"))
+                # Keep heartbeat alive across the 1s default-source poll window.
+                for _ in range(4):
+                    time.sleep(0.35)
+                    b.send(b"R")
+                switched = b.recv(1920)
+                self.assertTrue(switched.startswith(b"bbbb"))
+                self.assertEqual(len(procs), 2)
+                self.assertIsNotNone(procs[0].poll())
+            finally:
+                b.close()
+                thread.join(1)
+                os.close(owner)
+            self.assertFalse(thread.is_alive())
+            self.assertIsNotNone(procs[-1].poll())
+
 
 if __name__ == "__main__":
     unittest.main()

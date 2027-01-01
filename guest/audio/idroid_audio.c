@@ -298,7 +298,12 @@ static OSStatus property(AudioObjectID object, const AudioObjectPropertyAddress*
         case kAudioObjectPropertyManufacturer: PUT(CFStringRef, CFSTR("Tuxintosh"));
         case kAudioDevicePropertyDeviceUID: PUT(CFStringRef, input ? mic_uid(index) : kDeviceUID);
         case kAudioDevicePropertyModelUID: PUT(CFStringRef, input ? CFSTR("ApfelkernInput") : CFSTR("ApfelkernAudio"));
-        case kAudioDevicePropertyTransportType: PUT(UInt32, kAudioDeviceTransportTypeBuiltIn);
+        // Keep Linux Default Input as the sole BuiltIn input so CoreAudio always
+        // selects it as the system default input (tracking PipeWire @DEFAULT_SOURCE@
+        // and runtime device switches) instead of picking the last named device.
+        case kAudioDevicePropertyTransportType:
+          PUT(UInt32, index >= kFirstNamedInput ? kAudioDeviceTransportTypeVirtual
+                                                : kAudioDeviceTransportTypeBuiltIn);
         case kAudioDevicePropertyRelatedDevices: return put_array(device, 1, sizeof(AudioObjectID), inSize, outSize, out);
         case kAudioDevicePropertyClockDomain: PUT(UInt32, 0);
         case kAudioDevicePropertyDeviceIsAlive: PUT(UInt32, 1);

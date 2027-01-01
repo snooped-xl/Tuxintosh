@@ -64,13 +64,14 @@ The host keeps the index and Finder metadata in the user's XDG state directory u
 | `TUX_DESKTOP=0` | Skip the host Linux app bridge and projection. Previously registered wrappers may still appear. |
 | `TUX_XWAYLAND=0` | Skip the per-app X11 helper. |
 | `TUX_DIRECT=0` | Disable the direct GPU transfer path for troubleshooting. |
-| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute pointer positioning during capture if an app has trouble with relative input. |
+| `TUX_HOST_CURSOR=1` | Opt into moving the Mac pointer with the Linux compositor on a single display (disables relative mouse capture and guest-rendered custom cursors). |
+| `TUX_ABSOLUTE_MOUSE=1` | Keep absolute positioning and let macOS draw the pointer. |
 | `TUX_RAW_MOUSE=1` | Use raw mouse counts during capture instead of Linux pointer speed. Locked Linux windows already receive raw input. |
 | `TUX_STEAM_VR=1` | Keep Steam's usual VR detection. By default the bridge skips a stale xrizer registration for the Steam session when no OpenXR runtime is selected. Explicit VR overrides take precedence. |
 | `TUX_GPU_DEFAULT_PAGES=1` | Let the GPU host use the default Linux page policy for this launch. |
 | `TUXINTOSH_RENDER_NODE` | Choose a DRM render node for the Metal host and Linux app bridge. It must match the selected NVIDIA, AMD or Intel driver. |
 | `TUX_WINDOW_AUDIO=0` | Use the shared playback route for newly launched Linux apps. |
-| `TUX_MIC_SOURCE` | Leave unset to disable microphone forwarding. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input. Set `@DEFAULT_SOURCE@` to follow the Linux default at recording start and list up to 16 individual Linux inputs available at boot. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
+| `TUX_MIC_SOURCE` | Defaults to `@DEFAULT_SOURCE@`, which follows the Linux default PipeWire input (including runtime default switches) and lists up to 16 individual Linux inputs available at boot. Set an exact PipeWire Audio/Source node name to restrict forwarding to one input, or set `0` / `off` / `none` / `false` (or empty) to disable microphone forwarding. Restart the Mac to refresh the list. A selected named input never switches to another one when unplugged. |
 
 For example, launch without sharing host files using `TUX_LINUX_FILES=0 ./scripts/tuxintosh-launch`. Changing an environment variable requires a new launch.
 
