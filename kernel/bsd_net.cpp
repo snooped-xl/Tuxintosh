@@ -1610,7 +1610,11 @@ Sys socket_option(int fd, const uint64_t* a, bool get) {
     }
   }
   // A private loopback socket (lo_convert) has its socket-level options, time limits included.
-  if (domain != AF_INET && domain != AF_INET6 && !(domain == AF_UNIX && level == 0xffff && lo_bound_port(fd) >= 0)) {
+  // Real local socket pairs used for local IPC do too: Darwin SOL_SOCKET options
+  // such as SO_SNDBUF are meaningful there, while inert control sockets stay advisory.
+  if (domain != AF_INET && domain != AF_INET6 &&
+      !(domain == AF_UNIX && level == 0xffff &&
+        (lo_bound_port(fd) >= 0 || !is_inert_ctl(fd)))) {
     // Local socket pairs and inert control sockets have advisory options.
     if (get && a[3] && a[4]) {
       if (!vm::range_in_guest(a[4], sizeof(uint32_t))) return Sys::fail(d::EFAULT_);
