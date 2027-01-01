@@ -68,7 +68,13 @@ const BASE_ALIGN: u64 = 2 << 20;
 /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
 /// submission made during a free for the rest of it:
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
-pub(crate) const IDLE_AGE_NANOS: u64 = 15_000_000_000;
+// Keep active pool allocations warm for 120 s / 65,536 events while the GPU is
+// busy so amdgpu/RADV does not thrash vkFreeMemory (which takes kernel DRM/TTM
+// locks and stalls concurrent vkQueueSubmit2 calls) and immediately re-allocate
+// 16 MiB blocks under TTM eviction pressure during 3D gameplay. Real memory
+// pressure and quiet periods still reclaim immediately via Pass::Short,
+// VK_EXT_memory_budget trim_before_allocation, IDLE_LONG_BYTES, and QUIET_NANOS.
+pub(crate) const IDLE_AGE_NANOS: u64 = 120_000_000_000;
 
 /// The idle events: what the device keeps idle is passed over, and due, once this many of the
 /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
@@ -84,7 +90,7 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 15_000_000_000;
 /// length about two frames after it gave the length back. Both bounds must pass, so every free of
 /// this rule is one that the idle age alone also makes: a device fast enough to run more than
 /// these events within the idle age frees nothing sooner than the idle age frees it.
-pub(crate) const IDLE_EVENTS: u64 = 1024;
+pub(crate) const IDLE_EVENTS: u64 = 65_536;
 
 /// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
 /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:

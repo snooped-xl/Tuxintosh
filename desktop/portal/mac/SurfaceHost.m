@@ -1368,6 +1368,25 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
             Surface *view=windows[identifier];
             if(view.metadataPresented && !view.subsurface && !view.popup &&
                !view.shell.parentWindow && [json isEqualToData:view.lastMetadata] && !view.awaitingParent)continue;
+            // Zero-allocation steady-state DMA fast path even when multiple windows,
+            // hover tooltips, popups, or subsurfaces are open simultaneously.
+            if(view && !view.awaitingParent && view.lastApplied && [view.lastApplied[@"transport"] isEqual:@"dma"]){
+                long long fastSeq=0;
+                if(fastSameMetaExtractSeq(view.lastMetadata,json,&fastSeq) &&
+                   fastSeq>view.sequence && fastSeq<=UINT32_MAX){
+                    int fw=[view.lastApplied[@"width"] intValue];
+                    int fh=[view.lastApplied[@"height"] intValue];
+                    view.lastMetadata=json;
+                    if(fw>=1 && fh>=1 && fw<=4096 && fh<=4096 &&
+                       [view present:nil size:NSMakeSize(fw,fh) dmaSequence:(uint32_t)fastSeq]){
+                        view.sequence=fastSeq;
+                        view.metadataPresented=YES;
+                        continue;
+                    }
+                    retry=YES;
+                    continue;
+                }
+            }
             NSDictionary *d=[NSJSONSerialization JSONObjectWithData:json options:0 error:nil];
             if(![d isKindOfClass:NSDictionary.class]||![d[@"id"] isEqual:identifier])continue;
             int w=[d[@"width"] intValue],h=[d[@"height"] intValue];
@@ -1396,7 +1415,9 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
             BOOL dma=[d[@"transport"] isEqual:@"dma"];
             NSData *pixels=dma ? nil : loadFile([path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bgra"],
                                                  4UL*w*h,nil,w,d[@"shm_inode"]);
-            if((!dma && (!pixels || pixels.length!=4UL*w*h)) || ![json isEqualToData:load(path,16384)]){retry=YES;continue;}
+            // Metadata files are published atomically via rename(). Only SHM frames need
+            // a post-read stability recheck against concurrent .bgra updates.
+            if(!dma && (!pixels || pixels.length!=4UL*w*h || ![json isEqualToData:load(path,16384)])){retry=YES;continue;}
             if(!view) {
                 if(windows.count>=64)continue;
                 if(splash){splash.delegate=nil;[splash close];splash=nil;}

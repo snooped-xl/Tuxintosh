@@ -1174,6 +1174,13 @@ int32_t rvg_graphics_device_copy_panel(RvgGraphicsDevice *device, uint32_t iosur
                                        uint32_t width, uint32_t height, uint32_t slot,
                                        int32_t *fd, uint64_t *size, uint64_t *offset,
                                        uint64_t *serial);
+
+// Tuxintosh Linux host extension. Non-blocking, allocation-free check for
+// whether `block_offset`'s pages already hold the surface's pixels (for
+// example, in-place udmabuf rendering on unified-memory GPUs) with nothing to
+// copy or wait for, allowing `surface_lock` to complete without posting
+// `RGFX_CMD_SURFACE_DOWNLOAD` onto ring 0.
+bool rvg_graphics_device_surface_downloaded(RvgGraphicsDevice *device, uint64_t block_offset);
 #endif
 
 // What the device's display shows now, read back into `dst`: the guest's scanout, or the

@@ -4226,6 +4226,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
         self.decoders.downloaded_at_doorbell(block)
     }
 
+    pub(crate) fn host_surface_downloaded(&self, block: u64) -> bool {
+        let _gate = self.reset_gate.read();
+        self.decoders.host_surface_downloaded(block)
+    }
+
     /// Carries out one record of an older snapshot's (an object's creation or a change of its
     /// state, [`snapshot::LogRecord`]) during [`GraphicsDevice::snapshot_load`], on the calling
     /// thread, posting no answer to the guest.

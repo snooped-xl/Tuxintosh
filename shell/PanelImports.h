@@ -26,13 +26,25 @@ class PanelImports {
 
   bool initialize(QOpenGLContext* ctx) {
     auto* gl = ctx->extraFunctions();
-    // The launcher selects NVIDIA. Until the producer exports a device UUID,
-    // decline multi-GPU NVIDIA configurations rather than guess a match.
+    // Match the GL driver vendor to the launcher's selected Vulkan GPU and
+    // require a single device UUID before importing opaque memory fds. Any
+    // import or storage error falls back cleanly to the CPU shared-memory path.
     GLint count = 0;
-    if (!ctx->hasExtension("GL_EXT_memory_object") || !ctx->hasExtension("GL_EXT_memory_object_fd") ||
-        !QByteArray(reinterpret_cast<const char*>(gl->glGetString(GL_VENDOR))).startsWith("NVIDIA") ||
-        QDir("/proc/driver/nvidia/gpus").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size() != 1)
+    if (!ctx->hasExtension("GL_EXT_memory_object") || !ctx->hasExtension("GL_EXT_memory_object_fd"))
       return false;
+    const QByteArray glVendor(reinterpret_cast<const char*>(gl->glGetString(GL_VENDOR)));
+    const QByteArray selectedVendor = qgetenv("TUX_GPU_VENDOR");
+    bool vendorOk = false;
+    if (selectedVendor == "amd") {
+      vendorOk = glVendor.startsWith("AMD") || glVendor.startsWith("ATI") ||
+                 glVendor.startsWith("X.Org");
+    } else if (selectedVendor == "intel") {
+      vendorOk = glVendor.startsWith("Intel");
+    } else {
+      vendorOk = glVendor.startsWith("NVIDIA") &&
+                 QDir("/proc/driver/nvidia/gpus").entryList(QDir::Dirs | QDir::NoDotAndDotDot).size() == 1;
+    }
+    if (!vendorOk) return false;
     gl->glGetIntegerv(GL_NUM_DEVICE_UUIDS_EXT, &count);
     if (count != 1 || gl->glGetError() != GL_NO_ERROR) return false;
     create_ = reinterpret_cast<decltype(create_)>(ctx->getProcAddress("glCreateMemoryObjectsEXT"));

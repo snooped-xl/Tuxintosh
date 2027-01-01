@@ -3228,6 +3228,10 @@ pub(crate) struct SurfaceCaches<P: Platform> {
     tell: bool,
     /// What a fill tells as it finishes, the [`Caches`]' own.
     on_fill_done: Arc<OnceLock<FillHook>>,
+    /// Platform shared-event listener for retiring `pages_hold_all()` writes
+    /// asynchronously when GPU writers finish, without submitting empty ring-0
+    /// Vulkan command buffers onto the shared transfer/graphics queue.
+    event_listener: Option<P::SharedEventListener>,
     /// The bytes deferred blocks' caches may hold at once (the device's `DEFERRED_BUDGET`), and the
     /// bytes they hold.
     deferred_budget: u64,
@@ -3721,6 +3725,7 @@ impl<P: Platform> SurfaceCaches<P> {
             signal_with: None,
             tell: false,
             on_fill_done,
+            event_listener: None,
             deferred_budget: 0,
             deferred_bytes: 0,
             cache_budget: None,
@@ -7827,6 +7832,193 @@ impl<P: Platform> SurfaceCaches<P> {
         Ok(self.last_fill(block))
     }
 
+    /// Collects unsignaled `(SharedEvent, value)` pairs for a `pages_hold_all`
+    /// cache. When `writers_only` is true (for `SURFACE_DOWNLOAD` / host
+    /// scanout reads), checks `cache.ended` writer marks (`writes == true`) so
+    /// read-only GPU users (e.g. WindowServer sampling a previous frame) never
+    /// stall CPU readback; falls back to `cache.users` for queues without
+    /// `ended` marks (e.g. video ops). When `writers_only` is false (for
+    /// `BLOCK_RELEASE`), includes every user so backing pages are not freed
+    /// while any reader or writer is still running.
+    fn unsignaled_for_pages_hold_all(
+        &self,
+        block: u64,
+        writers_only: bool,
+    ) -> Vec<(P::SharedEvent, u64)> {
+        let Some(cache) = self.by_block.get(&block) else {
+            return Vec::new();
+        };
+        if !cache.holds_write() || !cache.pages_hold_all() {
+            return Vec::new();
+        }
+        cache
+            .users
+            .iter()
+            .filter_map(|(queue, &value)| {
+                let (event, _) = self.ends.get(queue)?;
+                let signaled = event.signaled_value();
+                if signaled >= value {
+                    return None;
+                }
+                let target = if writers_only {
+                    match cache.ended.get(queue) {
+                        Some(ends) => ends.of(true, u64::MAX),
+                        None => value,
+                    }
+                } else {
+                    value
+                };
+                (target > 0 && signaled < target).then(|| (event.clone_ref(), target))
+            })
+            .collect()
+    }
+
+    /// Retires an in-place write whose pages already hold every byte of the cache
+    /// (`pages_hold_all`), provided no command buffer is pending/deferred, all
+    /// prior GPU writers have signaled on the GPU, and any previous out/read-back
+    /// copy has landed. Preserves any still-unsignaled read-only entries in
+    /// `cache.users` so a subsequent `BLOCK_RELEASE` still waits for them.
+    fn retire_pages_hold_all(&mut self, block: u64) -> bool {
+        if self.pending(block, true) > 0 || self.deferring(block) {
+            return false;
+        }
+        let Some(cache) = self.by_block.get(&block) else {
+            return false;
+        };
+        if !cache.holds_write() || !cache.pages_hold_all() {
+            return false;
+        }
+        if (cache.out.as_ref()).is_some_and(|out| out.landing.try_landed() != Some(true))
+            || (cache.read_back.copy.as_ref())
+                .is_some_and(|copy| copy.landing.try_landed() != Some(true))
+        {
+            return false;
+        }
+        if !self.unsignaled_for_pages_hold_all(block, true).is_empty() {
+            return false;
+        }
+        let ends = &self.ends;
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            cache.users.retain(|queue, &mut value| {
+                (ends.get(queue)).is_some_and(|(event, _)| event.signaled_value() < value)
+            });
+            cache.written = false;
+            cache.shapes.in_place_took_pages();
+            if let Some(home) = cache.wide.as_mut().filter(|home| home.pages) {
+                home.stale = false;
+            }
+            cache.read_back.writes = 0;
+            cache.read_back.unread = false;
+        }
+        true
+    }
+
+    /// Retires a `pages_hold_all()` cache (both `SURFACE_DOWNLOAD` and
+    /// `BLOCK_RELEASE`) without allocating or submitting an empty Vulkan
+    /// command buffer onto `transfer.queue`. When any required GPU user is
+    /// still running, attaches `SharedEvent::notify_listener` notifications so
+    /// `answers.done()` fires as soon as that submission finishes instead of
+    /// queuing behind active 3D frames.
+    fn retire_pages_hold_all_async(
+        &mut self,
+        block: u64,
+        writers_only: bool,
+        answers: &CopyAnswers,
+        trace: Option<&CopyTrace>,
+    ) -> bool {
+        if self.signal_with.is_some() || self.pending(block, true) > 0 || self.deferring(block) {
+            return false;
+        }
+        let Some(cache) = self.by_block.get(&block) else {
+            return false;
+        };
+        if !cache.holds_write() || !cache.pages_hold_all() {
+            return false;
+        }
+        let mut landings: Vec<Arc<Landing>> = Vec::new();
+        if let Some(out) = cache.out.as_ref().filter(|out| !out.landing.landed()) {
+            landings.push(Arc::clone(&out.landing));
+        }
+        if let Some(copy) = cache
+            .read_back
+            .copy
+            .as_ref()
+            .filter(|copy| !copy.landing.landed())
+        {
+            landings.push(Arc::clone(&copy.landing));
+        }
+        let waiters = self.unsignaled_for_pages_hold_all(block, writers_only);
+        if !waiters.is_empty() && self.event_listener.is_none() {
+            return false;
+        }
+        let listener = self.event_listener.as_ref().map(|l| l.clone_ref());
+        let first_waiter = waiters.first().map(|(e, v)| (e.clone_ref(), *v));
+        let gpu_done = (!waiters.is_empty()).then(Landing::new);
+        let ends = &self.ends;
+        if let Some(cache) = self.by_block.get_mut(&block) {
+            if waiters.is_empty() {
+                if writers_only {
+                    cache.users.retain(|queue, &mut value| {
+                        (ends.get(queue)).is_some_and(|(event, _)| event.signaled_value() < value)
+                    });
+                } else {
+                    cache.users.clear();
+                }
+            }
+            cache.written = false;
+            cache.shapes.in_place_took_pages();
+            if let Some(home) = cache.wide.as_mut().filter(|home| home.pages) {
+                home.stale = false;
+            }
+            cache.read_back.writes = 0;
+            cache.read_back.unread = false;
+            if let (Some(done), Some((own, value))) = (&gpu_done, first_waiter) {
+                cache.out = Some(OutCopy {
+                    value,
+                    landing: Arc::clone(done),
+                    own: Some(own),
+                    downloaded: Vec::new(),
+                });
+            }
+        }
+        self.counts.clean += 1;
+        if let Some(trace) = trace {
+            trace.behind(&landings);
+        }
+        let Some(gpu_done) = gpu_done else {
+            after_landings(landings, answers.clone());
+            return true;
+        };
+        let listener = listener.expect("checked event_listener is Some");
+        let remaining = Arc::new(std::sync::atomic::AtomicUsize::new(waiters.len()));
+        for (event, value) in waiters {
+            let done_ref = Arc::clone(&gpu_done);
+            let rem_ref = Arc::clone(&remaining);
+            let notify = event.notify_listener(
+                &listener,
+                value,
+                Box::new(move || {
+                    if rem_ref.fetch_sub(1, Ordering::AcqRel) == 1 {
+                        done_ref.land();
+                    }
+                }),
+            );
+            if notify.is_err() && remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+                gpu_done.land();
+            }
+        }
+        landings.push(gpu_done);
+        after_landings(landings, answers.clone());
+        true
+    }
+
+    /// Collects any unsignaled GPU writer `(SharedEvent, value)` pairs for a
+    /// `pages_hold_all` cache so the host scanout thread can wait without
+    /// submitting an empty ring-0 Vulkan command buffer.
+    fn unsignaled_users_for_pages_hold_all(&self, block: u64) -> Vec<(P::SharedEvent, u64)> {
+        self.unsignaled_for_pages_hold_all(block, true)
+    }
+
     /// Whether a `SURFACE_DOWNLOAD` of the block at `block` asked now is carried out at once with
     /// nothing to copy and nothing to wait for ([`Self::download`] after [`Self::after_writers`]):
     /// no command buffer begun and not finished may write its cache, no copy out of it waits for
@@ -7919,6 +8111,9 @@ impl<P: Platform> SurfaceCaches<P> {
                  pages are not named; nothing is copied"
             );
         }
+        if self.retire_pages_hold_all_async(block, true, &answers, trace) {
+            return Ok(());
+        }
         self.write_back(device, block, answers, trace)
     }
 
@@ -7983,8 +8178,10 @@ impl<P: Platform> SurfaceCaches<P> {
             if flagged {
                 self.counts.retaken += 1;
             }
-            self.write_back(device, block, answers, trace)?;
-            self.release_copy = self.out_copy(block);
+            if !self.retire_pages_hold_all_async(block, false, &answers, trace) {
+                self.write_back(device, block, answers, trace)?;
+                self.release_copy = self.out_copy(block);
+            }
         }
         let gone = self.by_block.remove(&block);
         self.owed.remove(&block);
@@ -10174,6 +10371,10 @@ impl<P: Platform> Caches<P> {
         }
     }
 
+    pub(crate) fn set_listener(&self, listener: P::SharedEventListener) {
+        self.lock().event_listener = Some(listener);
+    }
+
     /// Takes the per-shape form from now on ([`shapes`]), each shape's image made by `maker`,
     /// which places one where `places` ([`shapes`]'s "Placed images"), the shapes' clock
     /// following `now`, the platform's, for their age rule ([`shapes`]'s "The bound"): set once,
@@ -12210,6 +12411,57 @@ impl<P: Platform> Caches<P> {
         done
     }
 
+    /// Host-thread counterpart of [`Self::try_downloaded`]: acquires `state`
+    /// without failing on brief contention from 3D command-buffer traffic, and
+    /// waits up to `timeout` on `moved` if an in-flight writer is finishing its
+    /// retirement right after `CB_COMPLETE` so in-place `udmabuf` scanout
+    /// surfaces do not spuriously fall back to ring-0 `SURFACE_DOWNLOAD`.
+    /// When `pages_hold_all()` is true (in-place `udmabuf` writes with no dirty
+    /// shapes), waits for any remaining writer events directly instead of
+    /// submitting an empty ring-0 Vulkan command buffer behind 3D rendering.
+    pub(crate) fn host_surface_downloaded(&self, block: u64, timeout: std::time::Duration) -> bool {
+        let deadline = std::time::Instant::now() + timeout;
+        let needs_copy = |s: &SurfaceCaches<P>| {
+            s.by_block
+                .get(&block)
+                .is_some_and(|c| c.holds_write() && !c.pages_hold_all())
+        };
+        let mut state = self.state.lock();
+        if (state.pending(block, true) > 0 || state.deferring(block)) && !needs_copy(&state) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if !remaining.is_zero() {
+                let _ = self.moved.wait_while_for(
+                    &mut state,
+                    |s| (s.pending(block, true) > 0 || s.deferring(block)) && !needs_copy(s),
+                    remaining,
+                );
+            }
+        }
+        if state.pending(block, true) == 0 && !state.deferring(block) {
+            let waiters = state.unsignaled_users_for_pages_hold_all(block);
+            if !waiters.is_empty() {
+                drop(state);
+                for (event, value) in waiters {
+                    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                    let ms = u64::try_from(remaining.as_millis()).unwrap_or(0).max(1);
+                    if !event.wait_until_signaled_value(value, ms) {
+                        break;
+                    }
+                }
+                state = self.state.lock();
+            }
+        }
+        let retired = state.retire_pages_hold_all(block);
+        let gone = if retired { state.sweep_gone() } else { Vec::new() };
+        let done = state.downloaded_now(block);
+        drop(state);
+        drop(gone);
+        if done {
+            self.moved.notify_all();
+        }
+        done
+    }
+
     /// The block at `block` went, its `BLOCK_RELEASE` ([`SurfaceCaches::released`]), after every
     /// command buffer begun and not finished that may write its cache, waiting for none
     /// ([`Self::after_writers`]), `ran` as it is carried out then: `done` once the pages hold the
@@ -14091,24 +14343,33 @@ impl<P: Platform> Circulation<P> {
 }
 
 /// The bytes of the staged copies' kept pieces ([`Spares`]): sixteen whole pieces (256 MiB),
-/// preventing synchronous repeat vkAllocateMemory/vkFreeMemory stalls and submit-vs-free
-/// contention during fullscreen transitions, concurrent multi-app launches, and 3D streaming.
+/// paired with a tiered 4 MiB small-piece pool (32 pieces = 128 MiB) so small/medium texture
+/// and IOSurface copies never exhaust the 16 MiB pool or trigger synchronous repeat
+/// vkAllocateMemory/vkFreeMemory stalls and submit-vs-free contention on unified-memory GPUs.
 const SPARE_BYTES: u64 = 16 * PIECE;
+const SMALL_SPARE_PIECE: u64 = PIECE / 4;
+const SMALL_SPARE_COUNT: usize = 32;
 
 /// The staged copies' kept pieces (the module doc, "Staged copies"): `cap` bytes of whole pieces,
-/// `piece` bytes each, which circulate. A copy takes an idle one for each piece it needs, of any
-/// length up to `piece`, and gives it back to the idle ones once its command buffer has completed
-/// and its CPU copy is done ([`Piece::give_back`]), so a copy in flight never shares one. The
-/// first copies that find none idle while fewer than the cap's are kept make them, whole, each on
-/// its own thread; nothing makes one after, and none is let go of while the spares last. A copy
-/// that finds none idle once all are kept makes a scratch piece of the length it needs on its own
-/// thread, let go of once its copy is done, counted ([`spare_let_go`]).
+/// `piece` bytes each, which circulate, plus (for full-size production pieces) a tiered pool of
+/// smaller `SMALL_SPARE_PIECE` buffers for copies that fit inside them. A copy takes an idle one
+/// for each piece it needs, of any length up to `piece`, and gives it back to the idle ones once
+/// its command buffer has completed and its CPU copy is done ([`Piece::give_back`]), so a copy in
+/// flight never shares one. The first copies that find none idle while fewer than the cap's are
+/// kept make them, whole, each on its own thread; nothing makes one after, and none is let go of
+/// while the spares last. A copy that finds none idle once all are kept makes a scratch piece of
+/// the length it needs on its own thread, let go of once its copy is done, counted ([`spare_let_go`]).
 struct Spares<P: Platform> {
     kept: Arc<Mutex<Kept<P>>>,
+    small: Arc<Mutex<Kept<P>>>,
     /// How many whole pieces are kept at most: the cap's bytes of them.
     most: usize,
+    /// How many small pieces are kept at most (0 in small-piece unit tests).
+    small_most: usize,
     /// The longest piece a copy lays its bytes in ([`PIECE`]; shorter in the tests).
     piece: u64,
+    /// The longest piece that fits in `small`.
+    small_piece: u64,
 }
 
 /// The kept pieces no copy holds, and how many are kept in all: idle, held by a copy, or being
@@ -14188,13 +14449,20 @@ impl<P: Platform> Drop for Piece<P> {
 
 impl<P: Platform> Spares<P> {
     fn new(cap: u64, piece: u64) -> Self {
+        let use_small = piece >= PIECE && SMALL_SPARE_PIECE > 0 && SMALL_SPARE_PIECE < piece;
         Spares {
             kept: Arc::new(Mutex::new(Kept {
                 idle: Vec::new(),
                 all: 0,
             })),
+            small: Arc::new(Mutex::new(Kept {
+                idle: Vec::new(),
+                all: 0,
+            })),
             most: (cap / piece).to_usize(),
+            small_most: if use_small { SMALL_SPARE_COUNT } else { 0 },
             piece,
+            small_piece: if use_small { SMALL_SPARE_PIECE } else { 0 },
         }
     }
 
@@ -14202,6 +14470,14 @@ impl<P: Platform> Spares<P> {
     fn take(&self, length: u64) -> Option<Piece<P>> {
         if length > self.piece {
             return None;
+        }
+        if self.small_most > 0 && length <= self.small_piece
+            && let Some(buffer) = self.small.lock().idle.pop()
+        {
+            return Some(Piece {
+                buffer: Some(buffer),
+                home: Some(Arc::downgrade(&self.small)),
+            });
         }
         let buffer = self.kept.lock().idle.pop()?;
         Some(Piece {
@@ -14220,6 +14496,37 @@ impl<P: Platform> Spares<P> {
         length: u64,
         timed: Option<&Now>,
     ) -> RaiseResult<Option<Piece<P>>> {
+        if self.small_most > 0 && length <= self.small_piece {
+            let keeps_small = {
+                let mut small = self.small.lock();
+                let keeps = small.all < self.small_most;
+                small.all += usize::from(keeps);
+                keeps
+            };
+            if keeps_small {
+                let at = timed.map(|now| now());
+                return match device.new_scratch_buffer_of_length(
+                    ON,
+                    self.small_piece,
+                    STORAGE_SHARED,
+                ) {
+                    Ok(Some(buffer)) => {
+                        if let (Some(now), Some(at)) = (timed, at) {
+                            spare_made(now().saturating_duration_since(at), self.small_piece);
+                        }
+                        Ok(Some(Piece {
+                            buffer: Some(buffer),
+                            home: Some(Arc::downgrade(&self.small)),
+                        }))
+                    }
+                    made => {
+                        let mut small = self.small.lock();
+                        small.all = small.all.saturating_sub(1);
+                        made.map(|_| None)
+                    }
+                };
+            }
+        }
         let keeps = {
             let mut kept = self.kept.lock();
             let keeps = kept.all < self.most;

@@ -29,7 +29,15 @@ static SERIAL: AtomicU64 = AtomicU64::new(1);
 pub(super) enum Slot<P: Platform> {
     #[default]
     Empty,
-    Ready(P::CommandQueue, P::Buffer, u64, u64),
+    Ready {
+        queue: P::CommandQueue,
+        buffer: P::Buffer,
+        fd: OwnedFd,
+        allocation_size: u64,
+        offset: u64,
+        serial: u64,
+        alloc_bytes: u64,
+    },
     Retired,
 }
 
@@ -114,7 +122,7 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
 
             let needs_alloc = match &*slot {
                 Slot::Empty => true,
-                Slot::Ready(_, _, _, alloc_bytes) => *alloc_bytes != bytes,
+                Slot::Ready { alloc_bytes, .. } => *alloc_bytes != bytes,
                 Slot::Retired => return Err(4),
             };
             if needs_alloc {
@@ -124,21 +132,43 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
                     .new_exportable_buffer_of_length(ON, bytes, PRIVATE, None)
                     .map_err(|_| 12)?
                     .ok_or(12)?;
+                let export = buffer.export_memory().map_err(|_| 13)?;
+                if !export.dedicated
+                    || export.length != bytes
+                    || export.offset.checked_add(bytes).ok_or(13)? > export.allocation_size
+                {
+                    return Err(13);
+                }
                 let serial = SERIAL
                     .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
                     .map_err(|_| 12)?;
-                *slot = Slot::Ready(queue, buffer, serial, bytes);
+                *slot = Slot::Ready {
+                    queue,
+                    buffer,
+                    fd: export.fd,
+                    allocation_size: export.allocation_size,
+                    offset: export.offset,
+                    serial,
+                    alloc_bytes: bytes,
+                };
             }
-            let Slot::Ready(queue, buffer, serial, _) = &*slot else {
+            let Slot::Ready {
+                queue,
+                buffer,
+                fd,
+                allocation_size,
+                offset,
+                serial,
+                ..
+            } = &*slot
+            else {
                 return Err(4);
             };
-            let export = buffer.export_memory().map_err(|_| 13)?;
-            if !export.dedicated
-                || export.length != bytes
-                || export.offset.checked_add(bytes).ok_or(13)? > export.allocation_size
-            {
-                return Err(13);
-            }
+            // Duplicate the cached export fd (~100 ns) instead of calling
+            // vkGetMemoryFdKHR on every frame at 158-240 Hz.
+            let dup_fd = fd.try_clone().map_err(|_| 13)?;
+            let allocation_size = *allocation_size;
+            let offset = *offset;
             let serial = *serial;
             if issue::<P>(queue, buffer, shown, w, h, row, bytes).is_none() {
                 *slot = Slot::Retired;
@@ -147,7 +177,18 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
             if decode::cpu_generation(&control.region, block) != Some(generation) {
                 return Err(5);
             }
-            Ok((export.fd, export.allocation_size, export.offset, serial))
+            Ok((dup_fd, allocation_size, offset, serial))
+        })
+    }
+
+    /// Whether a `SURFACE_DOWNLOAD` of `block` is already complete with nothing
+    /// to copy or wait for (`GraphicsControl::host_surface_downloaded`), allowing
+    /// the host to complete `surface_lock` without posting onto ring 0.
+    pub fn surface_downloaded(&self, block: u64) -> bool {
+        entry::run(|_| {
+            self.ending
+                .upgrade()
+                .is_some_and(|control| control.host_surface_downloaded(block))
         })
     }
 }

@@ -1513,6 +1513,14 @@ impl<P: Platform> Decoders<P> {
             && shared.surface_caches.try_downloaded(block)
     }
 
+    pub(crate) fn host_surface_downloaded(&self, block: u64) -> bool {
+        let shared = &*self.0;
+        !shared.unsettled.has(block)
+            && shared
+                .surface_caches
+                .host_surface_downloaded(block, std::time::Duration::from_millis(4))
+    }
+
     /// Tests: [`Self::answer_at_doorbell`], telling no one of a `SCHEDULED_WANTED`.
     #[cfg(test)]
     pub(crate) fn answer_at_doorbell_unwanted(

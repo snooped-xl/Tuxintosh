@@ -704,6 +704,13 @@ impl Unsettled {
         let unsettled = self.keys.try_lock()?;
         Some(keys.any(|k| unsettled.contains_key(&k)))
     }
+
+    pub(crate) fn has(&self, key: u64) -> bool {
+        if self.count.load(Ordering::Acquire) == 0 {
+            return false;
+        }
+        self.keys.lock().contains_key(&key)
+    }
 }
 
 /// A job begun and not yet done ([`Unsettled::begin`]); its drop settles its key.

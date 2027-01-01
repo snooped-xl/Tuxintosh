@@ -110,6 +110,22 @@ static void busy_reader(uint32_t padding) {
   src[0] ^= 0x80;
   assert(damage.capture(frame) && !damage.isExternal() && storage == held);
   assert(damage.x == 0 && damage.y == 0 && damage.width == 1 && damage.height == 1);
+
+  // Ping-pong between two distinct shared-memory slots: unchanged scans must
+  // not overwrite the alternate slot, and partial changes must populate the
+  // full snapshot in the new slot in one pass.
+  std::vector<uint8_t> slot_a(bytes, 0x11), slot_b(bytes, 0x22);
+  damage.reset();
+  assert(damage.capture(frame, slot_a.data(), bytes) && damage.isExternal());
+  const auto untouched_b = slot_b;
+  assert(!damage.capture(frame, slot_b.data(), bytes));
+  assert(slot_b == untouched_b);
+  src[5 * pitch + 12] ^= 0x33;
+  assert(damage.capture(frame, slot_b.data(), bytes) && damage.isExternal());
+  assert(damage.x == 3 && damage.y == 5 && damage.width == 1 && damage.height == 1);
+  for (uint32_t i = 0; i < h; ++i)
+    assert(!memcmp(slot_b.data() + i * stride, src.data() + i * pitch, stride));
+  assert(!damage.capture(frame, slot_a.data(), bytes));
 }
 
 int main() {

@@ -64,7 +64,7 @@ bool connect_portal(unsigned app, File& sock) {
     strcpy(addr.sun_path,path);
     sock.fd=socket(AF_UNIX,SOCK_SEQPACKET|SOCK_CLOEXEC,0);
     if(sock.fd<0)return false;
-    timeval wait{0,250000};
+    timeval wait{0,150000};
     setsockopt(sock.fd,SOL_SOCKET,SO_RCVTIMEO,&wait,sizeof wait);
     setsockopt(sock.fd,SOL_SOCKET,SO_SNDTIMEO,&wait,sizeof wait);
     if(connect(sock.fd,(sockaddr*)&addr,sizeof(addr)))return false;
@@ -105,10 +105,11 @@ bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response
                 else close(value);
             }
         }
-        if(n<=0 && pooled){
+        if(n<=0){
             if(fd.fd>=0){close(fd.fd);fd.fd=-1;}
             close(sock.fd);sock.fd=-1;
-            continue;
+            if(pooled)continue;
+            return false;
         }
         return count==1 && fd.fd>=0 && n==sizeof(out) && !(msg.msg_flags&(MSG_TRUNC|MSG_CTRUNC)) && (!memcmp(out.tag,"GPU2",4) || (raw && !memcmp(out.tag,"RAW2",4))) && out.session==session && out.id==id && out.seq==seq;
     }
@@ -116,7 +117,7 @@ bool request(unsigned app, uint32_t session, uint32_t id, uint32_t seq, Response
 }
 std::atomic<unsigned> failures{0},transfers{0},directs{0};
 }
-extern "C" void portal_copy(VkDevice d,VkPhysicalDevice,PFN_vkGetInstanceProcAddr,VkInstance,
+extern "C" void portal_copy(VkDevice d,VkPhysicalDevice physical,PFN_vkGetInstanceProcAddr gip,VkInstance instance,
     PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cmd,VkImage dest,VkImageLayout layout,
     uint32_t app,uint32_t session,uint32_t id,uint32_t seq,uint32_t w,uint32_t h,uint32_t family,bool direct){
     if(!app||app>0x7fffffffu||!w||w>4096||!h||h>4096)return;
@@ -124,7 +125,7 @@ extern "C" void portal_copy(VkDevice d,VkPhysicalDevice,PFN_vkGetInstanceProcAdd
     File fd,channel;
     bool found=request(app,session,id,seq,frame,fd,channel,direct);
     if(found && !memcmp(frame.tag,"RAW2",4) && frame.w==w && frame.h==h){
-        if(directCopy(d,gdp,cmd,dest,layout,family,app,frame,fd.fd,channel.fd)){
+        if(directCopy(d,physical,gip,instance,gdp,cmd,dest,layout,family,app,frame,fd.fd,channel.fd)){
             if(++directs<=3)fprintf(stderr,"portal-transfer: single-copy DMA-BUF app=%u surface=%u seq=%u\n",app,id,seq);
             return;
         }

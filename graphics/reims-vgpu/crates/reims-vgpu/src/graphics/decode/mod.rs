@@ -1995,6 +1995,12 @@ impl<P: Platform> GraphicsDecoder<P> {
             pace_waits: std::sync::atomic::AtomicU64::new(0),
             region,
         });
+        // Wire the platform SharedEventListener into surface_caches so in-place
+        // pages_hold_all() downloads and releases can retire asynchronously on
+        // writer SharedEvents without queuing empty ring-0 Vulkan command buffers.
+        shared
+            .surface_caches
+            .set_listener(shared.listener().clone_ref());
         // What the decoder holds, in the host's summary where it is on (`summary::kept`).
         let source: Arc<dyn super::summary::kept::Source> = Arc::clone(&shared) as _;
         super::summary::kept::watch(Arc::downgrade(&source));

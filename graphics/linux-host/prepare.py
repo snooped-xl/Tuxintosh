@@ -381,7 +381,8 @@ constexpr uint64_t address_features(uint64_t offered, bool enable) {
         if (transfers.fetch_add(1, std::memory_order_relaxed) == 0)
           say("panel: first GPU copy completed");
       }
-    } else if (written && result == kIOReturnSuccess) {""",
+    } else if (written && result == kIOReturnSuccess &&
+               !rvg_graphics_device_surface_downloaded(device_, offset)) {""",
     (3407, 3407): """      if (panel) {
         if (now.cpu_gen != cpu_generation) result = kIOReturnUnsupported;
       } else if (result == kIOReturnSuccess) {""",

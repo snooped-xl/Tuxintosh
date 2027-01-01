@@ -21,9 +21,9 @@ static void waitWriter(int fd){
 struct Broker:GPU{
     string base; bool debug;uint64_t count=0;
     using Clock=std::chrono::steady_clock;
-    static constexpr auto idleGrace=std::chrono::milliseconds(150);
-    static constexpr auto supersededGrace=std::chrono::milliseconds(36);
-    static constexpr auto activeGrace=std::chrono::milliseconds(48);
+    static constexpr auto idleGrace=std::chrono::milliseconds(250);
+    static constexpr auto supersededGrace=std::chrono::milliseconds(90);
+    static constexpr auto activeGrace=std::chrono::milliseconds(120);
     static constexpr auto fastPeriod=std::chrono::milliseconds(24);
     // Track only the most recent publisher. Interleaved windows or a change
     // of image layout simply retain the longer idle deadline.
@@ -170,7 +170,7 @@ struct Broker:GPU{
         if(readback)try{save(readback,bytes,f);}catch(const std::exception &e){fprintf(stderr,"debug: %s\n",e.what());}
         auto sz=out->req.size;
         Response info{{'G','P','U','2'},f.session,f.id,f.seq,f.w,f.h,uint32_t(sz),uint32_t(sz>>32),out->type,uint32_t(opaque)};
-        prune(f.session,f.id,2);
+        prune(f.session,f.id,6);
         ready.push_front({std::move(out),info});
         pinned+=sz;
         while(pinned>limit || ready.size()>72){
@@ -278,8 +278,9 @@ struct Broker:GPU{
                 if(it->consumer>=0 && it->consumer!=sock)return false;
                 if(raw){
                     if(it->consumer>=0)return false;
+                    const bool opaque=f.format==DRM_FORMAT_XRGB8888 || f.format==DRM_FORMAT_XBGR8888;
                     Response info{{'R','A','W','2'},f.session,f.id,f.seq,f.w,f.h,f.offset,f.stride,
-                        f.format,uint32_t(f.format==DRM_FORMAT_XRGB8888),f.mod};
+                        f.format,uint32_t(opaque) | ((f.flags & 1u) << 1),f.mod};
                     sendfd(sock,&info,sizeof info,it->source.fd);
                     it->consumer=sock;
                     retireSkipped(it);
@@ -316,8 +317,9 @@ struct Broker:GPU{
                 return true;
             }
             validate(f);waitWriter(fd.fd);
-            if(direct && leases.size()<24 && !f.flags && f.mod!=DRM_FORMAT_MOD_INVALID &&
-               (f.format==DRM_FORMAT_XRGB8888 || f.format==DRM_FORMAT_ARGB8888)){
+            if(direct && leases.size()<32 && f.mod!=DRM_FORMAT_MOD_INVALID &&
+               (f.format==DRM_FORMAT_XRGB8888 || f.format==DRM_FORMAT_ARGB8888 ||
+                f.format==DRM_FORMAT_XBGR8888 || f.format==DRM_FORMAT_ABGR8888)){
                 Ack a{{'R','D','Y','2'},f.id,f.seq};sendfd(sock,&a,sizeof a);
                 publish(f,std::move(fd),sock);
                 return true;

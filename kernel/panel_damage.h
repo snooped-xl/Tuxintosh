@@ -55,27 +55,44 @@ class PanelDamage {
     }
 
     // Never modify an image still on display. For a slot switch compare
-    // against the old snapshot, copying the new pixels just once. Derive
-    // damage from the captured bytes, even if the guest is redrawing.
+    // against the old snapshot and copy into the new slot in one L1d-hot pass
+    // per row, deriving damage from the captured bytes even if the guest is
+    // redrawing. Avoid full-frame multi-pass memcmp/memcpy sweeps that blow
+    // out L2 cache and compete with unified-memory iGPUs on shared RAM.
     const bool switching = external != external_;
     const uint8_t* previous = snapshot();
-    if (switching) {
-      if (external && external_ && p.bytes_per_row == stride && !memcmp(previous, p.pixels, bytes)) return false;
+    const bool ping_pong = switching && external && external_;
+    uint8_t* image = nullptr;
+    if (switching && !ping_pong) {
       if (!external) image_.resize(bytes);
       external_ = external;
-      auto* dst = snapshot();
-      if (p.bytes_per_row == stride) memcpy(dst, p.pixels, bytes);
-      else for (uint32_t i = 0; i < p.height; ++i)
-        memcpy(dst + i * stride, p.pixels + i * p.bytes_per_row, stride);
+      image = snapshot();
+    } else if (!switching) {
+      image = snapshot();
     }
-    uint8_t* image = snapshot();
     x = p.width;
     y = p.height;
     uint32_t right = 0, bottom = 0;
     for (uint32_t i = 0; i < p.height; ++i) {
-      const uint8_t* src = switching ? image + i * stride : p.pixels + i * p.bytes_per_row;
+      const uint8_t* src_in = p.pixels + i * p.bytes_per_row;
       const uint8_t* last = previous + i * stride;
-      if (!memcmp(src, last, stride)) continue;
+      const uint8_t* src = src_in;
+      if (switching) {
+        if (ping_pong && !image) {
+          if (!memcmp(src_in, last, stride)) continue;
+          external_ = external;
+          image = snapshot();
+          if (i) memcpy(image, previous, size_t{i} * stride);
+          memcpy(image + i * stride, src_in, stride);
+          src = image + i * stride;
+        } else {
+          memcpy(image + i * stride, src_in, stride);
+          src = image + i * stride;
+          if (!memcmp(src, last, stride)) continue;
+        }
+      } else {
+        if (!memcmp(src, last, stride)) continue;
+      }
       // Most changed rows of a moving window fit inside the horizontal
       // range we already owe the client. If both margins still match the
       // snapshot, copying that range cannot change any unsent byte.

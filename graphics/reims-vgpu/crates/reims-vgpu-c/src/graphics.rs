@@ -1413,6 +1413,27 @@ pub unsafe extern "C" fn rvg_graphics_device_copy_panel(
     })
 }
 
+/// Whether `block_offset`'s pages already hold the surface's pixels with
+/// nothing to copy or wait for, letting Linux `gpu-host` skip a ring-0
+/// `RGFX_CMD_SURFACE_DOWNLOAD` round-trip. Never blocks or allocates.
+///
+/// # Safety
+/// A non-null `device` must be a live graphics device handle.
+#[cfg(target_os = "linux")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn rvg_graphics_device_surface_downloaded(
+    device: *mut RvgGraphicsDevice,
+    block_offset: u64,
+) -> bool {
+    ffi::export(|| {
+        // SAFETY: the caller supplied a live device or NULL.
+        let Some(d) = (unsafe { handle::get(device) }) else {
+            return false;
+        };
+        d.device.surface_downloaded(block_offset)
+    })
+}
+
 /// What the device's display shows now, read back into `dst`: the guest's scanout, or the
 /// IOSurface its display pipe presents, through the display's colour, drawn as the device's
 /// window draws it into a drawable of the display's mode, the size the guest is told (the

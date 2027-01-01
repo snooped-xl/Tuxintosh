@@ -69,6 +69,58 @@ GPU_EXCLUDE = ("WallpaperAgent", "WallpaperAerialsExtension",
 SURFACE_MB = 1024
 
 
+def is_unified_memory_gpu(selected, drm=Path("/sys/class/drm")):
+    """Return True for integrated/unified-memory GPUs (Intel iGPU, AMD APU)."""
+    if not selected:
+        return False
+    vendor = selected.get("TUX_GPU_VENDOR")
+    if vendor == "intel":
+        return True
+    if vendor != "amd":
+        return False
+    node = selected.get("TUXINTOSH_RENDER_NODE")
+    if node:
+        dev = drm / Path(node).name / "device"
+        try:
+            vram_f = dev / "mem_info_vram_total"
+            gtt_f = dev / "mem_info_gtt_total"
+            if vram_f.is_file():
+                vram = int(vram_f.read_text(encoding="ascii").strip())
+                if gtt_f.is_file():
+                    gtt = int(gtt_f.read_text(encoding="ascii").strip())
+                    return vram < gtt or vram <= (2 << 30)
+                return vram <= (2 << 30)
+        except (OSError, ValueError):
+            pass
+    return False
+
+
+def igpu_memory_mb(selected, drm=Path("/sys/class/drm")):
+    """Estimate unified GPU pool size (MiB) for integrated AMD/Intel GPUs."""
+    if not selected or selected.get("TUX_GPU_VENDOR") not in ("amd", "intel"):
+        return None
+    node = selected.get("TUXINTOSH_RENDER_NODE")
+    if node:
+        try:
+            gtt = drm / Path(node).name / "device/mem_info_gtt_total"
+            if gtt.is_file():
+                mib = int(gtt.read_text(encoding="ascii").strip()) >> 20
+                if mib >= 4096:
+                    return min(6144, mib)
+        except (OSError, ValueError):
+            pass
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemTotal:"):
+                ram_mb = int(line.split()[1]) >> 10
+                if ram_mb >= 8192:
+                    return min(6144, ram_mb // 2)
+                break
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def surface_ram_mb(vram_mb=None):
     """Scale gpu-host surface RAM budget with host VRAM (1024..4096 MiB)."""
     override = os.environ.get("TUX_SURFACE_RAM_MB")
@@ -581,6 +633,18 @@ def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None)
         env.setdefault("__GL_SHADER_DISK_CACHE_SIZE", "4294967296")
         env.setdefault("__GL_SHADER_DISK_CACHE_SKIP_CLEANUP", "1")
     else:
+        # Enable Vulkan->OpenGL GPU panel transport on discrete AMD Radeon GPUs
+        # (dedicated VRAM). On unified-memory AMD APUs, WindowServer already
+        # renders in-place into shared ram_fd_ via udmabuf (~0.01 ms download),
+        # whereas copy_panel submits an extra blit behind 3D game frames on the
+        # single GFX queue (+14-20 ms scanout stall).
+        if selected.get("TUX_GPU_VENDOR") == "amd":
+            if not is_unified_memory_gpu(selected):
+                env.setdefault("TUX_PANEL_GPU", "1")
+            env.setdefault("AMD_VULKAN_ICD", "RADV")
+        # Modern Mesa shader cache sizing avoids eviction stutter during animations.
+        env.setdefault("MESA_SHADER_CACHE_MAX_SIZE", "4G")
+        env.setdefault("MESA_DISK_CACHE_SINGLE_FILE", "1")
         # Do not let NVIDIA Optimus implicit layers wake the dGPU out of D3cold.
         env.setdefault("DISABLE_LAYER_NV_OPTIMUS_1", "1")
         env.setdefault("VK_LOADER_LAYERS_DISABLE", "VK_LAYER_NV_optimus,VK_LAYER_NV_present")
@@ -589,9 +653,10 @@ def begin_gpu(addr, verbose, selected, portal_dir=None, lost=None, vram_mb=None)
         env.setdefault("MALLOC_ARENA_MAX", "8")
         env.setdefault("MALLOC_MMAP_THRESHOLD_", "262144")
     if portal_dir is not None:
-        # Reuse completed imports only on tested hardware. The layer also
-        # requires open-file-description identity and the exact same layout.
-        if selected["TUX_GPU_VENDOR"] == "nvidia":
+        # Reuse completed DMA-BUF imports across NVIDIA, AMD RADV, and Intel ANV.
+        # The layer verifies open-file-description identity (F_DUPFD_QUERY, Linux 6.10+)
+        # and exact buffer layout, falling back to fresh import on older kernels.
+        if selected["TUX_GPU_VENDOR"] in ("nvidia", "amd", "intel"):
             env.setdefault("TUX_REUSE_IMPORT", "1")
         env.update(VK_LAYER_PATH=str(HERE / "bin/linux-portal"),
                    VK_INSTANCE_LAYERS="VK_LAYER_TUXINTOSH_portal",
@@ -1210,6 +1275,8 @@ def run_desktop(args, monitor, lock, previous):
                     vram_mb = card_probe[1]
             except (OSError, ValueError, RuntimeError, KeyError, TypeError):
                 pass
+            if vram_mb is None:
+                vram_mb = igpu_memory_mb(selected)
             try:
                 if args.diagnostic:
                     note(f"Vulkan selection: {selected}")
@@ -1250,9 +1317,9 @@ def run_desktop(args, monitor, lock, previous):
                     note(f"PC inventory partially unavailable: {exc}")
                 if args.diagnostic:
                     cmd.extend(["--kernel-arg=--log", "--kernel-arg=frames"])
-                # On high-refresh NVIDIA desktops a second full refresh wait
-                # is visible as pointer lag. The pipe still limits each head.
-                early = (selected.get("TUX_GPU_VENDOR") == "nvidia" and
+                # On high-refresh desktops (NVIDIA and AMD RADV), a second full
+                # refresh wait is visible as pointer lag and uneven frame pacing.
+                early = (selected.get("TUX_GPU_VENDOR") in ("nvidia", "amd") and
                          args.rate >= 120 and not args.apps_only)
                 if not args.unpaced and os.environ.get("TUX_EARLY_READBACK", "1" if early else "0") == "1":
                     cmd.append("--kernel-arg=--early-readback")
@@ -1416,10 +1483,13 @@ def run_desktop(args, monitor, lock, previous):
         if paced_xcb and host is not None and not closing:
             env.setdefault("TUX_PANEL_SHARED", "1")
             env.setdefault("TUX_PANEL_PAIR", "1")
-            if selected.get("TUX_GPU_VENDOR") == "nvidia":
+            if selected.get("TUX_GPU_VENDOR") == "nvidia" or (
+                    selected.get("TUX_GPU_VENDOR") == "amd" and not is_unified_memory_gpu(selected)):
                 env.setdefault("TUX_PANEL_GPU", "1")
                 if env["TUX_PANEL_GPU"] == "1":
                     env.setdefault("TUX_PANEL_FLUSH", "1")
+            if env.get("TUX_PANEL_GPU") != "1":
+                env.setdefault("TUX_PANEL_TEXTURE_RING", "1")
             env.setdefault("TUX_PANEL_HOST_IMMEDIATE", "1")
             if env["TUX_PANEL_HOST_IMMEDIATE"] == "1":
                 if selected.get("TUX_GPU_VENDOR") == "nvidia":
@@ -1428,6 +1498,9 @@ def run_desktop(args, monitor, lock, previous):
                     env.setdefault("vblank_mode", "0")
             if selected.get("TUX_GPU_VENDOR") == "nvidia":
                 configure_panel_gl(env)
+            elif selected.get("TUX_GPU_VENDOR") in ("amd", "intel"):
+                env.setdefault("MESA_SHADER_CACHE_MAX_SIZE", "4G")
+                env.setdefault("mesa_glthread", "true")
         if closing:
             return 1
         window = subprocess.Popen(cmd, env=env)

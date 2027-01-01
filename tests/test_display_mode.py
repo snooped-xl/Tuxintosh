@@ -5,6 +5,7 @@ import argparse
 import importlib.machinery
 import importlib.util
 from pathlib import Path
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -164,6 +165,25 @@ XWAYLAND0 connected primary 1536x864+0+0
         self.assertEqual(launcher.surface_ram_mb(16384), 4096)
         with patch.dict("os.environ", TUX_SURFACE_RAM_MB="3072"):
             self.assertEqual(launcher.surface_ram_mb(8151), 3072)
+
+
+    def test_is_unified_memory_gpu_distinguishes_apu_from_dgpu(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            drm = Path(tmp)
+            apu = drm / "renderD128/device"
+            apu.mkdir(parents=True)
+            (apu / "mem_info_vram_total").write_text(str(512 << 20) + "\n")
+            (apu / "mem_info_gtt_total").write_text(str(7612 << 20) + "\n")
+            dgpu = drm / "renderD129/device"
+            dgpu.mkdir(parents=True)
+            (dgpu / "mem_info_vram_total").write_text(str(16384 << 20) + "\n")
+            (dgpu / "mem_info_gtt_total").write_text(str(16384 << 20) + "\n")
+            self.assertTrue(launcher.is_unified_memory_gpu(
+                {"TUX_GPU_VENDOR": "amd", "TUXINTOSH_RENDER_NODE": "/dev/dri/renderD128"}, drm=drm))
+            self.assertFalse(launcher.is_unified_memory_gpu(
+                {"TUX_GPU_VENDOR": "amd", "TUXINTOSH_RENDER_NODE": "/dev/dri/renderD129"}, drm=drm))
+            self.assertTrue(launcher.is_unified_memory_gpu({"TUX_GPU_VENDOR": "intel"}, drm=drm))
+            self.assertFalse(launcher.is_unified_memory_gpu({"TUX_GPU_VENDOR": "nvidia"}, drm=drm))
 
 
 if __name__ == "__main__":

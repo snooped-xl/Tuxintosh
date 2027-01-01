@@ -107,7 +107,11 @@ pub(crate) const GROUP: usize = 16;
 /// expected run is its queue's (`QueueInner::expected_run`), from the GPU times of the queue's
 /// command buffers as they retire. Command buffers each within the driver's job timeout may pass
 /// it summed in one job.
-pub(crate) const GROUP_RUN: u64 = 16_000_000;
+// Cap queued batch run time at 6 ms (matching high-refresh 160-165 Hz frame
+// intervals) while keeping IN_FLIGHT=3 and in_flight.len() < 2 intact so 3D
+// queues stay fed back-to-back without starving WindowServer composites on
+// single-graphics-queue drivers like RADV.
+pub(crate) const GROUP_RUN: u64 = 6_000_000;
 
 /// The most command buffers that join one group while none of their queue's retires with its GPU
 /// times: they join on an expected run no completion has updated, so a program whose command

@@ -5,18 +5,80 @@
 #include <cstdlib>
 #include <cstdio>
 
-// Import a Wayland client's single-plane BGRA DMA-BUF directly on the
-// receiving Vulkan device. No staging VkBuffer, CPU map or format conversion.
-// Keep the receiver's texture and Metal sampling pipeline unchanged.
-static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cmd,
+// Import a Wayland client's single-plane BGRA or RGBA DMA-BUF directly on the
+// receiving Vulkan device. Non-flipped BGRA uses vkCmdCopyImage; RGBA (e.g.
+// Mesa radeonsi/ANV Chromium/Electron ABGR8888/XBGR8888) or Y-flipped frames
+// use a single hardware vkCmdBlitImage (nearest) with zero staging buffer,
+// zero broker fence stall, and full DMA-BUF import cache reuse.
+static bool supportsDirectBlitSrc(VkPhysicalDevice physical, VkInstance instance,
+                                  PFN_vkGetInstanceProcAddr gip, VkFormat fmt, uint64_t mod) {
+    if (!physical || !instance || !gip) return false;
+    struct Key { VkPhysicalDevice p; VkFormat fmt; uint64_t mod;
+        bool operator<(const Key& o) const {
+            return std::tie(p, fmt, mod) < std::tie(o.p, o.fmt, o.mod);
+        }
+    };
+    static std::mutex lock;
+    static std::map<Key, bool> cache;
+    {
+        std::lock_guard guard(lock);
+        auto it = cache.find({physical, fmt, mod});
+        if (it != cache.end()) return it->second;
+    }
+    auto getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+        gip(instance, "vkGetPhysicalDeviceFormatProperties2"));
+    if (!getProps2)
+        getProps2 = reinterpret_cast<PFN_vkGetPhysicalDeviceFormatProperties2>(
+            gip(instance, "vkGetPhysicalDeviceFormatProperties2KHR"));
+    bool ok = false;
+    if (getProps2) {
+        VkDrmFormatModifierPropertiesListEXT list{};
+        list.sType = VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT;
+        VkFormatProperties2 props{};
+        props.sType = VK_STRUCTURE_TYPE_FORMAT_PROPERTIES_2;
+        props.pNext = &list;
+        getProps2(physical, fmt, &props);
+        if (list.drmFormatModifierCount > 0) {
+            std::vector<VkDrmFormatModifierPropertiesEXT> mods(list.drmFormatModifierCount);
+            list.pDrmFormatModifierProperties = mods.data();
+            getProps2(physical, fmt, &props);
+            for (const auto& m : mods) {
+                if (m.drmFormatModifier == mod && m.drmFormatModifierPlaneCount == 1) {
+                    ok = (m.drmFormatModifierTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) != 0;
+                    break;
+                }
+            }
+        }
+    }
+    std::lock_guard guard(lock);
+    cache[{physical, fmt, mod}] = ok;
+    return ok;
+}
+
+static bool directCopy(VkDevice d,VkPhysicalDevice physical,PFN_vkGetInstanceProcAddr gip,
+                       VkInstance instance,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cmd,
                        VkImage dest,VkImageLayout layout,uint32_t family,uint32_t app,
                        const Response& f,int& fd,int& channel){
-    if((f.type!=DRM_FORMAT_XRGB8888 && f.type!=DRM_FORMAT_ARGB8888) ||
-       f.hi<4*f.w || f.hi>262144 || f.modifier==DRM_FORMAT_MOD_INVALID || family==VK_QUEUE_FAMILY_IGNORED)return false;
+    const bool bgra=(f.type==DRM_FORMAT_XRGB8888 || f.type==DRM_FORMAT_ARGB8888);
+    const bool rgba=(f.type==DRM_FORMAT_XBGR8888 || f.type==DRM_FORMAT_ABGR8888);
+    auto decline=[&](const char* reason){
+        static std::atomic<unsigned> logged{0};
+        if(logged.fetch_add(1,std::memory_order_relaxed)<4)
+            std::fprintf(stderr,"portal-transfer: directCopy declined (%s) app=%u seq=%u fourcc=0x%x mod=0x%lx flags=%u %ux%u\n",
+                         reason,app,f.seq,f.type,static_cast<unsigned long>(f.modifier),f.flags,f.w,f.h);
+        return false;
+    };
+    if((!bgra && !rgba) ||
+       f.hi<4*f.w || f.hi>262144 || f.modifier==DRM_FORMAT_MOD_INVALID || family==VK_QUEUE_FAMILY_IGNORED)
+        return decline("format-or-stride");
+    const bool flip=(f.flags & 2u)!=0;
+    const VkFormat srcFmt=rgba ? VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
+    if((rgba || flip) && !supportsDirectBlitSrc(physical,instance,gip,srcFmt,f.modifier))
+        return decline("blit-src-unsupported");
 #define FN(x) auto x=reinterpret_cast<PFN_vk##x>(gdp(d,"vk" #x)); if(!x)return false
     FN(CreateImage);FN(DestroyImage);FN(AllocateMemory);FN(FreeMemory);
     FN(GetImageMemoryRequirements);FN(BindImageMemory);FN(CmdPipelineBarrier);
-    FN(GetMemoryFdPropertiesKHR);FN(CmdCopyImage);
+    FN(GetMemoryFdPropertiesKHR);FN(CmdCopyImage);FN(CmdBlitImage);
 #undef FN
     static const bool cache=[]{
         const char* v=std::getenv("TUX_REUSE_IMPORT");
@@ -39,7 +101,7 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     VkExternalMemoryImageCreateInfo ext{};ext.sType=VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO;
     ext.pNext=&drm;ext.handleTypes=dma;
     VkImageCreateInfo ci{};ci.sType=VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;ci.pNext=&ext;
-    ci.imageType=VK_IMAGE_TYPE_2D;ci.format=VK_FORMAT_B8G8R8A8_UNORM;
+    ci.imageType=VK_IMAGE_TYPE_2D;ci.format=srcFmt;
     ci.extent={f.w,f.h,1};ci.mipLevels=1;ci.arrayLayers=1;ci.samples=VK_SAMPLE_COUNT_1_BIT;
     ci.tiling=VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT;ci.usage=VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     ci.sharingMode=VK_SHARING_MODE_EXCLUSIVE;ci.initialLayout=VK_IMAGE_LAYOUT_UNDEFINED;
@@ -73,9 +135,17 @@ static bool directCopy(VkDevice d,PFN_vkGetDeviceProcAddr gdp,VkCommandBuffer cm
     bar.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
     bar.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,0,0,nullptr,0,nullptr,1,&bar);
-    VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
-    copy.extent={f.w,f.h,1};
-    CmdCopyImage(cmd,cur->image,bar.newLayout,dest,layout,1,&copy);
+    if(rgba || flip){
+        VkImageBlit blit{};
+        blit.srcSubresource=blit.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        blit.srcOffsets[1]=blit.dstOffsets[1]={int32_t(f.w),int32_t(f.h),1};
+        if(flip)std::swap(blit.srcOffsets[0].y,blit.srcOffsets[1].y);
+        CmdBlitImage(cmd,cur->image,bar.newLayout,dest,layout,1,&blit,VK_FILTER_NEAREST);
+    }else{
+        VkImageCopy copy{};copy.srcSubresource=copy.dstSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,1};
+        copy.extent={f.w,f.h,1};
+        CmdCopyImage(cmd,cur->image,bar.newLayout,dest,layout,1,&copy);
+    }
     std::swap(bar.srcAccessMask,bar.dstAccessMask);std::swap(bar.oldLayout,bar.newLayout);
     std::swap(bar.srcQueueFamilyIndex,bar.dstQueueFamilyIndex);
     CmdPipelineBarrier(cmd,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,0,0,nullptr,0,nullptr,1,&bar);

@@ -52,11 +52,11 @@ using Uploads=std::vector<Upload>;
 using Batch=std::map<VkCommandBuffer,Uploads>;
 struct Collector {
     using Clock=std::chrono::steady_clock;
-    // Four typical 1080p swapchain imports at most. Larger images follow
-    // the original path. This pool contains only retired, foreign-owned
-    // imports with no producer lease. A live import is never shared.
-    static constexpr uint64_t maxBytes=12u<<20;
-    using Pool=std::array<Upload,4>;
+    // Up to twelve swapchain imports (3-4 concurrent multi-buffered Linux windows
+    // up to 1440p/4K). This pool contains only retired, foreign-owned imports with
+    // no producer lease. A live import is never shared.
+    static constexpr uint64_t maxBytes=32u<<20;
+    using Pool=std::array<Upload,12>;
     Pool ready{};
     VkDevice dev;
     PFN_vkCreateFence create;
@@ -98,7 +98,7 @@ struct Collector {
             }
             evicted=std::move(*slot);
             u->acknowledge();
-            u->expires=Clock::now()+std::chrono::milliseconds(250);
+            u->expires=Clock::now()+std::chrono::milliseconds(500);
             *slot=std::move(u);
         }
         // Destroy any evicted Vulkan objects outside the mutex.

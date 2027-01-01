@@ -317,6 +317,7 @@ void GpuPanel::paintGL() {
     if (resized)
       glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, image.width(), image.height(), 0, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
     if (!imports_) imports_ = std::make_unique<PanelImports>();
+    else imports_->poll(context()->extraFunctions());
     if (!imports_->upload(packet, context(), exact)) {
       qWarning() << "Tuxintosh display GPU import unavailable, requesting full CPU picture";
       packet->owner->disableGpu();
@@ -335,7 +336,7 @@ void GpuPanel::paintGL() {
     gpuOwner_ = packet->owner;
     gpuPicture_ = true;
     allocated_ = image.size();
-    if (!fencePoll_.isActive()) fencePoll_.start(7);
+    if (!fencePoll_.isActive()) fencePoll_.start(2);
   } else if (directPicture_ && reset) {
     // Unexpected surface loss. The CPU baseline is obsolete.
     if (auto owner = gpuOwner_.lock()) owner->disableGpu();
