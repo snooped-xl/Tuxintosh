@@ -48,6 +48,12 @@ T get(uint64_t addr) { T v; memcpy(&v, reinterpret_cast<void*>(addr), sizeof v);
 
 int host_prot(uint64_t p) { return static_cast<int>(p & 7); }
 
+// The task slot a task-port send right names, or -1 if it is not a live task port.
+int target_task(uint32_t port) {
+  int t = -1;
+  return ipc::task_port_resolve(port, &t) ? -1 : t;
+}
+
 uint64_t vm_allocate(uint64_t addr_ptr, uint64_t size, uint64_t flags, uint64_t mask, int prot) {
   uint64_t addr = get<uint64_t>(addr_ptr);
   int kr = vm::map_anon(&addr, size, mask, static_cast<uint32_t>(flags), prot);
@@ -128,22 +134,45 @@ uint64_t mach(Ctx& c, int n, const uint64_t* a) {
       return n;
     }
     case M__kernelrpc_mach_port_allocate_trap: {
-      uint32_t n = ipc::port_allocate(static_cast<uint32_t>(a[1]));
+      // (task, right, name*): the new name is in `task`'s namespace.
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      uint32_t n = ipc::port_allocate_in(task, static_cast<uint32_t>(a[1]));
       if (!n) return KERN_INVALID_ARGUMENT;
       put<uint32_t>(a[2], n);
       return KERN_SUCCESS;
     }
-    case M__kernelrpc_mach_port_construct_trap:  // (task, options*, context, name*)
-      put<uint32_t>(a[3], ipc::port_construct(a[1], a[2]));
+    case M__kernelrpc_mach_port_construct_trap: {  // (task, options*, context, name*)
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      uint32_t n = ipc::port_construct_in(task, a[1], a[2]);
+      if (!n) return KERN_INVALID_ARGUMENT;
+      put<uint32_t>(a[3], n);
       return KERN_SUCCESS;
-    case M__kernelrpc_mach_port_destruct_trap:   // (task, name, srdelta, guard)
-      return static_cast<uint64_t>(ipc::port_destruct(static_cast<uint32_t>(a[1]), static_cast<int32_t>(a[2]), a[3]));
-    case M__kernelrpc_mach_port_deallocate_trap:
-      return static_cast<uint64_t>(ipc::port_deallocate(static_cast<uint32_t>(a[1])));
-    case M__kernelrpc_mach_port_mod_refs_trap:   // (task, name, right, delta)
-      return static_cast<uint64_t>(ipc::port_mod_refs(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3])));
-    case M__kernelrpc_mach_port_insert_right_trap:  // (task, name, poly, disposition)
-      return static_cast<uint64_t>(ipc::port_insert_right(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<uint32_t>(a[3])));
+    }
+    case M__kernelrpc_mach_port_destruct_trap: {  // (task, name, srdelta, guard)
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      return static_cast<uint64_t>(ipc::port_destruct_in(task, static_cast<uint32_t>(a[1]),
+                                                         static_cast<int32_t>(a[2]), a[3]));
+    }
+    case M__kernelrpc_mach_port_deallocate_trap: {
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      return static_cast<uint64_t>(ipc::port_deallocate_in(task, static_cast<uint32_t>(a[1])));
+    }
+    case M__kernelrpc_mach_port_mod_refs_trap: {  // (task, name, right, delta)
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      return static_cast<uint64_t>(ipc::port_mod_refs_in(
+          task, static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<int32_t>(a[3])));
+    }
+    case M__kernelrpc_mach_port_insert_right_trap: {  // (task, name, poly, disposition)
+      int task = target_task(static_cast<uint32_t>(a[0]));
+      if (task < 0) return KERN_INVALID_ARGUMENT;
+      return static_cast<uint64_t>(ipc::port_insert_right_in(
+          task, static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2]), static_cast<uint32_t>(a[3])));
+    }
     case M__kernelrpc_mach_port_move_member_trap:
       return static_cast<uint64_t>(ipc::port_move_member(static_cast<uint32_t>(a[1]), static_cast<uint32_t>(a[2])));
     case M__kernelrpc_mach_port_insert_member_trap:
