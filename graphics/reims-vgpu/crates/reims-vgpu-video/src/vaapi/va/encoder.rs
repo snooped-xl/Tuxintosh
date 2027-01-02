@@ -22,34 +22,35 @@
 //!
 //! An input imported for another device to write frames into
 //! (`VideoEncoder::import_input`) is laid out as the driver lays out its
-//! own input surfaces where those are in Intel's Y tiles, and linear
-//! otherwise (`VideoEncoder::input_layout`). iHD codes a frame from a linear
-//! import differently from the same frame uploaded into a surface of its
-//! own, and as the upload does from a Y-tiled import laid out as its own.
-//! (Measured with a libva program of our own on an Iris Xe of Raptor Lake-P,
-//! iHD 26.3.5: its own inputs are in Y tiles, `I915_FORMAT_MOD_Y_TILED`, in
-//! one object, the luma plane at its first byte, the pitch the coded row's
-//! bytes rounded up to 128, the chroma plane at the pitch times the coded
-//! height rounded up to 32 rows, as at 384 and 86016 for 336x208 NV12. At
-//! 320x192, 336x208, 640x360, 1280x720 and 1920x1080 in H.264 Constrained
-//! Baseline, Main and High and HEVC Main and Main 10, 6 frames from a Y-tiled
-//! import so laid out coded as their upload did, byte for byte, wherever the
-//! upload coded the same bytes twice: everywhere but HEVC Main at 640x360
-//! and 1920x1080, where two uploads differ too. Linear imports, at the row's
-//! bytes rounded up to 64, 128 or 256 and the chroma plane right after the
-//! coded rows, differed from the upload in H.264's P pictures at 640x360 and
-//! smaller, and in every HEVC Main 10 picture, intra ones too; at the
-//! driver's own pitch and offsets, in every H.264 picture at 1280x720 and
-//! smaller; at a pitch not a multiple of 64, even in intra pictures. P010
-//! samples are in the upper 10 bits: in the lower, the pictures came out
-//! near blank.) A 4:2:2 encoder's input is one plane of Y210, laid out as
-//! the driver lays out its own Y210 input surface where that is in Y tiles,
-//! from its first byte, and linear otherwise; no frame of it is uploaded
-//! (`surfaces`). radeonsi's own inputs are in AMD's 64 KiB swizzle, which no
-//! import here declares; a linear import at rows 256 bytes apart codes as
-//! its upload does there (a Radeon 780M, Mesa 26.2.6). Intel's Tile4, which
-//! later Intel GPUs' drivers may give their own, is not measured, and an
-//! input there is linear.
+//! own input surfaces where those are in Intel's Y tiles or Tile4, and
+//! linear otherwise (`VideoEncoder::input_layout`). iHD codes a frame from a
+//! linear import differently from the same frame uploaded into a surface of
+//! its own, and as the upload does from a tiled import laid out as its own.
+//! (Measured with a libva program of our own on an Iris Xe of Raptor Lake-P
+//! and an Arc A750, iHD 26.3.5: its own inputs are in Y tiles,
+//! `I915_FORMAT_MOD_Y_TILED`, on the Iris Xe and in Tile4,
+//! `I915_FORMAT_MOD_4_TILED`, on the Arc A750, in one object, the luma plane
+//! at its first byte, the pitch the coded row's bytes rounded up to 128, the
+//! chroma plane at the pitch times the coded height rounded up to 32 rows,
+//! as at 384 and 86016 for 336x208 NV12. At 320x192, 336x208, 640x360,
+//! 1280x720 and 1920x1080 in H.264 Constrained Baseline, Main and High and
+//! HEVC Main and Main 10, 6 frames from a tiled import so laid out coded as
+//! their upload did, byte for byte, wherever the upload coded the same bytes
+//! twice: everywhere but HEVC Main at 640x360 and 1920x1080, where two
+//! uploads differ too. Linear imports, at the row's bytes rounded up to 64,
+//! 128 or 256 and the chroma plane right after the coded rows, differed
+//! from the upload in H.264's P pictures at 640x360 and smaller, and in
+//! every HEVC Main 10 picture, intra ones too; at the driver's own pitch and
+//! offsets, in every H.264 picture at 1280x720 and smaller; at a pitch not a
+//! multiple of 64, even in intra pictures. P010 samples are in the upper 10
+//! bits: in the lower, the pictures came out near blank.) A 4:2:2 encoder's
+//! input is one plane of Y210, laid out as the driver lays out its own Y210
+//! input surface where that is in Intel's tiles, from its first byte, and
+//! linear otherwise; a frame of it repacked by the GPU or uploaded from host
+//! memory (`surfaces`). radeonsi's own
+//! inputs are in AMD's 64 KiB swizzle, which no import here declares; a
+//! linear import at rows 256 bytes apart codes as its upload does there (a
+//! Radeon 780M, Mesa 26.2.6).
 
 mod accelerator;
 mod caps;
@@ -148,7 +149,7 @@ fn find(display: &Display, profile: encode::Profile) -> Result<Option<EncoderCap
 }
 
 /// The profiles the driver encodes, of the six the encoders write. HEVC Main 4:2:2 10's frames
-/// reach the encoder through an imported input alone (`encode_target`), never uploaded.
+/// reach the encoder through an imported input (`encode_target`) or an upload.
 pub fn encoder_support(display: &Display) -> Vec<EncoderSupport> {
     [
         encode::Profile::H264ConstrainedBaseline,
@@ -465,11 +466,11 @@ impl VideoEncoder {
 
     /// How an input imported for the encoder ([`Self::import_input`]) lays out its planes (module
     /// docs, "Imported inputs"): as the driver lays out its own input surfaces, where it lays them
-    /// out in Intel's Y tiles; linear otherwise, at a pitch of the coded row's bytes rounded up to
-    /// [`TARGET_ALIGNMENT`], the chroma plane right after the luma plane's coded rows. The driver's
-    /// is read from a surface made as the encoder's are, exported and let go. `Err` says why an
-    /// imported input cannot be laid out: the driver tiles its own input surfaces in a layout this
-    /// encoder does not write (for example Intel's Tile4), so frames must be uploaded instead.
+    /// out in Intel's Y tiles or Tile4; linear otherwise, at a pitch of the coded row's bytes
+    /// rounded up to [`TARGET_ALIGNMENT`], the chroma plane right after the luma plane's coded
+    /// rows. The driver's is read from a surface made as the encoder's are, exported and let go.
+    /// `Err` says why an imported input cannot be laid out: the driver tiles its own input
+    /// surfaces in a layout this encoder does not write, so frames must be uploaded instead.
     #[cfg(unix)]
     pub fn input_layout(&self) -> Result<InputLayout, String> {
         let shape = self.input_shape();
@@ -572,13 +573,13 @@ impl InputLayout {
 }
 
 /// The layout the driver gives an input surface of `format` and `shape`'s coded size, made as
-/// the encoder's pool makes its own and exported, where it lays it out in Intel's Y tiles as an
-/// import in them is laid out (`Target::import_as`): both planes in one dma-buf at one pitch, the
-/// luma plane from its first byte, the chroma plane a whole number of rows of tiles after it, at
-/// least the coded height, and the dma-buf's bytes, taken as the layout's length, holding the
-/// chroma plane's rows of tiles. An input of one plane (Y210) is laid out so where its one plane
-/// is in Y tiles from its dma-buf's first byte, the dma-buf holding its coded rows of tiles.
-/// `None` otherwise, and where the driver makes or exports none.
+/// the encoder's pool makes its own and exported, where it lays it out in Intel's Y tiles or Tile4
+/// as an import in them is laid out (`Target::import_as`): both planes in one dma-buf at one
+/// pitch, the luma plane from its first byte, the chroma plane a whole number of rows of tiles
+/// after it, at least the coded height, and the dma-buf's bytes, taken as the layout's length,
+/// holding the chroma plane's rows of tiles. An input of one plane (Y210) is laid out so where its
+/// one plane is in tiles from its dma-buf's first byte, the dma-buf holding its coded rows of
+/// tiles. `None` otherwise, and where the driver makes or exports none.
 #[cfg(unix)]
 fn driver_layout(
     display: &Display,
@@ -602,38 +603,58 @@ fn driver_layout(
     drop(pool);
     let pitch = luma.pitch;
     // Intel's modifier vendor nibble is 1; a tiled modifier other than the Y
-    // tiles that import_as supports (Tile4 and its relatives) would silently
-    // mean a linear import with the wrong layout if treated as "not tiled".
-    let unsupported_intel_tiling =
-        |modifier: u64| (modifier >> 56) == 0x01 && modifier != ffi::I915_FORMAT_MOD_Y_TILED;
+    // tiles or Tile4 that import_as supports would silently mean a linear
+    // import with the wrong layout if treated as "not tiled".
+    let supported = |modifier: u64| {
+        matches!(
+            TargetTiling::of_modifier(modifier),
+            Some(TargetTiling::IntelY | TargetTiling::Intel4)
+        )
+    };
+    let unsupported_intel_tiling = |modifier: u64| (modifier >> 56) == 0x01 && !supported(modifier);
     if unsupported_intel_tiling(luma.modifier)
         || (planes > 1 && unsupported_intel_tiling(chroma.modifier))
     {
         return Err(format!(
             "the encoder's driver lays its input surfaces out with an unsupported Intel tiling \
-             modifier ({:#x}, {:#x})",
-            luma.modifier, chroma.modifier
+             modifier ({:#x}, {:#x}; luma pitch {} at {}, chroma pitch {} at {}, size {})",
+            luma.modifier,
+            chroma.modifier,
+            luma.pitch,
+            luma.offset,
+            chroma.pitch,
+            chroma.offset,
+            luma.object_size
         ));
     }
     if planes == 1 {
+        let Some(tiling @ (TargetTiling::IntelY | TargetTiling::Intel4)) =
+            TargetTiling::of_modifier(luma.modifier)
+        else {
+            return Ok(None);
+        };
         let end = pitch * u64::from(height).next_multiple_of(Y_TILE_ROWS);
-        let tiled = TargetTiling::of_modifier(luma.modifier) == Some(TargetTiling::IntelY)
-            && luma.offset == 0
+        let tiled = luma.offset == 0
             && pitch.is_multiple_of(Y_TILE_WIDTH)
             && pitch >= u64::from(width) * shape.format.bytes_per_pixel()
             && luma.object_size >= end;
         return Ok(tiled.then_some(InputLayout {
-            tiling: TargetTiling::IntelY,
+            tiling,
             pitch,
             chroma_at: end,
             length: luma.object_size,
         }));
     }
+    let Some(tiling @ (TargetTiling::IntelY | TargetTiling::Intel4)) =
+        TargetTiling::of_modifier(luma.modifier)
+    else {
+        return Ok(None);
+    };
     let Some(rows) = chroma.offset.checked_div(pitch) else {
         return Ok(None);
     };
     let chroma_end = chroma.offset + pitch * (rows / 2).next_multiple_of(Y_TILE_ROWS);
-    let tiled = TargetTiling::of_modifier(luma.modifier) == Some(TargetTiling::IntelY)
+    let tiled = TargetTiling::of_modifier(chroma.modifier) == Some(tiling)
         && chroma.modifier == luma.modifier
         && chroma.object == luma.object
         && luma.offset == 0
@@ -644,7 +665,7 @@ fn driver_layout(
         && rows >= u64::from(height)
         && luma.object_size >= chroma_end;
     Ok(tiled.then_some(InputLayout {
-        tiling: TargetTiling::IntelY,
+        tiling,
         pitch,
         chroma_at: chroma.offset,
         length: luma.object_size,
@@ -673,7 +694,8 @@ mod tests {
     use crate::codec::encode::Plane;
     use crate::vaapi::va::gated::GatedRuntime;
 
-    /// The profiles the driver encodes whose frames are uploaded: all but 4:2:2's (`surfaces`).
+    /// The 4:2:0 profiles the driver encodes whose frames the tests upload (4:2:2's own test
+    /// writes a Y210 input).
     fn uploaded_profiles(display: &Display) -> Vec<encode::Profile> {
         (encoder_support(display).into_iter())
             .map(|s| s.profile)
@@ -865,7 +887,8 @@ mod tests {
     /// On the driver, for each profile it encodes from uploads, 6 frames of a moving 330x202 picture (a
     /// margin of columns and rows to the coded size) at a constant QP with no B pictures, written
     /// by the CPU into an input imported over host memory (`import_input`: a memfd made a dma-buf
-    /// by udmabuf, laid out as `input_layout` says: in iHD's Y tiles, linear on radeonsi), its
+    /// by udmabuf, laid out as `input_layout` says: in iHD's Y tiles or Tile4, linear on
+    /// radeonsi), its
     /// margin filled as an upload fills it, code as the same frames uploaded, byte for byte:
     /// two encoders of the same settings code them, one from host bytes, one from the import
     /// (`encode_target`), and every sample of the second is the first's. The one import holds

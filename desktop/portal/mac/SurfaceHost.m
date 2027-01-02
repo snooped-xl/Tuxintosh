@@ -416,6 +416,16 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
         input(_key,"key %d %d",codes[k],mods[k]);
     }
 }
+// Sends a Linux Control chord with the Super keys the host's Command modifier
+// pressed released for its duration, then restores the physical modifiers.
+- (void)sendControl:(NSInteger)code shift:(BOOL)wantShift {
+    BOOL ctrl=mods[59] || mods[62],shift=mods[56] || mods[60];
+    if(!ctrl)input(_key,"key 29 1");
+    if(wantShift && !shift)input(_key,"key 42 1");
+    input(_key,"key %ld 1",(long)code);input(_key,"key %ld 0",(long)code);
+    if(wantShift && !shift)input(_key,"key 42 0");
+    if(!ctrl)input(_key,"key 29 0");
+}
 - (void)editShortcut:(NSInteger)code {
     if(!NSApp.isActive || !_shell.keyWindow || _subsurface || _popup)return;
     // Temporarily release prior Super presses so the Linux client gets Ctrl
@@ -429,18 +439,22 @@ static unsigned modifierBits(NSUInteger flags,unsigned edge,unsigned previous) {
             for(unsigned k=54;k<=55;++k)if(mods[k])input(_key,"key %d 1",codes[k]);
             return;
         }
-        BOOL ctrl=mods[59] || mods[62],shift=mods[56] || mods[60];
-        if(!ctrl)input(_key,"key 29 1");
-        if(terminal && !shift)input(_key,"key 42 1");
-        input(_key,"key %ld 1",(long)code);input(_key,"key %ld 0",(long)code);
-        if(terminal && !shift)input(_key,"key 42 0");
-        if(!ctrl)input(_key,"key 29 0");
+        [self sendControl:code shift:terminal];
     }
+    for(unsigned k=54;k<=55;++k)if(mods[k])input(_key,"key %d 1",codes[k]);
+}
+- (void)commandEdit:(NSInteger)code shift:(BOOL)shift {
+    if(!NSApp.isActive || !_shell.keyWindow || _subsurface || _popup)return;
+    for(unsigned k=54;k<=55;++k)if(mods[k])input(_key,"key %d 0",codes[k]);
+    [self sendControl:code shift:shift || (terminal && code==30)];
     for(unsigned k=54;k<=55;++k)if(mods[k])input(_key,"key %d 1",codes[k]);
 }
 - (void)copy:(id)sender {(void)sender;[self editShortcut:46];}
 - (void)cut:(id)sender {(void)sender;if(!terminal)[self editShortcut:45];}
 - (void)paste:(id)sender {(void)sender;[self editShortcut:47];}
+- (void)undo:(id)sender {(void)sender;if(!terminal)[self commandEdit:44 shift:NO];}
+- (void)redo:(id)sender {(void)sender;if(!terminal)[self commandEdit:44 shift:YES];}
+- (void)selectAll:(id)sender {(void)sender;[self commandEdit:30 shift:NO];}
 - (BOOL)acceptsFirstResponder {return !_subsurface && !_popup;}
 - (NSView *)hitTest:(NSPoint)p {return passThrough ? nil : [super hitTest:p];}
 - (BOOL)acceptsFirstMouse:(NSEvent *)event {(void)event; return YES;}
@@ -1562,9 +1576,17 @@ static BOOL fastSameMetaExtractSeq(NSData *prev, NSData *curr, long long *outSeq
     NSMenu *edit=[[NSMenu alloc] initWithTitle:@"Edit"];
     [main addItemWithTitle:@"Edit" action:NULL keyEquivalent:@""].submenu=edit;
     NSEventModifierFlags flags=NSEventModifierFlagCommand|(terminal?NSEventModifierFlagShift:0);
-    if(!terminal)[edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    if(!terminal){
+        [edit addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+        NSMenuItem *redo=[edit addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"z"];
+        redo.keyEquivalentModifierMask=NSEventModifierFlagCommand|NSEventModifierFlagShift;
+        [edit addItem:NSMenuItem.separatorItem];
+        [edit addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    }
     [edit addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"].keyEquivalentModifierMask=flags;
     [edit addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"].keyEquivalentModifierMask=flags;
+    [edit addItem:NSMenuItem.separatorItem];
+    [edit addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
     NSMenu *win=[[NSMenu alloc] initWithTitle:@"Window"];
     [main addItemWithTitle:@"Window" action:NULL keyEquivalent:@""].submenu=win;
     [win addItemWithTitle:@"Minimize" action:@selector(performMiniaturize:) keyEquivalent:@"m"];

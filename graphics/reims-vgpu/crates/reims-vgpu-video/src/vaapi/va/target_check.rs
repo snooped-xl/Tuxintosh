@@ -106,7 +106,7 @@ impl TargetChecks {
     /// The answers for `display`'s driver: kept in `file` under its key where they are, else
     /// checked now and kept there (module docs); with no file, checked now.
     pub fn of(display: &Display, file: Option<&Path>) -> TargetChecks {
-        let key = key(display);
+        let key = display.cache_key();
         if let Some(kept) = file.and_then(|file| read(file, &key)) {
             return kept;
         }
@@ -188,25 +188,6 @@ fn name_of(codec: TargetCodec, format: TargetFormat) -> &'static str {
         .map_or("?", |(_, _, name)| name)
 }
 
-/// The key the answers are kept under (module docs).
-fn key(display: &Display) -> String {
-    let node = Path::new(display.path());
-    let sysfs = |field: &str| {
-        let name = node.file_name()?.to_str()?;
-        let path = format!("/sys/class/drm/{name}/device/{field}");
-        Some(std::fs::read_to_string(path).ok()?.trim().to_owned())
-    };
-    let pci = ["vendor", "device", "revision"]
-        .map(|field| sysfs(field).unwrap_or_else(|| "?".to_owned()))
-        .join(":");
-    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
-        .map_or_else(|_| "?".to_owned(), |r| r.trim().to_owned());
-    let (major, minor) = display.api_version();
-    // One line: the vendor string's own breaks are spaces here.
-    let vendor = display.vendor().replace(['\n', '\r'], " ");
-    format!("{vendor} | pci {pci} | libva {major}.{minor} | kernel {kernel}")
-}
-
 /// The answers `file` keeps under `key`; `None` where it is missing, unreadable, of another format
 /// or key, or does not answer every kind.
 fn read(file: &Path, key: &str) -> Option<TargetChecks> {
@@ -219,10 +200,8 @@ fn read(file: &Path, key: &str) -> Option<TargetChecks> {
     let mut seen = [false; KINDS.len()];
     for line in lines {
         let (name, answer) = line.split_once(' ')?;
-        let (index, &(codec, format, _)) = KINDS
-            .iter()
-            .enumerate()
-            .find(|(_, (_, _, n))| *n == name)?;
+        let (index, &(codec, format, _)) =
+            KINDS.iter().enumerate().find(|(_, (_, _, n))| *n == name)?;
         if std::mem::replace(&mut seen[index], true) {
             return None;
         }

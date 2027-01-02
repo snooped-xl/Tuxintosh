@@ -35,8 +35,14 @@ struct ThreadHost {
   ucontext_t* in_call;  // +56: the guest's registers while the thread is in a system call, else null
   uint64_t tmp_x15;     // +64: fast-svc scratch for guest x15 (entry.S / trampoline)
   uint64_t tmp_x16;     // +72: fast-svc scratch for guest x16 (entry.S / trampoline)
+#ifdef __x86_64__
+  uint8_t fast_xsave;   // +80: 1 where the fast-svc state is an XSAVE image (AVX)
+  alignas(64) uint64_t fast_q[104];  // +128: saved guest FXSAVE/AVX XSAVE area (832 bytes)
+  alignas(16) ucontext_t fast_uc;    // +960: guest register frame for userspace fast svc
+#else
   alignas(16) uint64_t fast_q[64];  // +80: saved guest q0..q31 (512 bytes)
   alignas(16) ucontext_t fast_uc;   // +592: guest register frame for userspace fast svc
+#endif
   // Mach thread_suspend from another thread of the process (thread_suspend_port): the
   // suspends outstanding, and whether the thread stands still for them, with the guest
   // registers it stands with. Futex words.
@@ -71,8 +77,10 @@ struct ThreadHost {
 #endif
 };
 #ifdef __x86_64__  // Tuxintosh: the offsets arch/x86_64/entry.S uses
-static_assert(__builtin_offsetof(ThreadHost, fast_q) == 80);
-static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 592);
+static_assert(__builtin_offsetof(ThreadHost, fast_xsave) == 80);
+static_assert(__builtin_offsetof(ThreadHost, fast_q) == 128);
+static_assert(__builtin_offsetof(ThreadHost, fast_uc) == 960);
+static_assert(__builtin_offsetof(ThreadHost, fast_uc) - __builtin_offsetof(ThreadHost, fast_q) == 832);
 static_assert(__builtin_offsetof(ucontext_t, uc_mcontext.gregs) == 40);
 static_assert(REG_R8 == 0 && REG_R11 == 3 && REG_R15 == 7 && REG_RDI == 8 && REG_RSI == 9 && REG_RBP == 10 &&
               REG_RBX == 11 && REG_RDX == 12 && REG_RAX == 13 && REG_RCX == 14 && REG_RSP == 15 &&

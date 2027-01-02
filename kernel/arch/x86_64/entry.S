@@ -94,8 +94,9 @@ idroid_guest_cas32_recover:
 // trap::dispatch and all it calls (signal delivery, fork, sigreturn) work on it unchanged.
 // The way out restores every register, the flags and the SSE state from there: a call
 // that changed the whole context (sigreturn, a signal to deliver) returns into it.
-#define TH_FAST_Q   80
-#define TH_FAST_UC  592
+#define TH_FAST_XSAVE 80
+#define TH_FAST_Q   128
+#define TH_FAST_UC  960
 #define G(n)        (TH_FAST_UC + 40 + 8 * (n))   /* uc_mcontext.gregs[n] */
 #define G_R8 0
 #define G_R9 1
@@ -138,13 +139,29 @@ idroid_fast_syscall_entry:
     movq %rcx, G(G_RCX)(%r11)
     movq %rcx, G(G_RIP)(%r11)
     movq %rsp, G(G_RSP)(%r11)
-    fxsave64 TH_FAST_Q(%r11)
-    // The host stack: inside the thread's block, so current_thread() and the alternate
+    cmpb $0, TH_FAST_XSAVE(%r11)
+    je   1f
+    movl $7, %eax                  // x87, SSE and AVX (YMMH) states
+    xorl %edx, %edx
+    xsave64 TH_FAST_Q(%r11)
+    // The Linux signal-frame description of the XSAVE state, so host_ymmh finds the
+    // upper halves if a guest signal is delivered during this call.
+    movl $0x46505853, TH_FAST_Q+464(%r11)  // _fpx_sw_bytes.magic1 = FP_XSTATE_MAGIC1
+    movl $832, TH_FAST_Q+468(%r11)         // extended_size
+    movq TH_FAST_Q+512(%r11), %rax         // xstate_bv header
+    movq %rax, TH_FAST_Q+472(%r11)         // _fpx_sw_bytes.xfeatures
+    movl $832, TH_FAST_Q+480(%r11)         // xstate_size
+    jmp  2f
+1:  fxsave64 TH_FAST_Q(%r11)
+2:  // The host stack: inside the thread's block, so current_thread() and the alternate
     // signal stack both know it. Nothing was written under the guest's stack pointer.
     leaq TUXINTOSH_X86_HOST_STACK_SIZE - 32(%r11), %rsp
     pushfq
-    popq G(G_EFL)(%r11)
-    cld
+    popq %rax
+    movq %rax, G(G_EFL)(%r11)
+    andq $~0x40500, %rax           // host code: no guest TF (100), DF (400) or AC (40000)
+    pushq %rax
+    popfq
     xorl %ebp, %ebp
     movq %r11, %rdi
     leaq TH_FAST_UC(%r11), %rsi
@@ -153,8 +170,14 @@ idroid_fast_syscall_entry:
     // Back (also in a forked child, and in a workqueue thread that starts over).
     movq %rsp, %r11
     andq $~(TUXINTOSH_X86_HOST_STACK_SIZE - 1), %r11
-    fxrstor64 TH_FAST_Q(%r11)
-    movq G(G_RIP)(%r11), %rax
+    cmpb $0, TH_FAST_XSAVE(%r11)
+    je   3f
+    movl $7, %eax
+    xorl %edx, %edx
+    xrstor64 TH_FAST_Q(%r11)
+    jmp  4f
+3:  fxrstor64 TH_FAST_Q(%r11)
+4:  movq G(G_RIP)(%r11), %rax
     movq %rax, %fs:tuxintosh_fast_pc@tpoff
     pushq G(G_EFL)(%r11)
     popfq

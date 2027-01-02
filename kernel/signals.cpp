@@ -46,6 +46,7 @@
 #include "vm.h"
 
 #ifdef __x86_64__
+#include <cpuid.h>
 #include "regs.h"
 #include "start.h"
 #endif
@@ -288,7 +289,7 @@ struct DarwinMContext64 {
 static_assert(sizeof(DarwinMContext64) == 712);
 // The flags a guest may set through a signal frame: the arithmetic flags and DF.
 constexpr uint64_t kUserFlags = 0xCD5;
-constexpr uint64_t kFlagDF = 0x400, kFlagTF = 0x100;
+constexpr uint64_t kFlagDF = 0x400, kFlagTF = 0x100, kFlagAC = 0x40000;
 
 void thread_state_from_host(DarwinThreadState64* ss, ucontext_t* uc) {
   auto* g = uc->uc_mcontext.gregs;
@@ -640,7 +641,7 @@ bool deliver_guest_signal_frame(ThreadHost* th, ucontext_t* uc, int dsig, const 
     g[REG_R9] = 0;
     g[REG_RSP] = static_cast<greg_t>(frame_sp - 8);
     g[REG_RIP] = static_cast<greg_t>(act.tramp);
-    g[REG_EFL] &= ~static_cast<greg_t>(kFlagDF | kFlagTF);
+    g[REG_EFL] &= ~static_cast<greg_t>(kFlagDF | kFlagTF | kFlagAC);
   }
   return true;
 #else
@@ -1220,6 +1221,20 @@ void threads_retired_reset() {
 #endif
 }
 
+#ifdef __x86_64__
+// Whether the fast system call entry can save the guest's YMM upper halves with XSAVE: the
+// host CPU and kernel enable OSXSAVE and AVX (XCR0 bits 1 and 2), on which the guest's AVX
+// capability is based too (arch/x86_64/commpage.cpp).
+static bool host_xsave_avx() {
+  uint32_t a = 0, b = 0, c = 0, d = 0;
+  if (!__get_cpuid(1, &a, &b, &c, &d)) return false;
+  if ((c & ((1u << 27) | (1u << 28))) != ((1u << 27) | (1u << 28))) return false;
+  uint32_t xlo = 0, xhi = 0;
+  asm volatile("xgetbv" : "=a"(xlo), "=d"(xhi) : "c"(0));
+  return (xlo & 6) == 6;
+}
+#endif
+
 ThreadHost* thread_prepare() {
   // Aligned to its size so the handler finds the block from sp.
   constexpr uint64_t kSize = ThreadHost::kStackSize;
@@ -1234,11 +1249,13 @@ ThreadHost* thread_prepare() {
     if (end > base + kSize) munmap(reinterpret_cast<void*>(base + kSize), end - base - kSize);
   }
   auto* th = reinterpret_cast<ThreadHost*>(base);
-  memset(th, 0, offsetof(ThreadHost, fast_q));
 #ifdef __x86_64__
+  memset(th, 0, offsetof(ThreadHost, fast_uc));
+  th->fast_xsave = host_xsave_avx() ? 1 : 0;
   th->trim_exec_stack = 0;
   th->magic = ThreadHost::kMagic;  // Tuxintosh: no host register to keep (arch/x86_64/entry.S)
 #else
+  memset(th, 0, offsetof(ThreadHost, fast_q));
   th->fast_uc.uc_mcontext.fault_address = 0;
   th->magic = ThreadHost::kMagic;
   uint64_t x18;
@@ -2257,7 +2274,12 @@ bool guest_sigreturn(ThreadHost* th, ucontext_t* uc, uint64_t uctx_addr, int inf
     for (int i = 0; i < 16; ++i) g[kReg[i]] = static_cast<greg_t>(v[i]);
     g[REG_RIP] = static_cast<greg_t>(dmc.ss.rip);
     g[REG_EFL] = static_cast<greg_t>((static_cast<uint64_t>(g[REG_EFL]) & ~kUserFlags) | (dmc.ss.rflags & kUserFlags));
-    if (uc->uc_mcontext.fpregs) memcpy(uc->uc_mcontext.fpregs, dmc.fs.fxsave, sizeof dmc.fs.fxsave);
+    if (uc->uc_mcontext.fpregs) {
+      // Keep the host Linux signal frame's _fpx_sw_bytes (464..511), which describe its XSAVE
+      // state: the guest's FXSAVE image holds the fast entry's description of a smaller area,
+      // and overwriting the host's would drop the YMM upper halves on rt_sigreturn.
+      memcpy(uc->uc_mcontext.fpregs, dmc.fs.fxsave, 464);
+    }
     // The upper halves of the ymm registers, where the context is still in the frame the
     // kernel made for it (DarwinSigFrame.ymmh).
     const uint64_t mark_at = duc.uc_mcontext + sizeof(DarwinMContext64);

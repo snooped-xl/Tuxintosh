@@ -124,7 +124,7 @@
 //!   the VA crate's encoder uploads. HEVC Main 4:2:2 10, an `x422` or `xf22` source, is listed
 //!   where the driver encodes it and the runtime device's GPU repacks a frame
 //!   (`repacked_profiles`): each frame is repacked into the encoder's input of one Y210 plane
-//!   (`fill`'s `videoEncodeFillY210`), and none is uploaded, so a frame the repack declines fails.
+//!   (`fill`'s `videoEncodeFillY210`), else uploaded by the CPU (`surfaces`).
 //! - **The layout** ([`layout`]) is granularity [2, 2], so that each plane holds the crop's
 //!   even rows and columns, and the alignment the import check found for the codec's formats;
 //!   all zero where it found none.
@@ -267,11 +267,16 @@ pub(crate) enum DisplayAt<'a> {
 }
 
 impl DisplayAt<'_> {
-    /// A display opened there, its work on `runtime`.
-    fn open(&self, runtime: Arc<dyn Runtime>) -> Result<Display, reims_vgpu_video::vaapi::Error> {
+    /// A display opened there, its work on `runtime`; on Unix the import check's answers kept
+    /// in `import_cache` where given.
+    fn open(
+        &self,
+        runtime: Arc<dyn Runtime>,
+        _import_cache: Option<&Path>,
+    ) -> Result<Display, reims_vgpu_video::vaapi::Error> {
         match self {
             #[cfg(unix)]
-            DisplayAt::Node(node) => Display::open(node, runtime),
+            DisplayAt::Node(node) => Display::open_with_import_check(node, runtime, _import_cache),
             #[cfg(windows)]
             DisplayAt::Adapter(luid, _) => Display::open_adapter(Some(*luid), runtime),
         }
@@ -447,7 +452,10 @@ impl<P: Platform> VaapiVideo<P> {
         rules: PlatformRules,
     ) -> Result<Self, String> {
         let started = runtime.now();
-        let display = at.open(Arc::clone(&runtime)).map_err(|e| e.to_string())?;
+        let import_cache = checks.map(|checks| checks.with_file_name("va-imports"));
+        let display = at
+            .open(Arc::clone(&runtime), import_cache.as_deref())
+            .map_err(|e| e.to_string())?;
         let capabilities = display.capabilities().map_err(|e| e.to_string())?;
         let encoders: Arc<[EncoderSupport]> = if rules.encodes {
             encoder_support(&display).into()

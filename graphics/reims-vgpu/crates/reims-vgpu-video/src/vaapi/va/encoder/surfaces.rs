@@ -1,9 +1,9 @@
 //! The encoder's surfaces: a fixed pool of NV12, P010 or Y210 surfaces of
-//! the coded size, lent one at a time, and the upload of a 4:2:0 frame from
-//! host memory into one, with the coded size's margin filled by repeating
-//! the last column and row. A 4:2:2 frame is not uploaded: its Y210 input
-//! is one plane, and its samples reach it repacked by another device
-//! alone (`VideoEncoder::encode_target`), never by the CPU.
+//! the coded size, lent one at a time, and the upload of a frame from host
+//! memory into one, with the coded size's margin filled by repeating the
+//! last column and row. A 4:2:2 frame is repacked into its Y210 input's one
+//! plane from its P210 planes, as the GPU's repack writes it
+//! (`VideoEncoder::encode_target`, `graphics/vaapi/fill.rs`).
 
 use std::sync::Arc;
 
@@ -205,13 +205,6 @@ impl Uploader {
     /// `vaDeriveImage` where the driver maps the surface, else
     /// `vaPutImage`.
     pub(crate) fn upload(&mut self, frame: &InputFrame<'_>, surface: &Lent) -> Result<(), Error> {
-        if self.format == InputFormat::P210 {
-            return Err(Error::Unsupported(
-                "a 4:2:2 frame from host memory: its Y210 input is written by another device \
-                 alone"
-                    .into(),
-            ));
-        }
         self.check_planes(frame)?;
         match self.method {
             Some(UploadMethod::Derive) => self.upload_derived(frame, surface),
@@ -246,10 +239,10 @@ impl Uploader {
                 let (_, fourcc) = va_format(self.format);
                 let format = ffi::VAImageFormat {
                     fourcc,
-                    bits_per_pixel: if self.format == InputFormat::P010 {
-                        24
-                    } else {
-                        12
+                    bits_per_pixel: match self.format {
+                        InputFormat::Nv12 => 12,
+                        InputFormat::P010 => 24,
+                        InputFormat::P210 => 32,
                     },
                     ..ffi::VAImageFormat::default()
                 };
@@ -270,7 +263,12 @@ impl Uploader {
     fn fill(&self, image: &mut Image, frame: &InputFrame<'_>) -> Result<(), Error> {
         let (_, fourcc) = va_format(self.format);
         let raw = *image.raw();
-        if raw.format.fourcc != fourcc || raw.num_planes < 2 {
+        let planes = if self.format == InputFormat::P210 {
+            1
+        } else {
+            2
+        };
+        if raw.format.fourcc != fourcc || raw.num_planes < planes {
             return Err(Error::Unsupported(format!(
                 "uploading into an image of {}",
                 super::super::caps::Fourcc(raw.format.fourcc)
@@ -282,7 +280,59 @@ impl Uploader {
             ));
         }
         let mut mapping = image.map()?;
-        self.copy_planes(&raw, mapping.bytes_mut(), frame)
+        if self.format == InputFormat::P210 {
+            self.copy_y210(&raw, mapping.bytes_mut(), frame)
+        } else {
+            self.copy_planes(&raw, mapping.bytes_mut(), frame)
+        }
+    }
+
+    /// Repacks a P210 frame into a Y210 image: each coded pixel's luma sample and its pair's Cb
+    /// (an even pixel) or Cr (an odd one), the margin repeating the last pixel's luma and the last
+    /// pair as the GPU's repack does.
+    fn copy_y210(
+        &self,
+        image: &ffi::VAImage,
+        bytes: &mut [u8],
+        frame: &InputFrame<'_>,
+    ) -> Result<(), Error> {
+        let to = |v: u32| usize::try_from(v).unwrap_or(0);
+        let (width, height) = (to(self.width), to(self.height));
+        let (coded_width, coded_height) = (to(self.coded_width), to(self.coded_height));
+        if width < 2 || !width.is_multiple_of(2) {
+            return Err(Error::Unsupported(format!(
+                "uploading a {width}-wide 4:2:2 frame"
+            )));
+        }
+        let row = width
+            .checked_mul(2)
+            .ok_or_else(|| Error::Unsupported("a 4:2:2 row past its size".into()))?;
+        let pitch = to(image.pitches[0]);
+        let offset = to(image.offsets[0]);
+        let [luma, chroma] = frame.planes;
+        for y in 0..coded_height {
+            let from = y.min(height.saturating_sub(1));
+            let luma_row = from
+                .checked_mul(luma.bytes_per_row)
+                .and_then(|start| luma.data.get(start..start.checked_add(row)?))
+                .ok_or(Error::PlaneTooSmall("luma"))?;
+            let chroma_row = from
+                .checked_mul(chroma.bytes_per_row)
+                .and_then(|start| chroma.data.get(start..start.checked_add(row)?))
+                .ok_or(Error::PlaneTooSmall("chroma"))?;
+            let dst = y
+                .checked_mul(pitch)
+                .and_then(|start| start.checked_add(offset))
+                .and_then(|at| bytes.get_mut(at..at.checked_add(coded_width.checked_mul(4)?)?))
+                .ok_or_else(|| Error::Unsupported("an image smaller than its pitches".into()))?;
+            for x in 0..coded_width {
+                let lx = x.min(width - 1);
+                let cx = if x < width { x } else { width - 2 + (x & 1) };
+                dst[x * 4..x * 4 + 2].copy_from_slice(&luma_row[lx * 2..lx * 2 + 2]);
+                dst[x * 4 + 2..x * 4 + 4].copy_from_slice(&chroma_row[cx * 2..cx * 2 + 2]);
+            }
+        }
+        Ok(())
     }
 
     fn copy_planes(
