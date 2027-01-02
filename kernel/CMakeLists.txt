@@ -9,7 +9,7 @@ project(tuxintosh_kernel LANGUAGES C CXX ASM)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 add_compile_options(-Wall -Wextra -Wno-unused-parameter -fno-stack-protector
-                    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O3 -march=znver4)
+                    -U_FORTIFY_SOURCE -D_FORTIFY_SOURCE=0 -O3 -march=native)
 
 # The entry point that frees the guest's high address range before the C library starts.
 # Every program that maps guest memory links it.
