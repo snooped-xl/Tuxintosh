@@ -101,6 +101,7 @@ constexpr uint32_t kRecordMagic = 0x56444749;
 // Set before the first fork, and so the same in every process.
 bool g_present = false;
 bool g_native_h264 = false;
+bool g_native_video = false;
 bool g_native_opengl = false;
 bool g_glass = false;  // Tuxintosh: requested Intel display pipe.
 // The programs that find no accelerator (--gpu-not), set before the first fork.
@@ -679,6 +680,7 @@ bool use_record(const char* host_path) {
 bool use_host(const char* socket_path) {
   g_native_opengl = false;
   g_native_h264 = false;
+  g_native_video = false;
   g_host = socket_path;
   if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
@@ -719,10 +721,12 @@ bool use_host(const char* socket_path) {
                           !kept_from("VTDecoderXPCService");
     const bool caps = eligible && tuxintosh::h264::supports(
         g_info.data(), g_info.size(), g_record.device_info_size, g_record.video_caps_size);
-    g_native_h264 = caps && tuxintosh::h264::prepared(path::root());
+    const bool prepared = eligible && tuxintosh::h264::prepared(path::root());
+    g_native_video = prepared;
+    g_native_h264 = caps && prepared;
     logf("ikernel: native H.264 registration: %s",
          !eligible ? "guest or service excluded" : !caps ? "compatible host caps unavailable" :
-         !g_native_h264 ? "driver or preferences unavailable" : "enabled");
+         !prepared ? "driver or preferences unavailable" : "enabled");
   }
   return ok;
 }
@@ -730,6 +734,7 @@ bool use_host(const char* socket_path) {
 bool present() { return g_present; }
 bool native_opengl() { return g_native_opengl && g_present && !g_host.empty(); }
 bool native_h264() { return g_native_h264 && g_present && !g_host.empty(); }
+bool native_video_driver() { return g_native_video && g_present && !g_host.empty(); }
 // Tuxintosh: allow the display pipe only when the Vulkan host is online.
 void enable_glass() { g_glass = g_present && !g_host.empty(); }
 bool glass() { return g_glass; }

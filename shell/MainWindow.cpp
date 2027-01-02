@@ -21,8 +21,12 @@
 #include <QLabel>
 #include <QListWidget>
 #include <QMap>
+#include <QMutex>
+#include <QMutexLocker>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QStatusBar>
+#include <QThreadPool>
 #include <QTimer>
 #include <QToolBar>
 
@@ -482,17 +486,27 @@ void MainWindow::copyToDesktop(const QStringList& paths) {
     return;
   }
   log(tr("shell: copying %n file(s) to the Desktop of the system", nullptr, static_cast<int>(paths.size())));
-  std::thread([this, paths, desktop] {
+  QPointer<MainWindow> guard(this);
+  QThreadPool::globalInstance()->start([guard, paths, desktop] {
+    static QMutex copyMutex;
     int failed = 0;
-    for (const QString& path : paths) {
-      const QString name = freeName(desktop, QFileInfo(path).fileName());
-      failed += copyTree(path, desktop + QLatin1Char('/') + name);
+    {
+      // Reserve destination names under one lock so concurrent drops do not
+      // choose the same freeName() target while another copy is still running.
+      QMutexLocker locker(&copyMutex);
+      for (const QString& path : paths) {
+        const QString name = freeName(desktop, QFileInfo(path).fileName());
+        failed += copyTree(path, desktop + QLatin1Char('/') + name);
+      }
     }
-    QMetaObject::invokeMethod(this, [this, failed] {
-      log(failed ? tr("shell: the copy is done, %n file(s) could not be copied", nullptr, failed)
-                 : tr("shell: the copy is done"));
+    // Deliver through the application object; if the window was destroyed
+    // while copying, the QPointer is already cleared on the GUI thread.
+    QMetaObject::invokeMethod(qApp, [guard, failed] {
+      if (!guard) return;
+      guard->log(failed ? tr("shell: the copy is done, %n file(s) could not be copied", nullptr, failed)
+                        : tr("shell: the copy is done"));
     }, Qt::QueuedConnection);
-  }).detach();
+  });
 }
 
 void MainWindow::configure() {

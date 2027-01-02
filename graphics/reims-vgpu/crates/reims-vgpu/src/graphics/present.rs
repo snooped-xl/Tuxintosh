@@ -292,9 +292,37 @@ impl<P: Platform> PresentQueue<P> {
     /// let the regular surface lock wait instead of speculatively using the texture.
     #[cfg(target_os = "linux")]
     pub(super) fn panel_ready(&self, writers: &[RgfxSurfaceWriter]) -> bool {
+        if writers.is_empty() {
+            return true;
+        }
+        // A queue the host no longer holds, or a seqno past what its ring has
+        // published, names no pending write: ignore it like presents do, just
+        // without warning on every panel frame.
+        let posters: Vec<Option<CompletionPoster>> = {
+            let state = self.state.lock();
+            writers
+                .iter()
+                .map(|w| state.queues.get(&w.queue_obj_id).cloned())
+                .collect()
+        };
+        let named: Vec<RgfxSurfaceWriter> = writers
+            .iter()
+            .zip(posters)
+            .filter_map(|(&w, poster)| {
+                let poster = poster?;
+                let published = poster.published_seqno();
+                published
+                    .is_none_or(|published| w.seqno <= published)
+                    .then_some(w)
+            })
+            .collect();
+        if named.is_empty() {
+            return true;
+        }
         let state = self.state.lock();
-        writers.iter().all(|w| {
-            state.finished.get(&w.queue_obj_id).is_some_and(|&done| done >= w.seqno)
+        named.iter().all(|w| {
+            !state.queues.contains_key(&w.queue_obj_id)
+                || written(&state.finished, &state.submitted, &state.apart, w)
         })
     }
 

@@ -192,11 +192,11 @@ static void poll_host_launch(void* timer, void* context) {
   static const char req_path[] = "/Users/darwin/Library/Caches/Apfelkern/host-launch";
   int fd = open(req_path, 0 | 0x4 | 0x100 | 0x1000000);
   if (fd < 0) return;
-  char buf[320];
+  char buf[1024];
   long n = read(fd, buf, sizeof buf - 1);
   close(fd);
   if (unlink(req_path) != 0) return;
-  if (n <= 0) return;
+  if (n <= 0 || n >= (long)sizeof buf) return;
   while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == '\r' || buf[n - 1] == ' ')) --n;
   buf[n] = '\0';
 

@@ -23,10 +23,13 @@
 #include <ifaddrs.h>
 #include <netinet/in.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
 
 namespace tuxintosh {
 namespace {
@@ -125,10 +128,12 @@ necp::Servers necp::host_servers() {
 }
 
 void write_host_network(const char* root) {
-  char file[4096], part[4096 + 8];
+  char file[4096], part[4096 + 16];
   // Not in /var/run: macOS empties that folder when it boots.
   snprintf(file, sizeof file, "%s/Library/Application Support/Apfelkern/host-network", root);
-  snprintf(part, sizeof part, "%s.part", file);
+  // A guest-writable fixed .part path could be a symlink to a host file. Use an
+  // exclusive temporary in the same directory, then rename atomically.
+  snprintf(part, sizeof part, "%s.tmp-XXXXXX", file);
   const uint32_t addr = source_address();
   uint32_t mask = 0;
   char interface[64] = "";
@@ -138,8 +143,11 @@ void write_host_network(const char* root) {
   }
   uint32_t servers[4];
   int count = name_servers("/etc/resolv.conf", servers, 4);
-  FILE* f = fopen(part, "w");
-  if (!f) return;
+  int fd = mkstemp(part);
+  if (fd < 0) return;
+  (void)fchmod(fd, 0644);
+  FILE* f = fdopen(fd, "w");
+  if (!f) { close(fd); unlink(part); return; }
   line(f, "address", addr);
   line(f, "mask", mask);
   if (const uint32_t gateway = default_gateway(interface)) line(f, "router", gateway);

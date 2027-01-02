@@ -122,6 +122,14 @@ XWAYLAND0 connected primary 1536x864+0+0
         self.assertEqual(launcher.preferred_gpu_vendor("amdgpu", {"amd", "nvidia"}, ac_power=True), "nvidia")
         self.assertEqual(launcher.preferred_gpu_vendor("amdgpu", {"amd", "nvidia"}, ac_power=False), "amd")
         self.assertEqual(launcher.preferred_gpu_vendor("nvidia", {"amd", "nvidia"}, ac_power=False), "nvidia")
+        self.assertEqual(launcher.select_vulkan_icd("intel")[0], launcher.INTEL_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("anv")[0], launcher.INTEL_ICD)
+        with patch.object(launcher.Path, "is_file", lambda p: p.name == "intel_icd.json"):
+            self.assertEqual(launcher.select_vulkan_icd("auto", drm_drv="i915", ac_power=False)[0],
+                             launcher.INTEL_ICD)
+            self.assertEqual(launcher.select_vulkan_icd("igpu", drm_drv="i915")[0],
+                             launcher.INTEL_ICD)
+        self.assertEqual(launcher.select_vulkan_icd("igpu", drm_drv="amdgpu")[0], launcher.AMD_ICD)
 
     def test_nvidia_powermizer_handles_missing_or_failing_binary(self):
         with patch.object(launcher.Path, "is_file", return_value=False):

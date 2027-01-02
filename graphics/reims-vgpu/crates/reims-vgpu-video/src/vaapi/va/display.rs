@@ -7,7 +7,6 @@ use std::fs::File;
 use std::fs::OpenOptions;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
-#[cfg(unix)]
 use std::path::Path;
 #[cfg(windows)]
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -265,6 +264,18 @@ impl Display {
     /// call of the display's (`super::calls`, "The process's exit").
     #[cfg(unix)]
     pub fn open(path: impl AsRef<Path>, runtime: Arc<dyn Runtime>) -> Result<Self, Error> {
+        Self::open_with_import_check(path, runtime, None)
+    }
+
+    /// [`Self::open`], keeping the import check's answers in `import_check` when given, keyed by
+    /// the driver, GPU, libva and kernel (`Display::cache_key`), so a later display on the same
+    /// host takes the answers without running the trials again.
+    #[cfg(unix)]
+    pub fn open_with_import_check(
+        path: impl AsRef<Path>,
+        runtime: Arc<dyn Runtime>,
+        import_check: Option<&Path>,
+    ) -> Result<Self, Error> {
         let path = path.as_ref();
         // The open's own calls of libva, `vaInitialize` and a failed one's `vaTerminate` among
         // them, are one step of the host's exit gate, as each call the display's `Calls` makes is
@@ -292,6 +303,7 @@ impl Display {
             None,
             runtime,
             step,
+            import_check,
         )
     }
 
@@ -325,7 +337,7 @@ impl Display {
             Some(luid) => format!("the DXGI adapter of LUID {:#x}", u64::from_le_bytes(luid)),
             None => "the DXGI adapter the driver picks".to_owned(),
         };
-        let display = Self::initialise(raw, name, None, luid, runtime, step)?;
+        let display = Self::initialise(raw, name, None, luid, runtime, step, None)?;
         super::surface::takes_resources(&display)?;
         Ok(display)
     }
@@ -349,9 +361,12 @@ impl Display {
         adapter: Option<[u8; 8]>,
         runtime: Arc<dyn Runtime>,
         step: ExitStep,
+        import_check: Option<&Path>,
     ) -> Result<Self, Error> {
         #[cfg(unix)]
         let _ = adapter;
+        #[cfg(windows)]
+        let _ = import_check;
         // SAFETY: `raw` is a display; a null callback disables the
         // messages (va.h, vaSetInfoCallback).
         unsafe { ffi::vaSetInfoCallback(raw, None, core::ptr::null_mut()) };
@@ -398,7 +413,7 @@ impl Display {
             }),
         };
         display.prime();
-        let writes = super::import_check::learn(&display);
+        let writes = super::import_check::learn(&display, import_check);
         let _ = display.inner.import_writes.set(writes);
         Ok(display)
     }
@@ -452,6 +467,26 @@ impl Display {
     /// The VA-API version libva reports, major and minor.
     pub fn api_version(&self) -> (i32, i32) {
         self.inner.version
+    }
+
+    /// The key a driver check's answers are kept under: the driver's vendor string, the render
+    /// node's PCI IDs, libva's version and the kernel's release, one line.
+    pub(crate) fn cache_key(&self) -> String {
+        let node = Path::new(self.path());
+        let sysfs = |field: &str| {
+            let name = node.file_name()?.to_str()?;
+            let path = format!("/sys/class/drm/{name}/device/{field}");
+            Some(std::fs::read_to_string(path).ok()?.trim().to_owned())
+        };
+        let pci = ["vendor", "device", "revision"]
+            .map(|field| sysfs(field).unwrap_or_else(|| "?".to_owned()))
+            .join(":");
+        let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+            .map_or_else(|_| "?".to_owned(), |r| r.trim().to_owned());
+        let (major, minor) = self.api_version();
+        // One line: the vendor string's own breaks are spaces here.
+        let vendor = self.vendor().replace(['\n', '\r'], " ");
+        format!("{vendor} | pci {pci} | libva {major}.{minor} | kernel {kernel}")
     }
 
     /// The render node the display is on.

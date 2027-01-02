@@ -1743,7 +1743,7 @@ fn hevc_main_422_10_is_listed_where_the_gpu_repacks_its_frames() {
         |listed: Arc<[EncoderSupport]>| -> Vec<_> { listed.iter().map(|s| s.profile).collect() };
     let copies: &dyn GpuCopies<FakePlatform> = &fills;
     assert_eq!(
-        profiles(repacked_profiles(Arc::clone(&encoders), Some(copies), &at)),
+        profiles(repacked_profiles(Arc::clone(&encoders), Some(copies), &at, Ok(()))),
         [
             EncodeProfile::HevcMain,
             EncodeProfile::HevcMain42210,
@@ -1751,7 +1751,12 @@ fn hevc_main_422_10_is_listed_where_the_gpu_repacks_its_frames() {
         ]
     );
     assert_eq!(
-        profiles(repacked_profiles::<FakePlatform>(encoders, None, &at)),
+        profiles(repacked_profiles(Arc::clone(&encoders), Some(copies), &at,
+                                   Err("unsupported Intel tiling modifier".into()))),
+        [EncodeProfile::HevcMain, EncodeProfile::HevcMain10]
+    );
+    assert_eq!(
+        profiles(repacked_profiles::<FakePlatform>(encoders, None, &at, Ok(()))),
         [EncodeProfile::HevcMain, EncodeProfile::HevcMain10]
     );
 }

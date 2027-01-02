@@ -495,6 +495,16 @@ Stream* stream_of(int fd) {
 
 }  // namespace
 
+void fd_closed(int fd) {
+  std::lock_guard<std::mutex> hold(g_lock);
+  for (Stream& s : g_streams) {
+    if (s.read_fd != fd) continue;
+    if (s.write_fd >= 0) close(s.write_fd);
+    s = {};
+    return;
+  }
+}
+
 int clone_stream() {
   std::lock_guard<std::mutex> hold(g_lock);
   Stream* free_one = nullptr;

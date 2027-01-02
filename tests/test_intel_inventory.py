@@ -55,6 +55,55 @@ class IntelGPUInventory(unittest.TestCase):
         capacity.write_text(str(8192 << 20))
         self.assertEqual(video_device(self.env, self.drm), (NAME, 8192))
 
+    def test_intel_local_memory_attributes_and_invalid_fallthrough(self):
+        device = self.drm / 'renderD128/device'
+        for name in ('lmem_total_bytes', 'vram_total_bytes'):
+            path = device / name
+            path.write_text(str(8192 << 20))
+            self.assertEqual(video_device(self.env, self.drm), (NAME, 8192))
+            path.write_text('0\n')
+            # An invalid total falls through to the next valid source.
+            self.assertEqual(video_device(self.env, self.drm), (NAME, 8192))
+            path.unlink()
+
+    def test_intel_ignores_mmio_bar_when_bar2_is_invalid(self):
+        capacity = self.drm / 'renderD128/device/resource'
+        capacity.write_text(
+            '0x00000000fb000000 0x00000000fbffffff 0x0000000000140204\n'
+            '0x0000000000000000 0x0000000000000000 0x0000000000000000\n'
+            '0x0000000000000000 0x0000000000000000 0x0000000000000000\n')
+        self.assertIsNone(video_device(self.env, self.drm))
+
+    def test_intel_resource2_fallback(self):
+        device = self.drm / 'renderD128/device'
+        (device / 'resource').unlink()
+        with open(device / 'resource2', 'wb') as f:
+            f.truncate(8192 << 20)
+        self.assertEqual(video_device(self.env, self.drm), (NAME, 8192))
+
+    def test_intel_rejects_small_bar2_aperture(self):
+        device = self.drm / 'renderD128/device'
+        device.joinpath('resource').write_text(
+            '0x00000000fb000000 0x00000000fbffffff 0x0000000000140204\n'
+            '0x0000000000000000 0x0000000000000000 0x0000000000000000\n'
+            '0x0000000000000000 0x000000000fffffff 0x000000000014220c\n')
+        self.assertIsNone(video_device(self.env, self.drm))
+        device.joinpath('resource').unlink()
+        with open(device / 'resource2', 'wb') as f:
+            f.truncate(256 << 20)
+        self.assertIsNone(video_device(self.env, self.drm))
+
+    def test_inventory_probe_clears_inherited_selection_overrides(self):
+        env = dict(self.env, DRI_PRIME='pci-0000_02_00_0',
+                   MESA_VK_DEVICE_SELECT='1002:73ff', VK_LOADER_DEVICE_SELECT='1002:73ff',
+                   VK_LOADER_DRIVERS_SELECT='nvidia_icd.json', LIBGL_ALWAYS_SOFTWARE='1')
+        self.assertEqual(video_device(env, self.drm), (NAME, 8192))
+        probe = self.probe.call_args.kwargs['env']
+        self.assertEqual(probe['VK_DRIVER_FILES'], env['TUX_GPU_ICD'])
+        for key in ('DRI_PRIME', 'MESA_VK_DEVICE_SELECT', 'VK_LOADER_DEVICE_SELECT',
+                    'VK_LOADER_DRIVERS_SELECT', 'LIBGL_ALWAYS_SOFTWARE'):
+            self.assertNotIn(key, probe)
+
     def test_multiple_cards_require_unambiguous_pair(self):
         self.add_card('renderD129')
         self.assertIsNone(video_device(self.env, self.drm))

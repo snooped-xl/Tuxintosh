@@ -1034,7 +1034,9 @@ int main(int argc, char** argv) {
   for (; waited < 30 && !finder_to_front(); ++waited) sleep(1);
   // Start the AppKit status/focus helper AFTER Finder is running so
   // NSRunningApplication can immediately activate Finder in LaunchServices.
-  if (live_network == kLiveHost) start_session_child(argv[0], "--network-menu");
+  // It shows an unavailable state and polls network status, and also owns
+  // host-launch requests, so start it even if host links appear later.
+  start_session_child(argv[0], "--network-menu");
   // Tuxintosh: let the ordinary Spotlight agent register after Finder.
   // A subsequent open event can then bring its search panel forward.
   kickstart(uid, "com.apple.Spotlight");
@@ -1044,7 +1046,8 @@ int main(int argc, char** argv) {
   int ui = open("/System/Library/CoreServices/SystemUIServer.app/Contents/MacOS/SystemUIServer", 0);
   int protected_ui = ui >= 0 && protected_intel_text(ui);
   if (ui >= 0) close(ui);
-  if (protected_ui) dprintf(2, "tuxintosh-session: skipping protected SystemUIServer at login\n");
+  if (ui < 0) dprintf(2, "tuxintosh-session: skipping SystemUIServer: executable not found\n");
+  else if (protected_ui) dprintf(2, "tuxintosh-session: skipping protected SystemUIServer at login\n");
   else kickstart(uid, "com.apple.SystemUIServer.agent");
   // Tuxintosh: make the Linux application bundles visible to LaunchServices and Spotlight.
   start_linux_apps();

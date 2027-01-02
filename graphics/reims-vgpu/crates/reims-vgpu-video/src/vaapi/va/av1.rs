@@ -10,7 +10,7 @@
 use std::sync::Arc;
 
 use super::buffer::{Buffer, render_decode};
-use super::caps::{Context, Entrypoint, Profile};
+use super::caps::{Context, Entrypoint, Fourcc, Profile, least};
 use super::display::{Display, Error};
 use super::ffi::{self, BitField, av1 as va};
 use super::frame::Frame;
@@ -210,11 +210,14 @@ fn select_profile(display: &Display, sequence: &SequenceHeader) -> Result<(), Er
         )));
     }
     let (width, height) = (sequence.max_frame_width, sequence.max_frame_height);
-    if limits[1].is_some_and(|max| width > max) || limits[2].is_some_and(|max| height > max) {
+    let surfaces = display.surface_capabilities(AV1_PROFILE0, Entrypoint::VLD).ok();
+    let max_width = least(limits[1], surfaces.as_ref().and_then(|s| s.max_width));
+    let max_height = least(limits[2], surfaces.as_ref().and_then(|s| s.max_height));
+    if max_width.is_some_and(|max| width > max) || max_height.is_some_and(|max| height > max) {
         return Err(Error::Unsupported(format!(
             "AV1Profile0 at {width}x{height}: the driver's maximum is {}x{}",
-            limits[1].unwrap_or(0),
-            limits[2].unwrap_or(0)
+            max_width.unwrap_or(0),
+            max_height.unwrap_or(0)
         )));
     }
     Ok(())
@@ -590,11 +593,22 @@ pub fn limits(display: &Display) -> Option<Limits> {
             ],
         )
         .ok()?;
-    Some(Limits::up_to(listed[0]?, listed[1]?))
+    let mut width = listed[0]?;
+    let mut height = listed[1]?;
+    if let Ok(surfaces) = display.surface_capabilities(AV1_PROFILE0, Entrypoint::VLD) {
+        if let Some(max) = surfaces.max_width {
+            width = width.min(max);
+        }
+        if let Some(max) = surfaces.max_height {
+            height = height.min(max);
+        }
+    }
+    Some(Limits::up_to(width, height))
 }
 
 /// Whether the driver's `AV1Profile0` decoder takes P010 render targets, which a 10-bit
-/// stream's frames are decoded into: its `VAConfigAttribRTFormat` lists them.
+/// stream's frames are decoded into: its `VAConfigAttribRTFormat` lists them, and its
+/// surface formats list P010 where they list any.
 pub fn decodes_ten_bit(display: &Display) -> bool {
     display.supports(AV1_PROFILE0, Entrypoint::VLD)
         && display
@@ -606,6 +620,15 @@ pub fn decodes_ten_bit(display: &Display) -> bool {
             .ok()
             .and_then(|listed| listed[0])
             .is_some_and(|formats| formats & SurfaceFormat::P010.rt_format() != 0)
+        && display
+            .surface_capabilities(AV1_PROFILE0, Entrypoint::VLD)
+            .map(|surfaces| {
+                surfaces.pixel_formats.is_empty()
+                    || surfaces
+                        .pixel_formats
+                        .contains(&Fourcc(SurfaceFormat::P010.fourcc()))
+            })
+            .unwrap_or(true)
 }
 
 #[cfg(test)]

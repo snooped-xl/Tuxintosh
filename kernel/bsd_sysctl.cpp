@@ -144,8 +144,20 @@ const Entry kEntries[] = {
     {"kern.osbuildconfig", {0}, [] { return str("user"); }},
     {"kern.dyld_flags", {0}, [] { return i64(0); }},
     {"hw.osenvironment", {0}, [] { return str(""); }},
-    {"hw.target", {0}, [] { return str(loader::is_macos() ? "J313AP" : identity::get().board); }},
-    {"hw.jetsam_properties_product_type", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+    {"hw.target", {0}, [] {
+#ifdef __x86_64__
+      return str(identity::get().board);
+#else
+      return str(loader::is_macos() ? "J313AP" : identity::get().board);
+#endif
+    }},
+    {"hw.jetsam_properties_product_type", {0}, [] {
+#ifdef __x86_64__
+      return str(identity::get().target_type[0] ? identity::get().target_type : identity::get().board);
+#else
+      return str(loader::is_macos() ? "J313" : identity::get().target_type);
+#endif
+    }},
     {"hw.ephemeral_storage", {0}, [] { return i32(0); }},
     {"hw.features.allows_security_research", {0}, [] { return i32(0); }},
     {"security.mac.lockdown_mode_state", {0}, [] { return i32(0); }},
@@ -212,7 +224,13 @@ const Entry kEntries[] = {
     {"hw.l2cachesize", {0}, [] { return i64(4194304); }},
     {"hw.tbfrequency", {0}, [] { return i64(commpage::kFrequency); }},
     {"hw.pagesize32", {0}, [] { return i64(vm::kPage); }},  // Tuxintosh: the guest page, 4 KiB on x86_64 (iDroid: 16384)
-    {"hw.targettype", {0}, [] { return str(loader::is_macos() ? "J313" : identity::get().target_type); }},
+    {"hw.targettype", {0}, [] {
+#ifdef __x86_64__
+      return str(identity::get().target_type[0] ? identity::get().target_type : identity::get().board);
+#else
+      return str(loader::is_macos() ? "J313" : identity::get().target_type);
+#endif
+    }},
     {"hw.product", {0}, [] { return str(kArmMac() ? "MacBookAir10,1" : identity::get().machine); }},
     {"hw.nperflevels", {0}, [] { return i32(1); }},
     {"hw.perflevel0.physicalcpu", {0}, [] { return i32(physical()); }},
@@ -279,7 +297,7 @@ const Entry kEntries[] = {
         swap.avail = static_cast<uint64_t>(si.freeswap) * si.mem_unit;
         swap.used = swap.total >= swap.avail ? swap.total - swap.avail : 0;
       }
-      swap.page_size = 16384;
+      swap.page_size = vm::kPage;
       return Value{T::kOpaque, nullptr, 0, &swap, sizeof swap};
     }},
     {"vm.page_free_count", {0}, [] { return i32(100000); }},
@@ -477,7 +495,13 @@ Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t 
   if (target <= 0 || proc::task_of_pid(target) < 0) return Sys::fail(d::ESRCH_);
   if (identity::ios() && proc::cred().euid != 0 && target != proc::self_pid())
     return Sys::fail(d::ESRCH_);
-  static const Entry cpu_type = {"sysctl.proc_cputype", {0}, [] { return i32(0x0100000c); }};
+  static const Entry cpu_type = {"sysctl.proc_cputype", {0}, [] {
+#ifdef __x86_64__
+    return i32(0x01000007);  // CPU_TYPE_X86_64
+#else
+    return i32(0x0100000c);
+#endif
+  }};
   return read_value(cpu_type, oldp, oldlenp);
 }
 Dyn g_dyn[64];

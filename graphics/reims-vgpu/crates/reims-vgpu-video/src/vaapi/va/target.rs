@@ -40,12 +40,13 @@
 //!   It may be laid out in Intel's Y tiles instead (`Target::import_as`). A 4:2:2 encoder's input
 //!   is of one plane ([`TargetFormat::Y210`]): its rows at the luma plane's offset and pitch, and
 //!   no chroma plane.
-//! - **Intel's Y tiles** ([`TargetTiling::IntelY`]): both planes at one pitch, a multiple of 128
-//!   bytes, the luma plane from a tile's first byte and the chroma plane a whole number of rows
-//!   of tiles after it, the surface declared as tall as the luma plane's rows to the chroma
-//!   plane's, at least the coded height, and the chroma plane's half as many rows, rounded up to
-//!   a row of tiles, in the dma-buf: as iHD lays out a surface of its own (the encoder's input,
-//!   `VideoEncoder::input_layout`).
+//! - **Intel's tiles** ([`TargetTiling::IntelY`], [`TargetTiling::Intel4`]): both planes at one
+//!   pitch, a multiple of 128 bytes, the luma plane from a tile's first byte and the chroma plane
+//!   a whole number of rows of tiles after it, the surface declared as tall as the luma plane's
+//!   rows to the chroma plane's, at least the coded height, and the chroma plane's half as many
+//!   rows, rounded up to a row of tiles, in the dma-buf: as iHD lays out a surface of its own
+//!   (the encoder's input, `VideoEncoder::input_layout`). The tiles are 4 KiB, 128 bytes by 32
+//!   rows; Y tiles and Tile4 differ only in how a tile's bytes are swizzled.
 
 #[cfg(unix)]
 use std::os::fd::{AsRawFd as _, BorrowedFd, OwnedFd};
@@ -144,6 +145,10 @@ pub enum TargetTiling {
     /// 128 bytes by 32 rows, its pitch over 128 of them to a row of tiles; a tile holds 8 columns
     /// of 16 bytes by 32 rows, one after another, each column's rows 16 bytes apart.
     IntelY,
+    /// Intel's Tile4 (`I915_FORMAT_MOD_4_TILED`, module docs): the same 4 KiB tiles of 128 bytes
+    /// by 32 rows and rows of tiles as Y tiles, with each tile's bytes swizzled as Intel's
+    /// Tile4 lays them out (`byte_at`).
+    Intel4,
 }
 
 impl TargetTiling {
@@ -152,12 +157,13 @@ impl TargetTiling {
         match modifier {
             ffi::DRM_FORMAT_MOD_LINEAR => Some(TargetTiling::Linear),
             ffi::I915_FORMAT_MOD_Y_TILED => Some(TargetTiling::IntelY),
+            ffi::I915_FORMAT_MOD_4_TILED => Some(TargetTiling::Intel4),
             _ => None,
         }
     }
 
     /// Where byte `x` of row `y` of a plane laid out so lies, from the plane's first byte, its
-    /// rows `pitch` bytes apart: a whole number of tiles in Intel's Y tiles.
+    /// rows `pitch` bytes apart: a whole number of tiles in Intel's tiles.
     pub fn byte_at(self, pitch: u64, x: u64, y: u64) -> u64 {
         match self {
             TargetTiling::Linear => y * pitch + x,
@@ -169,16 +175,28 @@ impl TargetTiling {
                     + (y % Y_TILE_ROWS) * Y_COLUMN_WIDTH
                     + x % Y_COLUMN_WIDTH
             }
+            TargetTiling::Intel4 => {
+                let tile = (y / Y_TILE_ROWS) * (pitch / Y_TILE_WIDTH) + x / Y_TILE_WIDTH;
+                let xb = x % Y_TILE_WIDTH;
+                let yt = y % Y_TILE_ROWS;
+                let within = (xb & 15)
+                    | ((yt & 3) << 4)
+                    | (((xb >> 4) & 3) << 6)
+                    | (((yt >> 2) & 1) << 8)
+                    | (((xb >> 6) & 1) << 9)
+                    | (((yt >> 3) & 3) << 10);
+                tile * Y_TILE_BYTES + within
+            }
         }
     }
 }
 
-/// A Y tile's width in bytes ([`TargetTiling::IntelY`]).
+/// An Intel tile's width in bytes ([`TargetTiling::IntelY`], [`TargetTiling::Intel4`]).
 pub(crate) const Y_TILE_WIDTH: u64 = 128;
-/// A Y tile's rows.
+/// An Intel tile's rows.
 pub(crate) const Y_TILE_ROWS: u64 = 32;
-/// A Y tile's bytes.
-const Y_TILE_BYTES: u64 = Y_TILE_WIDTH * Y_TILE_ROWS;
+/// An Intel tile's bytes.
+pub const Y_TILE_BYTES: u64 = Y_TILE_WIDTH * Y_TILE_ROWS;
 /// The bytes of a column of a Y tile's rows.
 const Y_COLUMN_WIDTH: u64 = 16;
 
@@ -336,8 +354,8 @@ impl Target {
 
     /// `dma_buf`, of `size` bytes, imported on `display` as a surface of `shape` whose planes lie
     /// at `luma` and `chroma` as `tiling` lays them out, keeping `keep` while the surface lives:
-    /// [`Self::import`]'s, linear, or in Intel's Y tiles as that driver lays out a surface of its
-    /// own (module docs, "Intel's Y tiles"). `Err` where the driver refuses the import, or the
+    /// [`Self::import`]'s, linear, or in Intel's tiles as that driver lays out a surface of its
+    /// own (module docs, "Intel's tiles"). `Err` where the driver refuses the import, or the
     /// layout does not fit the dma-buf or the tiling.
     #[cfg(unix)]
     pub fn import_as(
@@ -349,14 +367,18 @@ impl Target {
         tiling: TargetTiling,
         keep: Box<dyn Send + Sync>,
     ) -> Result<Target, Error> {
-        if tiling == TargetTiling::Linear {
-            return Self::import(display, dma_buf, size, shape, [luma, chroma], keep);
-        }
-        let Some(laid) = y_tiled(size, shape, luma, chroma) else {
+        let modifier = match tiling {
+            TargetTiling::Linear => {
+                return Self::import(display, dma_buf, size, shape, [luma, chroma], keep);
+            }
+            TargetTiling::IntelY => ffi::I915_FORMAT_MOD_Y_TILED,
+            TargetTiling::Intel4 => ffi::I915_FORMAT_MOD_4_TILED,
+        };
+        let Some(laid) = tiled(size, shape, luma, chroma, modifier) else {
             let (width, height) = shape.coded;
             return Err(Error::Unsupported(format!(
-                "a target of {width}x{height} {:?} in Y tiles whose planes do not fit its {size} \
-                 bytes or the tiles: {luma:?}, {chroma:?}",
+                "a target of {width}x{height} {:?} in {tiling:?} tiles whose planes do not fit its \
+                 {size} bytes or the tiles: {luma:?}, {chroma:?}",
                 shape.format
             )));
         };
@@ -385,16 +407,22 @@ impl Target {
     }
 }
 
-/// How an import of `shape` in Intel's Y tiles over `size` bytes declares its planes at `luma`
-/// and `chroma` (module docs, "Intel's Y tiles"): the surface as tall as the luma plane's rows to
-/// the chroma plane's. `None` where the planes do not fit the tiles or the dma-buf: pitches that
-/// differ or are not a whole number of tiles wide, narrower than the coded row, a luma plane not
-/// at a tile's first byte, a chroma plane not a whole number of rows of tiles after it or fewer
-/// rows than the coded height, or a chroma plane whose rows of tiles end past `size`. A format of
-/// one plane is declared as tall as the coded height, its plane's rows of tiles within `size`, and
-/// `chroma` is not read.
+/// How an import of `shape` in Intel's tiles, named by `modifier`, over `size` bytes declares its
+/// planes at `luma` and `chroma` (module docs, "Intel's tiles"): the surface as tall as the luma
+/// plane's rows to the chroma plane's. `None` where the planes do not fit the tiles or the
+/// dma-buf: pitches that differ or are not a whole number of tiles wide, narrower than the coded
+/// row, a luma plane not at a tile's first byte, a chroma plane not a whole number of rows of
+/// tiles after it or fewer rows than the coded height, or a chroma plane whose rows of tiles end
+/// past `size`. A format of one plane is declared as tall as the coded height, its plane's rows
+/// of tiles within `size`, and `chroma` is not read.
 #[cfg(unix)]
-fn y_tiled(size: u64, shape: TargetShape, luma: TargetPlane, chroma: TargetPlane) -> Option<Laid> {
+fn tiled(
+    size: u64,
+    shape: TargetShape,
+    luma: TargetPlane,
+    chroma: TargetPlane,
+    modifier: u64,
+) -> Option<Laid> {
     let (width, height) = shape.coded;
     let row = u64::from(width).checked_mul(shape.format.bytes_per_pixel())?;
     if shape.format.planes() == 1 {
@@ -412,7 +440,7 @@ fn y_tiled(size: u64, shape: TargetShape, luma: TargetPlane, chroma: TargetPlane
             offsets: [u32::try_from(luma.offset).ok()?, 0],
             pitches: [u32::try_from(pitch).ok()?, 0],
             rows: height,
-            modifier: ffi::I915_FORMAT_MOD_Y_TILED,
+            modifier,
         });
     }
     let pitch = luma.bytes_per_row;
@@ -441,7 +469,7 @@ fn y_tiled(size: u64, shape: TargetShape, luma: TargetPlane, chroma: TargetPlane
         ],
         pitches: [u32::try_from(pitch).ok()?; 2],
         rows: u32::try_from(rows).ok()?,
-        modifier: ffi::I915_FORMAT_MOD_Y_TILED,
+        modifier,
     })
 }
 
@@ -574,11 +602,12 @@ mod tests {
             (TargetFormat::P010, 336, 208, 768, 172032, 270336, 224),
             (TargetFormat::P010, 1920, 1080, 3840, 4177920, 6389760, 1088),
         ] {
-            let laid = y_tiled(
+            let laid = tiled(
                 size,
                 shape(format, width, height),
                 plane(0, pitch),
                 plane(chroma_at, pitch),
+                ffi::I915_FORMAT_MOD_Y_TILED,
             );
             assert_eq!(
                 laid,
@@ -602,7 +631,13 @@ mod tests {
     fn a_y_tiled_y210_import_is_one_plane_of_its_coded_rows() {
         let y210 = shape(TargetFormat::Y210, 1920, 1080);
         // 1088 rows of tiles of 7680 bytes.
-        let laid = y_tiled(8_355_840, y210, plane(0, 7680), plane(0, 0));
+        let laid = tiled(
+            8_355_840,
+            y210,
+            plane(0, 7680),
+            plane(0, 0),
+            ffi::I915_FORMAT_MOD_Y_TILED,
+        );
         assert_eq!(
             laid,
             Some(Laid {
@@ -613,18 +648,56 @@ mod tests {
                 modifier: ffi::I915_FORMAT_MOD_Y_TILED,
             })
         );
-        assert_eq!(y_tiled(8_355_839, y210, plane(0, 7680), plane(0, 0)), None);
+        assert_eq!(
+            tiled(
+                8_355_839,
+                y210,
+                plane(0, 7680),
+                plane(0, 0),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            ),
+            None
+        );
         // Narrower than the row, not whole tiles wide, or not from a tile's first byte.
-        assert_eq!(y_tiled(1 << 24, y210, plane(0, 7552), plane(0, 0)), None);
-        assert_eq!(y_tiled(1 << 24, y210, plane(0, 7700), plane(0, 0)), None);
-        assert_eq!(y_tiled(1 << 24, y210, plane(128, 7680), plane(0, 0)), None);
+        assert_eq!(
+            tiled(
+                1 << 24,
+                y210,
+                plane(0, 7552),
+                plane(0, 0),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            ),
+            None
+        );
+        assert_eq!(
+            tiled(
+                1 << 24,
+                y210,
+                plane(0, 7700),
+                plane(0, 0),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            ),
+            None
+        );
+        assert_eq!(
+            tiled(
+                1 << 24,
+                y210,
+                plane(128, 7680),
+                plane(0, 0),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            ),
+            None
+        );
     }
 
     #[cfg(unix)]
     #[test]
     fn a_y_tiled_import_is_refused_where_its_planes_do_not_fit_the_tiles_or_the_dma_buf() {
         let nv12 = shape(TargetFormat::Nv12, 320, 192);
-        let fits = |size, luma, chroma| y_tiled(size, nv12, luma, chroma).is_some();
+        let fits = |size, luma, chroma| {
+            tiled(size, nv12, luma, chroma, ffi::I915_FORMAT_MOD_Y_TILED).is_some()
+        };
         // 384-byte rows, the chroma plane 192 rows on, its 96 rows of tiles in 110592 bytes.
         assert!(fits(110592, plane(0, 384), plane(73728, 384)));
         assert!(fits(
@@ -647,8 +720,26 @@ mod tests {
         assert!(!fits(1 << 20, plane(73728, 384), plane(0, 384)));
         // A P010 row is twice the samples' bytes.
         let p010 = shape(TargetFormat::P010, 320, 192);
-        assert!(y_tiled(1 << 20, p010, plane(0, 384), plane(73728, 384)).is_none());
-        assert!(y_tiled(1 << 20, p010, plane(0, 640), plane(122880, 640)).is_some());
+        assert!(
+            tiled(
+                1 << 20,
+                p010,
+                plane(0, 384),
+                plane(73728, 384),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            )
+            .is_none()
+        );
+        assert!(
+            tiled(
+                1 << 20,
+                p010,
+                plane(0, 640),
+                plane(122880, 640),
+                ffi::I915_FORMAT_MOD_Y_TILED
+            )
+            .is_some()
+        );
     }
 
     #[test]
@@ -675,6 +766,107 @@ mod tests {
         assert_eq!(TargetTiling::Linear.byte_at(384, 5, 2), 773);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_tile4_import_declares_ihds_a750_input_layouts() {
+        // iHD 26.3.5 on an Arc A750 (probed): its own inputs are in Tile4, at the same pitches
+        // and plane offsets as its Y tiles, with a different swizzle inside each tile.
+        for (format, width, height, pitch, chroma_at, size, rows, modifier) in [
+            (
+                TargetFormat::Nv12,
+                640,
+                360,
+                640,
+                245760,
+                368640,
+                384,
+                ffi::I915_FORMAT_MOD_4_TILED,
+            ),
+            (
+                TargetFormat::P010,
+                640,
+                360,
+                1408,
+                540672,
+                811008,
+                384,
+                ffi::I915_FORMAT_MOD_4_TILED,
+            ),
+            (
+                TargetFormat::Nv12,
+                1920,
+                1080,
+                1920,
+                2088960,
+                3133440,
+                1088,
+                ffi::I915_FORMAT_MOD_4_TILED,
+            ),
+            (
+                TargetFormat::Y210,
+                640,
+                360,
+                2688,
+                0,
+                1118208,
+                360,
+                ffi::I915_FORMAT_MOD_4_TILED,
+            ),
+        ] {
+            let laid = tiled(
+                size,
+                shape(format, width, height),
+                plane(0, pitch),
+                plane(chroma_at, pitch),
+                modifier,
+            );
+            assert_eq!(
+                laid,
+                Some(Laid {
+                    object_size: u32::try_from(size).unwrap(),
+                    offsets: [0, u32::try_from(chroma_at).unwrap()],
+                    pitches: [
+                        u32::try_from(pitch).unwrap(),
+                        if chroma_at == 0 {
+                            0
+                        } else {
+                            u32::try_from(pitch).unwrap()
+                        },
+                    ],
+                    rows,
+                    modifier,
+                }),
+                "{format:?} {width}x{height}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_tile4_tile_swizzles_bytes_in_its_own_layout() {
+        let t4 = TargetTiling::Intel4;
+        assert_eq!(t4.byte_at(384, 0, 0), 0);
+        assert_eq!(t4.byte_at(384, 15, 0), 15);
+        assert_eq!(t4.byte_at(384, 16, 0), 64);
+        assert_eq!(t4.byte_at(384, 64, 0), 512);
+        assert_eq!(t4.byte_at(384, 0, 1), 16);
+        assert_eq!(t4.byte_at(384, 0, 2), 32);
+        assert_eq!(t4.byte_at(384, 0, 4), 256);
+        assert_eq!(t4.byte_at(384, 0, 8), 1024);
+        assert_eq!(t4.byte_at(384, 127, 31), 4095);
+        assert_eq!(t4.byte_at(384, 128, 0), 4096);
+        assert_eq!(t4.byte_at(384, 0, 32), 3 * 4096);
+        assert_eq!(t4.byte_at(384, 383, 63), 6 * 4096 - 1);
+        // Every byte of a plane of 3 by 2 tiles has a place of its own in its 24 KiB.
+        let mut seen = vec![false; 384 * 64];
+        for row in 0..64 {
+            for x in 0..384 {
+                let at = usize::try_from(t4.byte_at(384, x, row)).unwrap();
+                assert!(!seen[at], "{x}, {row} at {at} twice");
+                seen[at] = true;
+            }
+        }
+    }
+
     #[test]
     fn the_modifiers_name_their_tilings() {
         assert_eq!(TargetTiling::of_modifier(0), Some(TargetTiling::Linear));
@@ -684,7 +876,10 @@ mod tests {
         );
         // AMD's 64 KiB swizzle, as radeonsi gives its own inputs, and Intel's Tile4.
         assert_eq!(TargetTiling::of_modifier(0x0200_0000_1040_1b04), None);
-        assert_eq!(TargetTiling::of_modifier(0x0100_0000_0000_0009), None);
+        assert_eq!(
+            TargetTiling::of_modifier(0x0100_0000_0000_0009),
+            Some(TargetTiling::Intel4)
+        );
     }
 
     #[test]

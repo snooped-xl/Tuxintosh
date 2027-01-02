@@ -81,7 +81,7 @@ Mobile or Apple Silicon builds are outside this workflow. Keep the checkout beca
 
 The app opens on the monitor under the pointer where possible. If it cannot read the active mode, it requests 1920×1080 at 72 Hz. Override the guest mode for a single launch with `./scripts/tuxintosh-launch --size 1920x1080 --rate 60`. These options leave physical display timings alone.
 
-The launcher prefers the boot GPU among supported render nodes, breaking ties in favor of NVIDIA. Use `./scripts/tuxintosh-launch --gpu amd`, `--gpu intel` or `--gpu nvidia` to choose a driver. Use `TUXINTOSH_RENDER_NODE=/dev/dri/renderD128` to select a specific card after checking its node. The [Linux app bridge](desktop/portal/) needs read and write access to that node. On NVIDIA systems with only `/dev/nvidiactl`, Metal may still work without the bridge.
+The launcher prefers the boot GPU among supported render nodes, breaking ties in favor of NVIDIA. Use `./scripts/tuxintosh-launch --gpu amd`, `--gpu intel` or `--gpu nvidia` to choose a driver. Use `TUXINTOSH_RENDER_NODE=/dev/dri/renderD128` to select a specific card after checking its node. The `TUX_GPU` environment variable accepts the same vendor names plus `intel`/`anv`, `amd`/`radv`, `nvidia`/`nv`/`dgpu` and `igpu`/`integrated`. On a hybrid Intel or AMD integrated GPU with an NVIDIA dGPU, automatic selection uses the integrated GPU on battery and NVIDIA on AC. The [Linux app bridge](desktop/portal/) needs read and write access to that node. On NVIDIA systems with only `/dev/nvidiactl`, Metal may still work without the bridge.
 
 ### 2. Add graphics and audio to an existing installation
 

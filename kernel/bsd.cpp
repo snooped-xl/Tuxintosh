@@ -1703,6 +1703,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         net_fd_closed(fd);
       }
       int lo = fd >= 0 ? net_lo_closing(fd) : -1;
+#ifdef __x86_64__
+      if (fd >= 0) tuxintosh::fsevents::fd_closed(fd);
+#endif
       tuxintosh::cloexec::note(fd, false);  // Tuxintosh
       tuxintosh::pipe_signal::forget(fd);
       Sys r = host(close(fd));

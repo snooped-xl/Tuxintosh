@@ -9,18 +9,28 @@ fn shape(format: TargetFormat, coded: (u32, u32)) -> TargetShape {
 }
 
 /// The layout iHD gives its own input surfaces of `shape` (the VA crate's encoder docs,
-/// "Imported inputs"), in Intel's Y tiles: the pitch the coded row's bytes rounded up to 128, the
-/// chroma plane at the pitch times the coded height rounded up to 32 rows, its rows, half as many,
-/// rounded up to 32 too.
-fn y_tiled(shape: TargetShape) -> InputLayout {
+/// "Imported inputs"), in Intel's `tiling` (Y tiles or Tile4): the pitch the coded row's bytes
+/// rounded up to 128, the chroma plane at the pitch times the coded height rounded up to 32 rows,
+/// its rows, half as many, rounded up to 32 too.
+fn tiled(shape: TargetShape, tiling: TargetTiling) -> InputLayout {
     let pitch = (u64::from(shape.coded.0) * shape.format.bytes_per_sample()).next_multiple_of(128);
     let rows = u64::from(shape.coded.1).next_multiple_of(32);
     InputLayout {
-        tiling: TargetTiling::IntelY,
+        tiling,
         pitch,
         chroma_at: pitch * rows,
         length: pitch * rows + pitch * (rows / 2).next_multiple_of(32),
     }
+}
+
+/// The layout iHD gives its own input surfaces on an Iris Xe, in Intel's Y tiles.
+fn y_tiled(shape: TargetShape) -> InputLayout {
+    tiled(shape, TargetTiling::IntelY)
+}
+
+/// The layout iHD gives its own input surfaces on an Arc A750, in Intel's Tile4.
+fn tile4(shape: TargetShape) -> InputLayout {
+    tiled(shape, TargetTiling::Intel4)
 }
 
 /// A plane of `height` rows of `row_bytes`, `bytes_per_row` apart from `offset`, in a buffer of
@@ -93,12 +103,20 @@ fn a_frames_planes_fill_the_input_as_the_upload_does() {
             expected(chroma_at - 32, 32, 101, 2, 104, 512 * 208, linear),
         ])
     );
-    let tiled = (96, TILING_INTEL_Y);
+    let tiled_y = (96, TILING_INTEL_Y);
     assert_eq!(
         plane_fills(sources, (330, 202), nv12, y_tiled(nv12)),
         Ok([
-            expected(768, 32, 202, 1, 208, 0, tiled),
-            expected(chroma_at - 32, 32, 101, 2, 104, 384 * 224, tiled),
+            expected(768, 32, 202, 1, 208, 0, tiled_y),
+            expected(chroma_at - 32, 32, 101, 2, 104, 384 * 224, tiled_y),
+        ])
+    );
+    let tiled_4 = (96, TILING_INTEL_4);
+    assert_eq!(
+        plane_fills(sources, (330, 202), nv12, tile4(nv12)),
+        Ok([
+            expected(768, 32, 202, 1, 208, 0, tiled_4),
+            expected(chroma_at - 32, 32, 101, 2, 104, 384 * 224, tiled_4),
         ])
     );
     // P010's samples are two bytes: rows of 660 of 672 coded, 768 apart in the input.
@@ -172,6 +190,7 @@ fn a_frame_the_input_or_its_planes_cannot_hold_is_declined() {
     assert!(why.contains(&format!("ends at byte {luma_end}")), "{why}");
     let laid = |layout: InputLayout| plane_fills([luma, chroma], (330, 202), nv12, layout);
     assert!(laid(y_tiled(nv12)).is_ok());
+    assert!(laid(tile4(nv12)).is_ok());
     for (layout, what) in [
         (
             InputLayout {
@@ -350,7 +369,8 @@ fn pattern(length: usize) -> Vec<u8> {
 /// upload writes it, byte for byte, each byte where the input's layout puts it: every coded row's
 /// bytes, the frame's rows and the margin past them, and nothing else of the input. NV12 and P010,
 /// frames with a margin of columns and rows and with none, from planes at offsets and pitches on
-/// 256 bytes and off them, odd among them, into linear inputs and inputs in iHD's Y tiles.
+/// 256 bytes and off them, odd among them, into linear inputs and inputs in iHD's Y tiles and
+/// Tile4.
 #[test]
 fn on_rt_the_kernel_writes_a_frame_as_the_upload_writes_it() {
     use reims_vgpu_vulkan::RtPlatform;
@@ -382,7 +402,7 @@ fn on_rt_the_kernel_writes_a_frame_as_the_upload_writes_it() {
             (TargetFormat::Nv12, (640, 360), (640, 360), 0, 640),
             (TargetFormat::Nv12, (1280, 720), (1280, 720), 0, 1280),
         ];
-        let laid_out = |shape| [InputLayout::linear(shape), y_tiled(shape)];
+        let laid_out = |shape| [InputLayout::linear(shape), y_tiled(shape), tile4(shape)];
         let cases = cases.into_iter().flat_map(|case| {
             let (format, _, coded, _, _) = case;
             laid_out(shape(format, coded)).map(|layout| (case, layout))
@@ -606,17 +626,27 @@ fn on_rt_a_row_with_no_margin_keeps_the_bytes_past_it_in_its_last_word() {
     });
 }
 
-/// A Y210 input's layout in iHD's Y tiles as `y_tiled` lays out a two-plane one: the coded row's
+/// A Y210 input's layout in Intel's `tiling` as `tiled` lays out a two-plane one: the coded row's
 /// 4 bytes a pixel rounded up to 128, the coded rows rounded up to 32, and no chroma plane.
-fn y210_tiled(coded: (u32, u32)) -> InputLayout {
+fn y210_tiled_as(coded: (u32, u32), tiling: TargetTiling) -> InputLayout {
     let pitch = (u64::from(coded.0) * 4).next_multiple_of(128);
     let rows = u64::from(coded.1).next_multiple_of(32);
     InputLayout {
-        tiling: TargetTiling::IntelY,
+        tiling,
         pitch,
         chroma_at: pitch * rows,
         length: pitch * rows,
     }
+}
+
+/// A Y210 input's layout in iHD's Y tiles.
+fn y210_tiled(coded: (u32, u32)) -> InputLayout {
+    y210_tiled_as(coded, TargetTiling::IntelY)
+}
+
+/// A Y210 input's layout in iHD's Tile4.
+fn y210_tile4(coded: (u32, u32)) -> InputLayout {
+    y210_tiled_as(coded, TargetTiling::Intel4)
 }
 
 /// A 330x202 4:2:2 frame into a Y210 input coded 336x208: each plane bound from its first byte
@@ -634,6 +664,7 @@ fn a_422_frames_repack_reads_both_planes_into_the_y210_input() {
         // The linear input's rows on the target's 256-byte alignment: 1344 bytes to 1536.
         (InputLayout::linear(y210), TILING_LINEAR, 1536 / 4),
         (y210_tiled((336, 208)), TILING_INTEL_Y, 1408 / 4),
+        (y210_tile4((336, 208)), TILING_INTEL_4, 1408 / 4),
     ] {
         let repack = repack_fill(sources, (330, 202), y210, layout).expect("the repack");
         assert_eq!(
@@ -729,7 +760,8 @@ fn a_422_frame_the_repack_cannot_take_is_declined() {
 /// input's layout puts it: each pixel's luma sample and then its pair's Cb or Cr, the margin past
 /// the frame's pixels its last pixel's luma and its last pair, each pixel its own Cb or Cr, and
 /// past its rows the last row; and nothing else of the input. Frames with a margin and with none,
-/// from planes on 256 bytes and off them, into linear inputs and inputs in iHD's Y tiles.
+/// from planes on 256 bytes and off them, into linear inputs and inputs in iHD's Y tiles and
+/// Tile4.
 #[test]
 fn on_rt_the_repack_writes_a_422_frame_into_a_y210_input() {
     use reims_vgpu_vulkan::RtPlatform;
@@ -759,6 +791,7 @@ fn on_rt_the_repack_writes_a_422_frame_into_a_y210_input() {
             [
                 InputLayout::linear(shape(TargetFormat::Y210, coded)),
                 y210_tiled(coded),
+                y210_tile4(coded),
             ]
         };
         let cases = cases
@@ -903,7 +936,8 @@ fn the_repacks_pass_binds_both_planes_and_a_refusal_declines_the_frame() {
 /// their unsigned views, as the buffer kernels write it from the same rows in a buffer, byte for
 /// byte, every byte of the input: NV12's `R8Unorm` and `RG8Unorm` planes and P010's `R16Unorm`
 /// and `RG16Unorm`, images as wide as the frame and wider, frames with a margin of columns and
-/// rows and with none, into linear inputs and inputs in iHD's Y tiles; and a 4:2:2 frame's
+/// rows and with none, into linear inputs and inputs in iHD's Y tiles and Tile4; and a 4:2:2
+/// frame's
 /// `R16Unorm` and `RG16Unorm` planes repacked into a Y210 input.
 #[test]
 fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
@@ -1014,8 +1048,12 @@ fn on_rt_the_texture_kernels_write_a_frame_as_the_buffer_kernels_write_it() {
         let laid_out = |format, coded| {
             let laid = InputLayout::linear(shape(format, coded));
             match format {
-                TargetFormat::Y210 => [laid, y210_tiled(coded)],
-                _ => [laid, y_tiled(shape(format, coded))],
+                TargetFormat::Y210 => [laid, y210_tiled(coded), y210_tile4(coded)],
+                _ => [
+                    laid,
+                    y_tiled(shape(format, coded)),
+                    tile4(shape(format, coded)),
+                ],
             }
         };
         let cases = (cases.into_iter())

@@ -6,6 +6,7 @@ Exposed through desktop/tray.py -> TuxBridge (--menu) so every item renders as a
 standard macOS NSStatusItem with native NSMenu dropdowns and scroll-wheel support.
 """
 import base64
+import contextlib
 import ctypes as c
 import math
 import os
@@ -370,7 +371,9 @@ def read_backlight(root=BACKLIGHT_DIR):
 
 
 def _apply_hyprsunset_gamma(pct, gui_env=None):
-    if not shutil.which("hyprsunset") or not shutil.which("hyprctl"):
+    hyprsunset = shutil.which("hyprsunset")
+    hyprctl = shutil.which("hyprctl")
+    if not hyprsunset or not hyprctl:
         return False
     env = dict(os.environ)
     env.update(gui_env or {})
@@ -379,21 +382,21 @@ def _apply_hyprsunset_gamma(pct, gui_env=None):
     clamped = max(15, min(100, int(round(pct))))
     try:
         r = subprocess.run(
-            ["/usr/bin/hyprctl", "hyprsunset", "gamma", str(clamped)],
+            [hyprctl, "hyprsunset", "gamma", str(clamped)],
             env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, timeout=1.5,
         )
         if r.returncode == 0:
             return True
         subprocess.Popen(
-            ["/usr/bin/hyprsunset"], env=env,
+            [hyprsunset], env=env,
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL, start_new_session=True,
         )
         for _ in range(15):
             time.sleep(0.05)
             r = subprocess.run(
-                ["/usr/bin/hyprctl", "hyprsunset", "gamma", str(clamped)],
+                [hyprctl, "hyprsunset", "gamma", str(clamped)],
                 env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL, timeout=1.5,
             )
@@ -409,22 +412,26 @@ def set_backlight_percent(device, max_val, pct, dev_type="", gui_env=None):
     clamped = max(15 if use_gamma else 2, min(100, int(round(pct))))
     raw = max(1 if max_val >= 20 else 0, min(max_val, round(clamped * max_val / 100)))
     hw_ok = False
-    try:
-        res = subprocess.run(
-            [
-                "/usr/bin/busctl", "call",
-                "org.freedesktop.login1",
-                "/org/freedesktop/login1/session/auto",
-                "org.freedesktop.login1.Session",
-                "SetBrightness", "ssu",
-                "backlight", str(device), str(raw),
-            ],
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=2,
-        )
-        hw_ok = res.returncode == 0
-    except (OSError, subprocess.SubprocessError):
-        hw_ok = False
+    if device and max_val > 0:
+        try:
+            busctl = shutil.which("busctl") or "/usr/bin/busctl"
+            res = subprocess.run(
+                [
+                    busctl, "call",
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1/session/auto",
+                    "org.freedesktop.login1.Session",
+                    "SetBrightness", "ssu",
+                    "backlight", str(device), str(raw),
+                ],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=2,
+            )
+            hw_ok = res.returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            hw_ok = False
+    elif dev_type == "gamma":
+        use_gamma = bool(shutil.which("hyprsunset"))
     gamma_ok = _apply_hyprsunset_gamma(clamped, gui_env=gui_env) if use_gamma else False
     return hw_ok or gamma_ok
 
@@ -577,6 +584,8 @@ class SystemControls:
         self._nmcli = shutil.which("nmcli")
         self._wpctl = shutil.which("wpctl")
         self._busctl = shutil.which("busctl")
+        self._hyprctl = shutil.which("hyprctl")
+        self._hyprsunset = shutil.which("hyprsunset")
 
         self._wifi_enabled = True
         self._wifi_dev = None
@@ -626,10 +635,27 @@ class SystemControls:
         if changed:
             self._notify_change()
 
+    def _brightness_state_path(self):
+        env = dict(os.environ)
+        env.update(self._gui_env)
+        runtime = env.get("XDG_RUNTIME_DIR") or f"/tmp/tuxintosh-{os.getuid()}"
+        return Path(runtime) / "tuxintosh-brightness.state"
+
+    def _gamma_available(self):
+        env = dict(os.environ)
+        env.update(self._gui_env)
+        return bool(self._hyprctl and self._hyprsunset and
+                    env.get("HYPRLAND_INSTANCE_SIGNATURE"))
+
     def _refresh_brightness(self):
-        if not self._busctl:
-            return False
         info = read_backlight()
+        if info is None and self._gamma_available():
+            pct = 100
+            try:
+                pct = max(15, min(100, int(self._brightness_state_path().read_text().strip())))
+            except (OSError, ValueError):
+                pass
+            info = {"device": "", "type": "gamma", "cur": pct, "max": 100, "percent": pct}
         with self._lock:
             if info != self._brightness:
                 self._brightness = info
@@ -809,7 +835,7 @@ class SystemControls:
         menu = [
             {"id": 2001, "label": f"Display Brightness: {pct}%", "enabled": False},
         ]
-        if read_asus_auto_brightness():
+        if self._brightness.get("type") != "gamma" and read_asus_auto_brightness():
             menu.append({"id": 2004, "label": "Auto-Brightness is On in RCC", "enabled": False})
         menu.extend([
             {"separator": True},
@@ -1052,10 +1078,14 @@ class SystemControls:
             return
 
         def worker():
-            set_backlight_percent(
+            ok = set_backlight_percent(
                 info["device"], info["max"], target,
                 dev_type=info.get("type", ""), gui_env=self._gui_env,
             )
+            if ok and not info.get("device"):
+                with contextlib.suppress(OSError):
+                    self._brightness_state_path().write_text(
+                        f"{max(15, min(100, int(round(target))))}\n")
             if self._refresh_brightness():
                 self._notify_change()
 

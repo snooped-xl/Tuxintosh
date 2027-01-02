@@ -120,6 +120,27 @@ class TestSystemControlsParsers(unittest.TestCase):
         self.assertEqual(nets[1]["ssid"], "Home:5G")
         self.assertEqual(nets[1]["signal"], 78)
 
+    def test_brightness_gamma_fallback_without_backlight(self):
+        G = CONTROLS["set_backlight_percent"].__globals__
+        with tempfile.TemporaryDirectory() as tmp:
+            gui = {"XDG_RUNTIME_DIR": tmp, "HYPRLAND_INSTANCE_SIGNATURE": "test"}
+            with patch.object(CONTROLS["SystemControls"], "_refresh_all_async",
+                              lambda self: None), \
+                 patch.object(G["shutil"], "which",
+                              side_effect=lambda name: "/usr/bin/" + name
+                              if name in ("hyprctl", "hyprsunset") else None), \
+                 patch.dict(G, read_backlight=lambda: None), \
+                 patch.dict(G, _apply_hyprsunset_gamma=lambda pct, gui_env=None: True):
+                controls = CONTROLS["SystemControls"](lambda: None, gui_env=gui)
+                self.assertTrue(controls._refresh_brightness())
+                rows = controls.items()
+                brightness = next(row for row in rows if row["id"] == CONTROLS["BRIGHTNESS_ID"])
+                self.assertEqual(brightness["menu"][0]["label"], "Display Brightness: 100%")
+                controls._run_bg = lambda fn: fn()
+                controls._handle_brightness("click", {"item": 2003})
+                self.assertEqual((Path(tmp) / "tuxintosh-brightness.state").read_text(), "90\n")
+                self.assertEqual(controls._brightness["percent"], 90)
+
     def test_wpctl_sinks_parser(self):
         sample = """\
 Audio
@@ -209,6 +230,7 @@ class TestSessionHotkeys(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             binary = Path(tmp) / "bin"
             binary.mkdir()
+            (binary / "sh").symlink_to("/bin/sh")
             log = Path(tmp) / "editor.log"
             for name in ("antigravity", "code", "codium", "zed", "xdg-open", "fake-editor"):
                 tool = binary / name
@@ -217,7 +239,7 @@ class TestSessionHotkeys(unittest.TestCase):
 
             def run(extra):
                 log.unlink(missing_ok=True)
-                env = {"PATH": f"{binary}:/usr/bin:/bin", "EDITOR_LOG": str(log), **extra}
+                env = {"PATH": str(binary), "EDITOR_LOG": str(log), **extra}
                 subprocess.run(["/bin/sh", "-c", command], cwd=tmp, env=env, check=True)
                 return log.read_text().split()[0]
 

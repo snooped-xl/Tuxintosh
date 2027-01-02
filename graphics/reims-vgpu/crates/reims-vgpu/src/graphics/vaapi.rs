@@ -124,7 +124,7 @@
 //!   the VA crate's encoder uploads. HEVC Main 4:2:2 10, an `x422` or `xf22` source, is listed
 //!   where the driver encodes it and the runtime device's GPU repacks a frame
 //!   (`repacked_profiles`): each frame is repacked into the encoder's input of one Y210 plane
-//!   (`fill`'s `videoEncodeFillY210`), and none is uploaded, so a frame the repack declines fails.
+//!   (`fill`'s `videoEncodeFillY210`), else uploaded by the CPU (`surfaces`).
 //! - **The layout** ([`layout`]) is granularity [2, 2], so that each plane holds the crop's
 //!   even rows and columns, and the alignment the import check found for the codec's formats;
 //!   all zero where it found none.
@@ -144,7 +144,7 @@ use reims_vgpu_graphics::wire::{
 };
 #[cfg(unix)]
 use reims_vgpu_video::codec::PictureRole;
-use reims_vgpu_video::codec::encode::InputFormat;
+use reims_vgpu_video::codec::encode::{EncoderSettings, InputFormat};
 use reims_vgpu_video::codec::{PictureStart, vp9};
 use reims_vgpu_video::core::backend::{
     BackendError as VideoError, Chroma, DeviceWrite, PixelFormat,
@@ -267,11 +267,16 @@ pub(crate) enum DisplayAt<'a> {
 }
 
 impl DisplayAt<'_> {
-    /// A display opened there, its work on `runtime`.
-    fn open(&self, runtime: Arc<dyn Runtime>) -> Result<Display, reims_vgpu_video::vaapi::Error> {
+    /// A display opened there, its work on `runtime`; on Unix the import check's answers kept
+    /// in `import_cache` where given.
+    fn open(
+        &self,
+        runtime: Arc<dyn Runtime>,
+        _import_cache: Option<&Path>,
+    ) -> Result<Display, reims_vgpu_video::vaapi::Error> {
         match self {
             #[cfg(unix)]
-            DisplayAt::Node(node) => Display::open(node, runtime),
+            DisplayAt::Node(node) => Display::open_with_import_check(node, runtime, _import_cache),
             #[cfg(windows)]
             DisplayAt::Adapter(luid, _) => Display::open_adapter(Some(*luid), runtime),
         }
@@ -447,7 +452,10 @@ impl<P: Platform> VaapiVideo<P> {
         rules: PlatformRules,
     ) -> Result<Self, String> {
         let started = runtime.now();
-        let display = at.open(Arc::clone(&runtime)).map_err(|e| e.to_string())?;
+        let import_cache = checks.map(|checks| checks.with_file_name("va-imports"));
+        let display = at
+            .open(Arc::clone(&runtime), import_cache.as_deref())
+            .map_err(|e| e.to_string())?;
         let capabilities = display.capabilities().map_err(|e| e.to_string())?;
         let encoders: Arc<[EncoderSupport]> = if rules.encodes {
             encoder_support(&display).into()
@@ -458,7 +466,8 @@ impl<P: Platform> VaapiVideo<P> {
             );
             Arc::new([])
         };
-        let encoders = repacked_profiles(encoders, copies.as_deref(), at);
+        let input_layout = p210_input_layout(&display, &encoders);
+        let encoders = repacked_profiles(encoders, copies.as_deref(), at, input_layout);
         let mut caps = caps_of(&capabilities);
         caps.extend(encode::encode_caps_of(&encoders, &capabilities));
         let decoders = [
@@ -781,24 +790,28 @@ fn declines_4_2_0(configs: &[ConfigCapabilities], codec: u32, stream: &Stream) -
     )
 }
 
+/// The tighter of two optional limits, or the one given where only one is.
+fn least(a: Option<u32>, b: Option<u32>) -> Option<u32> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    }
+}
+
 /// The sizes `config`'s decoder takes, of `surfaces`: from the least its surfaces list (0 where
 /// they list none) up to the least of the largest the config and its surfaces list, either of
 /// which refuses a picture past it (iHD's H.264 config lists 8192x8192, and its surfaces 4096x4096:
 /// `docs/video/vaapi.md`, "The H.264 decoder").
 fn sizes_of(config: &ConfigCapabilities, surfaces: Option<&SurfaceCapabilities>) -> DecodeSizes {
     let listed = |of: fn(&SurfaceCapabilities) -> Option<u32>| surfaces.and_then(of);
-    let least = |a: Option<u32>, b: Option<u32>| match (a, b) {
-        (Some(a), Some(b)) => a.min(b),
-        (a, b) => a.or(b).unwrap_or(u32::MAX),
-    };
     DecodeSizes {
         min: (
             listed(|s| s.min_width).unwrap_or(0),
             listed(|s| s.min_height).unwrap_or(0),
         ),
         max: (
-            least(config.max_width, listed(|s| s.max_width)),
-            least(config.max_height, listed(|s| s.max_height)),
+            least(config.max_width, listed(|s| s.max_width)).unwrap_or(u32::MAX),
+            least(config.max_height, listed(|s| s.max_height)).unwrap_or(u32::MAX),
         ),
         max_macroblocks: None,
     }
@@ -946,8 +959,8 @@ fn decode_caps(codec: u32, configs: &[&ConfigCapabilities]) -> Option<RgfxVideoC
     let mut sized = false;
     for config in configs {
         let surfaces = config.surfaces.as_ref().ok();
-        let max_width = config.max_width.or(surfaces.and_then(|s| s.max_width));
-        let max_height = config.max_height.or(surfaces.and_then(|s| s.max_height));
+        let max_width = least(config.max_width, surfaces.and_then(|s| s.max_width));
+        let max_height = least(config.max_height, surfaces.and_then(|s| s.max_height));
         if let (Some(width), Some(height)) = (max_width, max_height) {
             caps.max_size = [caps.max_size[0].min(width), caps.max_size[1].min(height)];
             sized = true;
@@ -2224,13 +2237,17 @@ fn repacked_profiles<P: Platform>(
     encoders: Arc<[EncoderSupport]>,
     copies: Option<&dyn GpuCopies<P>>,
     at: &DisplayAt<'_>,
+    input_layout: Result<(), String>,
 ) -> Arc<[EncoderSupport]> {
     let repacked = |s: &EncoderSupport| s.profile.input_format() == InputFormat::P210;
     if !encoders.iter().any(repacked) {
         return encoders;
     }
     let why = match copies.map(|c| c.filler()) {
-        Some(Ok(_)) => return encoders,
+        Some(Ok(_)) => match input_layout {
+            Ok(()) => return encoders,
+            Err(why) => why,
+        },
         Some(Err(why)) => why,
         None => "the platform writes no encoder's inputs".to_owned(),
     };
@@ -2239,6 +2256,20 @@ fn repacked_profiles<P: Platform>(
          the encoder repacked by the GPU alone, and {why}"
     );
     encoders.iter().filter(|s| !repacked(s)).cloned().collect()
+}
+
+/// Whether a P210/4:2:2 encoder accepts a GPU-filled input import, checking the
+/// driver's input tiling layout before advertising HEVC Main 4:2:2 10.
+fn p210_input_layout(display: &Display, encoders: &[EncoderSupport]) -> Result<(), String> {
+    let Some(profile) = (encoders.iter())
+        .find(|s| s.profile.input_format() == InputFormat::P210)
+        .map(|s| s.profile)
+    else {
+        return Ok(());
+    };
+    let encoder = VideoEncoder::new(display, EncoderSettings::new(profile, 640, 360))
+        .map_err(|e| format!("its encoder input could not be opened: {e}"))?;
+    encoder.input_layout().map(|_| ())
 }
 
 /// What makes the GPU copies of a video's sessions (the module doc's second way): one copier a

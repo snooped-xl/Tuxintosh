@@ -44,7 +44,7 @@ pub use va::{Vp9Decoder, vp9_decoder};
 
 pub use va::{
     TARGET_ALIGNMENT, Target, TargetChecks, TargetCodec, TargetFor, TargetFormat, TargetPlane,
-    TargetShape, TargetTiling,
+    TargetShape, TargetTiling, Y_TILE_BYTES,
 };
 
 /// The probe of decodes into targets over memory of ours, which `crate::probes` runs by hand.

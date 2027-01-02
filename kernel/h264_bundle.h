@@ -81,15 +81,41 @@ inline bool prepared(const char* root) {
   if (!root || !*root) return false;
   int dir = open(root, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (dir < 0) return false;
-  // An alternate bundle can shadow the known extension. Leave a custom
-  // vendor installation alone, including a link or an unreadable directory.
+  // The launcher may provide verified copies under /Library/GPUBundles for
+  // AppleGVA. Accept those only when byte-identical to the pinned system
+  // extension; leave a custom vendor bundle alone.
+  bool ok = true;
   int vendor = leaf(dir, "Library/GPUBundles");
-  bool ok = vendor < 0 && errno == ENOENT;
   if (vendor >= 0) {
-    struct stat other{};
-    ok = fstatat(vendor, "reims-graphics.bundle", &other, AT_SYMLINK_NOFOLLOW) < 0 &&
-         errno == ENOENT;
+    int bundle = leaf(vendor, "reims-graphics.bundle");
+    if (bundle >= 0) {
+      for (size_t i = 0; i < 4 && ok; ++i) {
+        const File& f = files[i];
+        const char* rel = std::strstr(f.path, "reims-graphics.bundle/");
+        if (!rel) { ok = false; break; }
+        rel += std::strlen("reims-graphics.bundle/");
+        int fd = leaf(bundle, rel);
+        ok = matches(fd, f);
+        if (fd >= 0) ::close(fd);
+      }
+      ::close(bundle);
+    } else if (errno != ENOENT) {
+      ok = false;
+    }
+    int hevc = leaf(vendor, "AppleIntelSKLGraphicsVADriver.bundle");
+    if (hevc >= 0) {
+      if (ok) {
+        int fd = leaf(hevc, "Contents/MacOS/AppleIntelSKLGraphicsVADriver");
+        if (!matches(fd, files[1])) ok = false;
+        if (fd >= 0) ::close(fd);
+      }
+      ::close(hevc);
+    } else if (errno != ENOENT) {
+      ok = false;
+    }
     ::close(vendor);
+  } else if (errno != ENOENT) {
+    ok = false;
   }
   for (const auto& f : files) {
     if (!ok) break;

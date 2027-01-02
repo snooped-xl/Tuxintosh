@@ -3,7 +3,7 @@
 //! and decodes into a pool of NV12 surfaces.
 
 use super::buffer::{Buffer, render_decode};
-use super::caps::{Context, Entrypoint, Profile};
+use super::caps::{Context, Entrypoint, Profile, least};
 use super::display::{Display, Error};
 use super::ffi;
 use super::frame::Frame;
@@ -260,11 +260,14 @@ fn select_profile(display: &Display, sps: &Sps) -> Result<Profile, Error> {
         if limits[0].is_some_and(|f| f & ffi::VA_RT_FORMAT_YUV420 == 0) {
             continue;
         }
-        if limits[1].is_some_and(|max| width > max) || limits[2].is_some_and(|max| height > max) {
+        let surfaces = display.surface_capabilities(profile, Entrypoint::VLD).ok();
+        let max_width = least(limits[1], surfaces.as_ref().and_then(|s| s.max_width));
+        let max_height = least(limits[2], surfaces.as_ref().and_then(|s| s.max_height));
+        if max_width.is_some_and(|max| width > max) || max_height.is_some_and(|max| height > max) {
             return Err(Error::Unsupported(format!(
                 "H.264 at {width}x{height}: the driver's maximum is {}x{}",
-                limits[1].unwrap_or(0),
-                limits[2].unwrap_or(0)
+                max_width.unwrap_or(0),
+                max_height.unwrap_or(0)
             )));
         }
         return Ok(profile);

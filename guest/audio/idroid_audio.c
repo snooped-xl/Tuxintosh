@@ -72,11 +72,18 @@ typedef struct { char uid[32], label[128]; } InputInfo;
 _Static_assert(sizeof(InputInfo)==160, "microphone list record");
 static InputInfo gInfo[kDeviceCount];
 static AudioObjectID kDevices[kDeviceCount] = {kObjDevice,kObjInput};
-static UInt32 gDeviceCount = kFirstNamedInput;
+static UInt32 gDeviceCount = 1;
+static int open_input(void);
 static void inventory(void) {
+  gDeviceCount=1;
+  // Do not expose a phantom microphone when the host helper/socket is not
+  // running; selecting it would make StartIO fail with an illegal operation.
+  int probe=open_input();
+  if(probe<0)return;
+  close(probe);
+  gDeviceCount=kFirstNamedInput;
   int fd=open("/Library/Application Support/Apfelkern/mic-list.bin",
               O_CLOEXEC | 0x100 /* O_NOFOLLOW */ | 4 /* O_NONBLOCK */);
-  gDeviceCount=kFirstNamedInput;
   if(fd<0)return;
   while(gDeviceCount<kDeviceCount) {
     InputInfo* info=&gInfo[gDeviceCount];

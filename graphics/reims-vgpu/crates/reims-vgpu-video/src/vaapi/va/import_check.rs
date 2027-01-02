@@ -55,6 +55,8 @@
 //! 38.4 at a process's first open. On the Iris Xe (iHD 26.3.5): 9.9 to 36.4 ms, of opens of
 //! 11.8 to 104.4 ms, the trials of a dma-buf a plane then failing at every alignment.
 
+use std::fmt::Write as _;
+use std::path::Path;
 use std::time::Duration;
 
 #[cfg(unix)]
@@ -201,13 +203,45 @@ impl ImportWrites {
 /// On Windows, which makes no dma-buf, no trial runs: the driver is lent no import, and its
 /// frames come back through images ("The copy back").
 #[cfg(windows)]
-pub(crate) fn learn(_display: &Display) -> ImportWrites {
+pub(crate) fn learn(_display: &Display, _cache: Option<&Path>) -> ImportWrites {
     ImportWrites::none("this host makes no dma-buf to import")
 }
 
-/// Runs the trial for each format on `display`, on this thread (module docs).
+/// The header of a file keeping the check's answers (module docs).
+const HEADER: &str = "reims-vgpu va imports 1";
+
+fn said(format: &str, answer: &Result<ImportWrite, String>) -> String {
+    match answer {
+        Ok(ImportWrite {
+            alignment,
+            whole_rows: false,
+        }) => format!("{format} at a {alignment}-byte alignment"),
+        Ok(ImportWrite {
+            alignment,
+            whole_rows: true,
+        }) => format!("{format} at a {alignment}-byte alignment, in rows of whole {alignment}s"),
+        Err(why) => format!("no {format}: {why}"),
+    }
+}
+
+/// Runs the trial for each format on `display`, on this thread (module docs), keeping the answers
+/// in `cache` under the display's key where given and reusing them when present.
 #[cfg(unix)]
-pub(crate) fn learn(display: &Display) -> ImportWrites {
+pub(crate) fn learn(display: &Display, cache: Option<&Path>) -> ImportWrites {
+    let key = cache.map(|_| display.cache_key());
+    if let (Some(file), Some(key)) = (cache, key.as_deref())
+        && let Some(writes) = read(file, key)
+    {
+        log::info!(
+            "VA-API at {}: video processing writes imports of {}, of {}, and of {}, as kept in {}",
+            display.path(),
+            said("NV12", &writes.nv12),
+            said("P010", &writes.p010),
+            said("XYUV", &writes.xyuv),
+            file.display()
+        );
+        return writes;
+    }
     let clock = display.runtime();
     let mut took = [Duration::ZERO; 3];
     let mut timed = |n: usize, format: SurfaceFormat| {
@@ -225,17 +259,6 @@ pub(crate) fn learn(display: &Display) -> ImportWrites {
         xyuv,
         took,
     };
-    let said = |format: &str, answer: &Result<ImportWrite, String>| match answer {
-        Ok(ImportWrite {
-            alignment,
-            whole_rows: false,
-        }) => format!("{format} at a {alignment}-byte alignment"),
-        Ok(ImportWrite {
-            alignment,
-            whole_rows: true,
-        }) => format!("{format} at a {alignment}-byte alignment, in rows of whole {alignment}s"),
-        Err(why) => format!("no {format}: {why}"),
-    };
     log::info!(
         "VA-API at {}: video processing writes imports of {}, of {}, and of {}, as checked in \
          {:.1} ms",
@@ -245,7 +268,102 @@ pub(crate) fn learn(display: &Display) -> ImportWrites {
         said("XYUV", &writes.xyuv),
         writes.took().as_secs_f64() * 1e3
     );
+    if let (Some(file), Some(key)) = (cache, key.as_deref())
+        && let Err(e) = write(file, key, &writes)
+    {
+        log::info!(
+            "VA-API at {}: the import check's answers were not kept at {} ({e}): the next display \
+             checks again",
+            display.path(),
+            file.display()
+        );
+    }
     writes
+}
+
+/// The answers a file holds under `key`, as [`learn`] writes them; `None` where it is missing,
+/// unreadable, of another format or key, or does not answer every format.
+#[cfg(unix)]
+fn read(file: &Path, key: &str) -> Option<ImportWrites> {
+    let text = std::fs::read_to_string(file).ok()?;
+    let mut lines = text.lines();
+    if lines.next()? != HEADER || lines.next()?.strip_prefix("key ")? != key {
+        return None;
+    }
+    let mut answers: [Option<Result<ImportWrite, String>>; 3] = [None, None, None];
+    for line in lines {
+        let (name, value) = line.split_once(' ')?;
+        let index = ["nv12", "p010", "xyuv"]
+            .iter()
+            .position(|known| *known == name)?;
+        if answers[index].is_some() {
+            return None;
+        }
+        answers[index] = Some(decode_answer(value)?);
+    }
+    let [nv12, p010, xyuv] = answers;
+    Some(ImportWrites {
+        nv12: nv12?,
+        p010: p010?,
+        xyuv: xyuv?,
+        took: [Duration::ZERO; 3],
+    })
+}
+
+/// One answer as a file line holds it.
+#[cfg(unix)]
+fn decode_answer(value: &str) -> Option<Result<ImportWrite, String>> {
+    if let Some(why) = value.strip_prefix("failed ") {
+        return Some(Err(why.to_owned()));
+    }
+    if value == "failed" {
+        return Some(Err(String::new()));
+    }
+    let mut parts = value.strip_prefix("ok ")?.split(' ');
+    let alignment = parts.next()?.parse().ok()?;
+    if alignment == 0 {
+        return None;
+    }
+    let whole_rows = match parts.next()? {
+        "0" => false,
+        "1" => true,
+        _ => return None,
+    };
+    if parts.next().is_some() {
+        return None;
+    }
+    Some(Ok(ImportWrite {
+        alignment,
+        whole_rows,
+    }))
+}
+
+/// Keeps `writes` in `file` under `key`, through a file beside it renamed over it.
+#[cfg(unix)]
+fn write(file: &Path, key: &str, writes: &ImportWrites) -> std::io::Result<()> {
+    let mut text = format!("{HEADER}\nkey {key}\n");
+    for (name, answer) in [
+        ("nv12", &writes.nv12),
+        ("p010", &writes.p010),
+        ("xyuv", &writes.xyuv),
+    ] {
+        let _ = match answer {
+            Ok(write) => writeln!(
+                text,
+                "{name} ok {} {}",
+                write.alignment,
+                u8::from(write.whole_rows)
+            ),
+            Err(why) => writeln!(text, "{name} failed {}", why.replace(['\n', '\r'], " ")),
+        };
+    }
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut beside = file.as_os_str().to_owned();
+    beside.push(format!(".{}", std::process::id()));
+    std::fs::write(&beside, text)?;
+    std::fs::rename(&beside, file)
 }
 
 /// The first of [`ALIGNMENTS`] at which an import of `format` is written right, in any rows or
@@ -266,10 +384,7 @@ fn learn_format(display: &Display, format: SurfaceFormat) -> Result<ImportWrite,
             Ok(Some(wrong)) => refusals.push(format!(
                 "at {alignment} bytes, the run answered success and {wrong}"
             )),
-            Err(why) => {
-                refusals.push(format!("at {alignment} bytes, {why}"));
-                continue;
-            }
+            Err(why) => refusals.push(format!("at {alignment} bytes, {why}")),
         }
         let whole = picture.whole(alignment);
         let whole_rows = ImportWrite {
@@ -882,6 +997,34 @@ mod tests {
     }
 
     /// The answer of each format is its own trial's: XYUV's among them.
+    #[test]
+    fn answers_are_kept_and_read_back_under_their_key() {
+        let dir = std::env::temp_dir().join(format!("rvg-import-check-{}", std::process::id()));
+        let file = dir.join("va-imports");
+        let writes = ImportWrites {
+            nv12: Ok(ImportWrite::at(256)),
+            p010: Err("a byte\nwrong".into()),
+            xyuv: Ok(ImportWrite {
+                alignment: 64,
+                whole_rows: true,
+            }),
+            took: [Duration::ZERO; 3],
+        };
+        write(&file, "a key", &writes).expect("written");
+        let read_back = read(&file, "a key").expect("read back");
+        assert_eq!(read_back.nv12(), Ok(ImportWrite::at(256)));
+        assert_eq!(read_back.p010(), Err("a byte wrong".into()));
+        assert_eq!(
+            read_back.xyuv(),
+            Ok(ImportWrite {
+                alignment: 64,
+                whole_rows: true
+            })
+        );
+        assert!(read(&file, "another key").is_none());
+        std::fs::remove_dir_all(&dir).expect("removed");
+    }
+
     #[test]
     fn each_formats_answer_is_its_own_trials() {
         let whole = ImportWrite {

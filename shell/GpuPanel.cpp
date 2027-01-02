@@ -154,7 +154,12 @@ void GpuPanel::receiveGpu(const std::shared_ptr<PanelGpuFrame>& frame) {
   // Keep the CPU image only for geometry. The next CPU packet must replace
   // it in full. A skipped GPU packet has no submitted read to wait for.
   if (!ready_ || !isValid() || !isVisible() || !view_->on_ ||
-      view_->image_.size() != QSize(int(frame->width), int(frame->height))) return;
+      view_->image_.size() != QSize(int(frame->width), int(frame->height))) {
+    // Skipping a frame is not a transport failure: release its slot normally
+    // so a startup paint or hidden window never permanently disables imports.
+    frame->skipped = true;
+    return;
+  }
   frame->accepted = true;
   incoming_ = frame;
   dirty_ = view_->image_.rect();

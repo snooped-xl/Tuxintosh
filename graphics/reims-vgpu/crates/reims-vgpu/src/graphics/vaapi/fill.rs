@@ -9,11 +9,11 @@
 //!   memory exported once and imported on the encoder's display as a surface of the encoder's
 //!   input shape, its format and coded size (`VideoEncoder::import_input`), laid out as the
 //!   encoder says (`VideoEncoder::input_layout`, asked once a shape): as the driver lays out its
-//!   own inputs where it lays them out in Intel's Y tiles, as iHD does, since iHD codes a linear
-//!   input's frames otherwise than it codes their upload (the VA crate's encoder docs, "Imported
-//!   inputs"); linear otherwise, the luma plane's coded rows from its first byte, then the chroma
-//!   plane's, half as many, at one pitch, the coded row's bytes rounded up to 256, as the arm's
-//!   imports of device caches lie (the VA crate's `target`). The import declares the dma-buf's
+//!   own inputs where it lays them out in Intel's Y tiles or Tile4, as iHD does, since iHD codes a
+//!   linear input's frames otherwise than it codes their upload (the VA crate's encoder docs,
+//!   "Imported inputs"); linear otherwise, the luma plane's coded rows from its first byte, then
+//!   the chroma plane's, half as many, at one pitch, the coded row's bytes rounded up to 256, as
+//!   the arm's imports of device caches lie (the VA crate's `target`). The import declares the dma-buf's
 //!   bytes to the layout's end, not the block's whole allocation, which can be larger: iHD
 //!   26.3.5 on an Iris Xe reads a Y210 input in Y tiles whose dma-buf is declared at its block's
 //!   393216 bytes, for a layout of 360448 (336x208), at 8 bytes a pixel, each pixel's luma the
@@ -38,8 +38,8 @@
 //!   input, its luma sample's 16 bits and then its pair's Cb (at an even pixel) or Cr (at an odd
 //!   one), read by 32-bit loads from the frame's two planes; the margin repeats the last column's
 //!   sample and pair and the last row. The repack is a 4:2:2 frame's one copy, as the plain fill
-//!   is a 4:2:0 frame's, but no upload stands behind it: no 4:2:2 frame is uploaded, so one this
-//!   way declines fails.
+//!   is a 4:2:0 frame's; a frame it declines is repacked by the CPU and uploaded into the
+//!   encoder's Y210 surface (the VA crate's `surfaces`).
 //!
 //!   An encode's source read from its plane images, its cache's surface's (`OutputPlane::image`;
 //!   `surface_cache::exported`'s "Encodes"), is read from them, as the cache's buffer then lacks
@@ -55,7 +55,7 @@
 //!   writes the input, and nothing reads it through the device, so the next frame's fill writes it
 //!   anew.
 //! - **Refusals** ([`Filled::Declined`]) come before anything is submitted, and the frame is
-//!   uploaded instead (a 4:2:2 frame fails, above). The device or the driver may refuse to make
+//!   uploaded instead (4:2:2's repacked by the CPU, above). The device or the driver may refuse to make
 //!   an input, or the device the kernel's pipeline; neither is tried again in the session. The
 //!   platform may refuse a command of the fill's pass, or its end (on the rt platform,
 //!   metal2vulkan-runtime's refusal, counted under its kind), which records nothing: that frame is
@@ -80,7 +80,7 @@ use std::time::Duration;
 use reims_vgpu_video::core::runtime::Runtime;
 use reims_vgpu_video::vaapi::{
     InputLayout, TARGET_ALIGNMENT, Target, TargetFormat, TargetPlane, TargetShape, TargetTiling,
-    VideoEncoder,
+    VideoEncoder, Y_TILE_BYTES,
 };
 use reims_vgpu_vulkan::core::platform::Handle as _;
 use reims_vgpu_vulkan::core::platform::Platform;
@@ -126,7 +126,8 @@ pub(super) const ARGUMENTS_APART: u64 = 256;
 /// lies in its source buffer as bound, its rows and the bytes its margin repeats, or 0 for rows
 /// with no margin, whose last word keeps the input's bytes past each row (a decode's copy into its
 /// output's planes, `gpu_copy`), the input's words a row, its rows and its words from one row to
-/// the next, and how the input lays its words out ([`TILING_LINEAR`] or [`TILING_INTEL_Y`]).
+/// the next, and how the input lays its words out ([`TILING_LINEAR`], [`TILING_INTEL_Y`] or
+/// [`TILING_INTEL_4`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct FillPlane {
     pub(super) first: u32,
@@ -166,7 +167,16 @@ pub(super) fn fill_stand_in(d: &reims_vgpu_vulkan::core::testkit::Dispatch) {
             return y.wrapping_mul(pitch_words).wrapping_add(x);
         }
         let tile = (y >> 5).wrapping_mul(pitch_words >> 5).wrapping_add(x >> 5);
-        tile.wrapping_mul(1024) + ((x & 31) >> 2) * 128 + (y & 31) * 4 + (x & 3)
+        if tiling == TILING_INTEL_Y {
+            return tile.wrapping_mul(1024) + ((x & 31) >> 2) * 128 + (y & 31) * 4 + (x & 3);
+        }
+        let within = (x & 3)
+            | ((y & 3) << 2)
+            | (((x >> 2) & 3) << 4)
+            | (((y >> 2) & 1) << 6)
+            | (((x >> 4) & 1) << 7)
+            | (((y >> 3) & 3) << 8);
+        tile.wrapping_mul(1024) + within
     };
     let [threads_x, threads_y, _] = d.threads();
     let (across, down) = (
@@ -213,6 +223,8 @@ pub(crate) fn stand_in_fills(world: &reims_vgpu_vulkan::core::testkit::World) {
 pub(super) const TILING_LINEAR: u32 = 0;
 /// `VideoFillPlane`'s `tiling` of an input in Intel's Y tiles.
 const TILING_INTEL_Y: u32 = 1;
+/// `VideoFillPlane`'s `tiling` of an input in Intel's Tile4.
+const TILING_INTEL_4: u32 = 2;
 
 impl FillPlane {
     /// Its bytes, as the kernel reads them.
@@ -390,9 +402,9 @@ pub(super) struct PlaneFill {
     pub(super) plane: FillPlane,
 }
 
-/// The rows of a Y tile: an input plane's rows in Intel's Y tiles take whole rows of tiles.
+/// The rows of an Intel tile: an input plane's rows in Intel's tiles take whole rows of tiles.
 const Y_TILE_ROWS: u64 = 32;
-/// The bytes of a Y tile's row: an input's pitch in Intel's Y tiles is a whole number of tiles.
+/// The bytes of an Intel tile's row: an input's pitch in Intel's tiles is a whole number of tiles.
 const Y_TILE_WIDTH: u64 = 128;
 
 /// The dispatches that write a frame of `size` (luma samples) from `sources`, its luma and chroma
@@ -430,6 +442,7 @@ fn plane_fills(
     let (tiling, rows_of, pitch_of) = match tiling {
         TargetTiling::Linear => (TILING_LINEAR, 1, 4),
         TargetTiling::IntelY => (TILING_INTEL_Y, Y_TILE_ROWS, Y_TILE_WIDTH),
+        TargetTiling::Intel4 => (TILING_INTEL_4, Y_TILE_ROWS, Y_TILE_WIDTH),
     };
     if pitch < coded_bytes
         || !pitch.is_multiple_of(pitch_of)
@@ -517,7 +530,7 @@ fn plane_fills(
 /// byte of the frame's luma plane in its source as bound, and the bytes from one of its rows to
 /// the next; the same of its chroma plane, as many rows; the frame's pixels a row (even) and its
 /// rows; the input's pixels a row, a word each, and its rows; its words from one row to the next,
-/// and how it lays its words out ([`TILING_LINEAR`] or [`TILING_INTEL_Y`]).
+/// and how it lays its words out ([`TILING_LINEAR`], [`TILING_INTEL_Y`] or [`TILING_INTEL_4`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct RepackY210 {
     pub(super) luma_first: u32,
@@ -596,6 +609,7 @@ fn repack_fill(
     let (tiling, rows_of, pitch_of) = match layout.tiling {
         TargetTiling::Linear => (TILING_LINEAR, 1, 4),
         TargetTiling::IntelY => (TILING_INTEL_Y, Y_TILE_ROWS, Y_TILE_WIDTH),
+        TargetTiling::Intel4 => (TILING_INTEL_4, Y_TILE_ROWS, Y_TILE_WIDTH),
     };
     let pitch = layout.pitch;
     let span = pitch * u64::from(coded_height).next_multiple_of(rows_of);
@@ -794,7 +808,7 @@ struct DeviceFiller<P: Platform> {
     arguments: Option<P::Buffer>,
     /// The layout the encoder gives its inputs of a shape, asked once a shape: it makes a surface
     /// of the driver's to read it.
-    layout: Option<(TargetShape, InputLayout)>,
+    layout: Option<(TargetShape, Result<InputLayout, String>)>,
     inputs: Vec<Input<P>>,
     /// Why no input or pipeline is made, once one was refused: the session's later frames are
     /// declined with it, and no make is tried again.
@@ -829,7 +843,10 @@ impl<P: Platform> GpuFiller<P> for DeviceFiller<P> {
         let shape = encoder.input_shape();
         let settings = encoder.settings();
         let size = (settings.width, settings.height);
-        let layout = self.layout_for(encoder, shape);
+        let layout = match self.layout_for(encoder, shape) {
+            Ok(layout) => layout,
+            Err(why) => return Ok(Filled::Declined(self.refused.insert(why).clone())),
+        };
         // An encode's source read from its plane images is read from them, by the texture
         // kernels: its cache's buffer lacks the guest's writes (module doc).
         let images = match (&luma.image, &chroma.image) {
@@ -919,11 +936,19 @@ impl<P: Platform> GpuFiller<P> for DeviceFiller<P> {
 impl<P: Platform> DeviceFiller<P> {
     /// The layout `encoder` gives its inputs of `shape` (module doc), asked where the session has
     /// not asked it of this shape.
-    fn layout_for(&mut self, encoder: &VideoEncoder, shape: TargetShape) -> InputLayout {
-        match self.layout {
-            Some((of, layout)) if of == shape => layout,
-            _ => self.layout.insert((shape, encoder.input_layout())).1,
+    fn layout_for(
+        &mut self,
+        encoder: &VideoEncoder,
+        shape: TargetShape,
+    ) -> Result<InputLayout, String> {
+        if let Some((of, layout)) = &self.layout {
+            if *of == shape {
+                return layout.clone();
+            }
         }
+        let layout = encoder.input_layout();
+        self.layout = Some((shape, layout.clone()));
+        layout
     }
 
     /// The index of the session's input of `shape` that `encoder` no longer holds, made where
@@ -972,9 +997,13 @@ impl<P: Platform> DeviceFiller<P> {
             Err(raise) => return Err(format!("a buffer of a dma-buf's make: {raise}")),
         };
         let exported = buffer.export_dma_buf()?;
-        if exported.offset % TARGET_ALIGNMENT != 0 {
+        let alignment = match tiling {
+            TargetTiling::Linear => TARGET_ALIGNMENT as u64,
+            TargetTiling::IntelY | TargetTiling::Intel4 => Y_TILE_BYTES,
+        };
+        if exported.offset % alignment != 0 {
             return Err(format!(
-                "an input at byte {} of its dma-buf, not on {TARGET_ALIGNMENT}",
+                "an input at byte {} of its dma-buf, not on {alignment}",
                 exported.offset
             ));
         }
