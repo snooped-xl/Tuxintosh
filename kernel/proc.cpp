@@ -59,6 +59,7 @@
 #include "loader.h"
 #include "log.h"
 #include "path.h"
+#include "sandbox_path.h"
 #ifdef __x86_64__
 #include "arch/x86_64/session_accounting.h"  // Tuxintosh
 #endif
@@ -1967,6 +1968,13 @@ bool container_of_pid(int32_t pid, char* out, size_t cap) {
   if (!p || !p->container[0]) return false;
   snprintf(out, cap, "%s", p->container);
   return true;
+}
+
+bool sandbox_allows(const char* guest_path, bool write) {
+  if (!guest_path || guest_path[0] != '/') return true;
+  shm::Hold h(g->lock);
+  const Proc& p = self();
+  return sandbox::allows(p.sandboxed, p.container, guest_path, write);
 }
 
 // Tuxintosh: the responsible process of a process is the one that the system holds
