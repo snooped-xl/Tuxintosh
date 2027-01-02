@@ -166,6 +166,12 @@ bool container_of_pid(int32_t pid, char* out, size_t cap);
 // A targeted sandbox container extension takes effect only when the recipient consumes it.
 void issue_container(int32_t pid, const char* path);
 void consume_container(const char* path);
+// Whether the calling process's sandbox allows opening a resolved guest path for reading
+// or writing. A containerized App Sandbox process is confined to its own container
+// beneath the user's home, plus the shared real-home resources that application.sb
+// allows. Uncontainerized or unsandboxed processes and paths outside the container's
+// home are unchanged.
+bool sandbox_allows(const char* guest_path, bool write);
 // Another process's credentials (false: no such process).
 bool cred_of_pid(int32_t pid, Cred* out);
 // What sysctl's KERN_PROC_PID reports of a process, read at once (false: no such process).

@@ -273,6 +273,13 @@ Sys do_open_file(int64_t dirfd, uint64_t p, int dflags, int mode, bool& ledger, 
     follow = false;
   if (int e = at_path(dirfd, p, follow, host_path, nullptr, nullptr,
                       d::g_macos_ssv && (dflags & d::O_NOFOLLOW_ANY_))) return Sys::fail(e);
+  // Tuxintosh: an App Sandbox process confined to a user container cannot open
+  // files in the real home outside that container.
+  char guest_path[path::kMax];
+  const bool write = (dflags & d::O_ACCMODE_) != d::O_RDONLY_ ||
+                     (dflags & (d::O_CREAT_ | d::O_TRUNC_ | d::O_APPEND_));
+  if (path::to_guest(host_path, guest_path) && !proc::sandbox_allows(guest_path, write))
+    return Sys::fail(d::EACCES_);
   int lflags = d::open_flags_to_linux(dflags, host_path);
 #if defined(__x86_64__) && defined(__linux__)
   // Only the native search panel and the specific optional query model.
